@@ -91,6 +91,8 @@
 
 状态字段在 `state/mode.json` 的 `system_proxy` 和 `system_proxy_server`。
 
+`ManageSystemProxy=false` 时网关不接管系统代理：启动和服务巡检会关闭指向网关自身的代理，外部或 SakuraCat 代理保持不动，内核仍按上游可用性保持 `Rule`。该开关需要完整重启服务生效，默认 `true`。
+
 订阅模式的控制接口偶尔超时不会被立即当成不可用：项目会暂时保持 `Rule`，默认容忍 30 秒，避免正常代理流量被错误切到 `Direct`。`state/mode.json` 的 `embedded_state` 会显示 `ready`、`grace` 或 `unavailable`，可用参数 `EmbeddedStateGraceSeconds` 调整容忍时间。
 
 ## 日志与诊断

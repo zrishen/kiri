@@ -82,5 +82,6 @@
   "SakuraEndpointReloadRecoveryFailures": 2,
   "SakuraCandidateProbeLimit": 20,
   "SakuraScanBudgetSeconds": 180,
-  "SakuraRestoreVerifySeconds": 15
+  "SakuraRestoreVerifySeconds": 15,
+  "ManageSystemProxy": true
 }

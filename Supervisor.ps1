@@ -58,7 +58,7 @@ try {
         Start-Sleep -Milliseconds 300
         $coreProcess.Refresh()
     }
-    Set-OurProxy
+    if (Test-ManageSystemProxy) { Set-OurProxy } else { Disable-OurProxy }
     Clear-DnsClientCache
     Report 'running' 'Unified TUN is running. SakuraCat supplies the upstream; company DNS and private traffic go directly.'
     $missingBackend = 0

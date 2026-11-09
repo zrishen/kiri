@@ -102,10 +102,20 @@ namespace UnifiedProxy {
     [void][UnifiedProxy.WinInet]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
 }
 
+function Test-ManageSystemProxy {
+    $property = $Settings.PSObject.Properties['ManageSystemProxy']
+    return (-not $property) -or [bool]$property.Value
+}
+
 function Set-OurProxy {
     New-ItemProperty -LiteralPath $ProxyKey -Name ProxyServer -Value "127.0.0.1:$($Settings.PublicPort)" -PropertyType String -Force | Out-Null
     New-ItemProperty -LiteralPath $ProxyKey -Name ProxyOverride -Value '<local>;localhost;127.*;[::1]' -PropertyType String -Force | Out-Null
     New-ItemProperty -LiteralPath $ProxyKey -Name ProxyEnable -Value 1 -PropertyType DWord -Force | Out-Null
+    Notify-ProxySettings
+}
+
+function Disable-OurProxy {
+    New-ItemProperty -LiteralPath $ProxyKey -Name ProxyEnable -Value 0 -PropertyType DWord -Force | Out-Null
     Notify-ProxySettings
 }
 
@@ -124,6 +134,10 @@ function Get-ProjectProxyState {
 }
 
 function Ensure-OurProxy {
+    if (-not (Test-ManageSystemProxy)) {
+        if ((Get-ProjectProxyState) -eq 'project') { Disable-OurProxy }
+        return 'disabled'
+    }
     $state = Get-ProjectProxyState
     if ($state -eq 'disabled') { Set-OurProxy; return 'project' }
     return $state

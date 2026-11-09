@@ -87,6 +87,85 @@ class EmbeddedGraceTests(unittest.TestCase):
             self.assertEqual(state['embedded_state'], 'unavailable')
 
 
+class ProxyManagementTests(unittest.TestCase):
+    def make_monitor(self, root, manage=False):
+        (root / 'state').mkdir()
+        (root / 'state/controller-secret.txt').write_text('secret', encoding='utf-8')
+        monitor = mode_monitor.ModeMonitor(
+            root, dict(SETTINGS, ManageSystemProxy=manage))
+        mode = {'value': 'Rule'}
+        def controller(path, method='GET', body=None):
+            if method == 'PATCH':
+                mode['value'] = body['mode']
+                return None
+            return {'mode': mode['value']}
+        monitor.controller = controller
+        monitor.upstream_state = Mock(return_value=(True, 3, {}))
+        monitor.core_embedded_state = Mock(
+            return_value=(True, 'sakura-001', 'sakura-region-us'))
+        monitor.selection_state = Mock(return_value={})
+        monitor.set_public_proxy = Mock()
+        monitor.disable_public_proxy = Mock()
+        return monitor, mode
+
+    def tick(self, monitor):
+        with patch.object(mode_monitor, 'backend_ready', return_value=False):
+            monitor.tick()
+
+    def test_disabled_management_leaves_project_proxy_off(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            monitor, mode = self.make_monitor(root)
+            with patch.object(mode_monitor, 'read_proxy',
+                              return_value=(True, '127.0.0.1:8799')):
+                self.tick(monitor)
+            monitor.disable_public_proxy.assert_called_once_with()
+            monitor.set_public_proxy.assert_not_called()
+            state = json.loads((root / 'state/mode.json').read_text(encoding='utf-8'))
+            self.assertEqual(state['system_proxy'], 'disabled')
+            self.assertEqual(mode['value'], 'Rule')
+
+    def test_disabled_management_does_not_touch_external_proxy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            monitor, _ = self.make_monitor(root)
+            with patch.object(mode_monitor, 'read_proxy',
+                              return_value=(True, '127.0.0.1:18080')):
+                self.tick(monitor)
+            monitor.disable_public_proxy.assert_not_called()
+            monitor.set_public_proxy.assert_not_called()
+            state = json.loads((root / 'state/mode.json').read_text(encoding='utf-8'))
+            self.assertEqual(state['system_proxy'], 'external')
+
+    def test_disabled_management_follows_upstream_availability(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            monitor, mode = self.make_monitor(root)
+            monitor.core_embedded_state = Mock(side_effect=[
+                (False, '', ''),
+                (True, 'sakura-001', 'sakura-region-us'),
+            ])
+            with patch.object(mode_monitor, 'read_proxy',
+                              return_value=(False, '')):
+                self.tick(monitor)
+                self.assertEqual(mode['value'], 'Direct')
+                self.tick(monitor)
+                self.assertEqual(mode['value'], 'Rule')
+            monitor.set_public_proxy.assert_not_called()
+            monitor.disable_public_proxy.assert_not_called()
+
+    def test_disabled_management_does_not_enable_proxy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            monitor, _ = self.make_monitor(root)
+            with patch.object(mode_monitor, 'read_proxy', return_value=(False, '')):
+                self.tick(monitor)
+            monitor.disable_public_proxy.assert_not_called()
+            monitor.set_public_proxy.assert_not_called()
+            state = json.loads((root / 'state/mode.json').read_text(encoding='utf-8'))
+            self.assertEqual(state['system_proxy'], 'disabled')
+
+
 class TickTests(unittest.TestCase):
     def make_monitor(self, root):
         (root / 'state').mkdir()

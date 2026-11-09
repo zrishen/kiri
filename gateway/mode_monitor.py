@@ -61,6 +61,7 @@ class ModeMonitor:
         self.last_embedded_state = None
         self.embedded_grace_seconds = max(
             0.0, float(settings.get('EmbeddedStateGraceSeconds', 30)))
+        self.manage_system_proxy = bool(settings.get('ManageSystemProxy', True))
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.secret = (self.root / 'state/controller-secret.txt').read_text().strip()
 
@@ -80,6 +81,13 @@ class ModeMonitor:
             winreg.SetValueEx(key, 'ProxyServer', 0, winreg.REG_SZ, f"127.0.0.1:{self.settings['PublicPort']}")
             winreg.SetValueEx(key, 'ProxyOverride', 0, winreg.REG_SZ, '<local>;localhost;127.*;[::1]')
             winreg.SetValueEx(key, 'ProxyEnable', 0, winreg.REG_DWORD, 1)
+        for option in (39, 37):
+            ctypes.windll.wininet.InternetSetOptionW(None, option, None, 0)
+
+    def disable_public_proxy(self):
+        import ctypes
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, 'ProxyEnable', 0, winreg.REG_DWORD, 0)
         for option in (39, 37):
             ctypes.windll.wininet.InternetSetOptionW(None, option, None, 0)
 
@@ -127,10 +135,17 @@ class ModeMonitor:
     def tick(self):
         enabled, server = read_proxy()
         proxy_state = proxy_policy(enabled, server, self.settings)
-        if proxy_state == 'enable_project':
-            self.set_public_proxy()
-            enabled, server = True, f"127.0.0.1:{self.settings['PublicPort']}"
-            proxy_state = 'project'
+        if self.manage_system_proxy:
+            if proxy_state == 'enable_project':
+                self.set_public_proxy()
+                enabled, server = True, f"127.0.0.1:{self.settings['PublicPort']}"
+                proxy_state = 'project'
+        elif proxy_state == 'project':
+            self.disable_public_proxy()
+            enabled, server = False, ''
+            proxy_state = 'disabled'
+        elif proxy_state == 'enable_project':
+            proxy_state = 'disabled'
         file_ready, node_count, names = self.upstream_state()
         core_embedded, selected, region_group = self.core_embedded_state()
         selection = self.selection_state()
@@ -152,17 +167,22 @@ class ModeMonitor:
         available = embedded or sakura_available
         native = is_proxy(server, self.settings['SakuraPort'])
         ours = is_proxy(server, self.settings['PublicPort']) or is_proxy(server, self.settings['MixedPort'])
-        if embedded:
-            self.intent = True
-        elif enabled and native:
-            self.intent = True
-        elif not enabled and self.last_enabled is True:
-            self.intent = False
-        elif enabled and not ours:
-            self.intent = False
-        elif self.intent is None or (sakura_available and self.last_available is False):
-            self.intent = sakura_available
-        desired = 'Rule' if self.intent and available else 'Direct'
+        if self.manage_system_proxy:
+            if embedded:
+                self.intent = True
+            elif enabled and native:
+                self.intent = True
+            elif not enabled and self.last_enabled is True:
+                self.intent = False
+            elif enabled and not ours:
+                self.intent = False
+            elif self.intent is None or (sakura_available and self.last_available is False):
+                self.intent = sakura_available
+            desired = 'Rule' if self.intent and available else 'Direct'
+        else:
+            # Without system proxy ownership the registry no longer signals
+            # user intent; routing follows upstream availability only.
+            desired = 'Rule' if available else 'Direct'
         current = self.controller('/configs').get('mode')
         if current.lower() != desired.lower():
             self.controller('/configs', 'PATCH', {'mode': desired})
