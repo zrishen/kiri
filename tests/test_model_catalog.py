@@ -13,10 +13,10 @@ class ModelCatalogTests(unittest.TestCase):
     def levels(self, slug):
         return [item['effort'] for item in self.models[slug]['supported_reasoning_levels']]
 
-    def test_deepseek_exposes_only_verified_high_and_max(self):
+    def test_deepseek_exposes_three_levels_and_defaults_max(self):
         model = self.models['ds/deepseek-v4.1-flash']
         self.assertEqual(model['default_reasoning_level'], 'max')
-        self.assertEqual(self.levels('ds/deepseek-v4.1-flash'), ['high', 'max'])
+        self.assertEqual(self.levels('ds/deepseek-v4.1-flash'), ['high', 'xhigh', 'max'])
 
     def test_glm_exposes_verified_high_and_max(self):
         for slug in ('glm-req/glm-5.3', 'glm-req/glm-5.3-flash'):

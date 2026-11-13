@@ -28,6 +28,10 @@
           "description": "Provider reasoning (verified)"
         },
         {
+          "effort": "xhigh",
+          "description": "Extra high provider reasoning"
+        },
+        {
           "effort": "max",
           "description": "Maximum provider reasoning (verified)"
         }
