@@ -72,25 +72,25 @@ public sealed class MainViewModel : ObservableObject
 
         RefreshCommand = new AsyncRelayCommand(() => RefreshAsync(forceFull: true));
 
-        StartServiceCommand = new AsyncRelayCommand(StartServiceAsync, () => CanOperate);
-        StopServiceCommand = new AsyncRelayCommand(StopServiceAsync, () => CanOperate);
-        RestartServiceCommand = new AsyncRelayCommand(RestartServiceAsync, () => CanOperate);
+        StartServiceCommand = new AsyncRelayCommand(StartServiceAsync, () => CanOperateAdmin);
+        StopServiceCommand = new AsyncRelayCommand(StopServiceAsync, () => CanOperateAdmin);
+        RestartServiceCommand = new AsyncRelayCommand(RestartServiceAsync, () => CanOperateAdmin);
         RestartGatewayCommand = new AsyncRelayCommand(RestartGatewayAsync, () => CanOperate);
         RuleModeCommand = new AsyncRelayCommand(RuleModeAsync, () => CanOperate);
         DirectModeCommand = new AsyncRelayCommand(DirectModeAsync, () => CanOperate);
-        EnableAutostartCommand = new AsyncRelayCommand(EnableAutostartAsync, () => CanOperate);
-        DisableAutostartCommand = new AsyncRelayCommand(DisableAutostartAsync, () => CanOperate);
+        EnableAutostartCommand = new AsyncRelayCommand(EnableAutostartAsync, () => CanOperateAdmin);
+        DisableAutostartCommand = new AsyncRelayCommand(DisableAutostartAsync, () => CanOperateAdmin);
         RefreshSubscriptionCommand = new AsyncRelayCommand(RefreshSubscriptionAsync, () => CanOperate);
         ImportSubscriptionCommand = new AsyncRelayCommand(ImportSubscriptionAsync, () => CanOperate && !string.IsNullOrWhiteSpace(ImportUrl));
         SaveRulesCommand = new AsyncRelayCommand(SaveRulesAsync, () => CanOperate && IsRulesDirty);
-        SaveRulesAndApplyCommand = new AsyncRelayCommand(SaveRulesAndApplyAsync, () => CanOperate);
+        SaveRulesAndApplyCommand = new AsyncRelayCommand(SaveRulesAndApplyAsync, () => CanOperateAdmin);
         RevertRulesCommand = new RelayCommand(RevertRules, () => CanOperate && IsRulesDirty);
         ApplyNodeCommand = new AsyncRelayCommand(ApplyNodeSelectionAsync, () => CanOperate);
         UseNodeCommand = new AsyncRelayCommand<NodeRowViewModel>(UseNodeAsync, node => node is not null && CanOperate);
         TestVisibleNodesCommand = new AsyncRelayCommand(TestVisibleNodesAsync, () => !IsBusy && !IsTestingNodes && Nodes.Count > 0);
         StopNodeTestCommand = new RelayCommand(StopNodeTest, () => IsTestingNodes);
 
-        ElevateCommand = new RelayCommand(Elevate, () => !IsBusy && !IsTestingNodes);
+        ElevateCommand = new RelayCommand(Elevate, () => !IsBusy);
 
         _catalog = _stateReader.ReadCatalog(GatewayCatalog.Empty);
         RebuildNodeRows();
@@ -494,6 +494,8 @@ public sealed class MainViewModel : ObservableObject
     }
 
     private bool CanOperate => !IsBusy && !IsTestingNodes;
+
+    private bool CanOperateAdmin => CanOperate && IsElevated;
 
     public void ReportMessage(string message, bool isError)
     {

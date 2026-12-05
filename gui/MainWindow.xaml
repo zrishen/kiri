@@ -434,7 +434,7 @@
                                        FontSize="14"
                                        Foreground="{StaticResource TextMutedBrush}"
                                        VerticalAlignment="Center" />
-                            <TextBlock Text="当前以普通权限运行：服务启停、完整重启和自启需要管理员；其余操作可直接使用。"
+                            <TextBlock Text="当前以普通权限运行：服务启停、完整重启、自启和规则应用相关按钮已禁用；点击右侧按钮提权后可用，其余操作不受影响。"
                                        Foreground="{StaticResource TextSecondaryBrush}"
                                        FontSize="12"
                                        Margin="8,0,0,0"
@@ -525,12 +525,16 @@
                                     <Button Content="启动服务"
                                             Command="{Binding StartServiceCommand}"
                                             Style="{StaticResource PrimaryButton}"
-                                            HorizontalAlignment="Stretch" />
+                                            HorizontalAlignment="Stretch"
+                                            ToolTip="需要管理员权限，请先点击顶部“以管理员身份重启”"
+                                            ToolTipService.ShowOnDisabled="True" />
                                     <Button Grid.Column="2"
                                             Content="停止服务"
                                             Command="{Binding StopServiceCommand}"
                                             Style="{StaticResource DangerButton}"
-                                            HorizontalAlignment="Stretch" />
+                                            HorizontalAlignment="Stretch"
+                                            ToolTip="需要管理员权限，请先点击顶部“以管理员身份重启”"
+                                            ToolTipService.ShowOnDisabled="True" />
                                     <Button Grid.Row="2"
                                             Content="重启网关"
                                             Command="{Binding RestartGatewayCommand}"
@@ -541,7 +545,9 @@
                                             Content="重启服务（含 TUN）"
                                             Command="{Binding RestartServiceCommand}"
                                             Style="{StaticResource SecondaryButton}"
-                                            HorizontalAlignment="Stretch" />
+                                            HorizontalAlignment="Stretch"
+                                            ToolTip="需要管理员权限，请先点击顶部“以管理员身份重启”"
+                                            ToolTipService.ShowOnDisabled="True" />
                                 </Grid>
                                 <TextBlock Text="{Binding LastRestartText}"
                                            Style="{StaticResource Hint}"
@@ -589,13 +595,17 @@
                                                 Padding="10,5"
                                                 FontSize="12"
                                                 Height="30"
-                                                Margin="0,0,6,0" />
+                                                Margin="0,0,6,0"
+                                                ToolTip="需要管理员权限，请先点击顶部“以管理员身份重启”"
+                                                ToolTipService.ShowOnDisabled="True" />
                                         <Button Content="关闭"
                                                 Command="{Binding DisableAutostartCommand}"
                                                 Style="{StaticResource DangerButton}"
                                                 Padding="10,5"
                                                 FontSize="12"
-                                                Height="30" />
+                                                Height="30"
+                                                ToolTip="需要管理员权限，请先点击顶部“以管理员身份重启”"
+                                                ToolTipService.ShowOnDisabled="True" />
                                     </StackPanel>
                                 </Grid>
                             </StackPanel>
@@ -1050,10 +1060,12 @@
                                                 Content="保存并应用"
                                                 Command="{Binding SaveRulesAndApplyCommand}"
                                                 Style="{StaticResource PrimaryButton}"
-                                                Margin="8,0,0,0" />
+                                                Margin="8,0,0,0"
+                                                ToolTip="需要管理员权限，请先点击顶部“以管理员身份重启”"
+                                                ToolTipService.ShowOnDisabled="True" />
                                     </StackPanel>
                                 </Grid>
-                                <TextBlock Text="「仅保存」只写入配置；「保存并应用」会完整重启服务并中断现有连接。"
+                                <TextBlock Text="「仅保存」只写入配置；「保存并应用」需要管理员权限，会完整重启服务并中断现有连接。"
                                            Style="{StaticResource Hint}"
                                            Margin="0,10,0,0" />
                             </StackPanel>
