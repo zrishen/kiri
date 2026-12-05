@@ -5,8 +5,8 @@ from datetime import datetime, timedelta, timezone
 import sys
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gateway'))
-import endpoint_catalog as ec
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from gateway.upstream import endpoint_catalog as ec
 
 
 SOURCE = {
@@ -181,10 +181,10 @@ class DiscoveryTests(unittest.TestCase):
     def test_merge_host_ips_accumulates_sources_without_duplicates(self):
         value = {'hosts': {}}
         ec.merge_host_ips(value, 'node.example', ['1.1.1.1', '1.1.1.1'], 'dns')
-        ec.merge_host_ips(value, 'node.example', ['1.1.1.1', '2.2.2.2'], 'sakuracat-observed')
+        ec.merge_host_ips(value, 'node.example', ['1.1.1.1', '2.2.2.2'], 'probe')
         ips = value['hosts']['node.example']['ips']
         self.assertEqual(set(ips), {'1.1.1.1', '2.2.2.2'})
-        self.assertEqual(ips['1.1.1.1']['sources'], ['dns', 'sakuracat-observed'])
+        self.assertEqual(ips['1.1.1.1']['sources'], ['dns', 'probe'])
 
     def test_dns_parser_collects_all_ipv4_answers(self):
         def name(value):

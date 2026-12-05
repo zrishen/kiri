@@ -9,9 +9,9 @@ import unittest
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gateway'))
-from isolated_probes import configured_tags, probe_config
-from latency_selector import LatencySelector
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from gateway.upstream.isolated_probes import configured_tags, probe_config
+from gateway.upstream.latency_selector import LatencySelector
 
 
 class ProbeTests(unittest.TestCase):
@@ -26,7 +26,8 @@ class ProbeTests(unittest.TestCase):
     def test_configured_tags_reads_generated_outbounds(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / 'config.json').write_text(json.dumps({'outbounds': [
+            (root / 'config').mkdir()
+            (root / 'config/config.json').write_text(json.dumps({'outbounds': [
                 {'type': 'direct', 'tag': 'direct'},
                 {'type': 'trojan', 'tag': 'a'},
                 {'type': 'selector', 'tag': 'group'},
@@ -61,7 +62,7 @@ class ProbeTests(unittest.TestCase):
         context = Mock()
         context.__enter__ = Mock(return_value=SimpleNamespace(ports={'a': 1, 'b': 2}))
         context.__exit__ = Mock(return_value=False)
-        with patch('latency_selector.IsolatedProbePool', return_value=context):
+        with patch('gateway.upstream.latency_selector.IsolatedProbePool', return_value=context):
             results = selector._measure_candidates([{'tag': 'a'}, {'tag': 'b'}])
         speeds = {x['tag']: x['throughput_kbps'] for x in results}
         self.assertEqual(speeds, {'a': 30, 'b': 110})
@@ -80,7 +81,7 @@ class ProbeTests(unittest.TestCase):
                 response.begin()
                 conn = Mock()
                 conn.getresponse.return_value = response
-                with patch('latency_selector.http.client.HTTPSConnection', return_value=conn):
+                with patch('gateway.upstream.latency_selector.http.client.HTTPSConnection', return_value=conn):
                     result = selector._https_via_tun('test.invalid', '/', 1, expected, expected_bytes=expected)
                 self.assertEqual(result['ok'], ok)
                 if ok:

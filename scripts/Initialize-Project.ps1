@@ -5,7 +5,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-$localPath = Join-Path $Root 'settings.local.json'
+$ConfigDir = Join-Path $Root 'config'
+New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
+$localPath = Join-Path $ConfigDir 'settings.local.json'
 
 if ((Test-Path -LiteralPath $localPath) -and -not $Force) {
     Write-Output 'settings.local.json already exists; use -Force to regenerate detected values.'

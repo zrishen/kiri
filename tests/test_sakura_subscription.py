@@ -1,10 +1,12 @@
 import base64
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gateway'))
-import sakura_subscription as ss
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from gateway.upstream import sakura_subscription as ss
 
 
 def trojan(port, name):
@@ -81,6 +83,68 @@ class ParseTests(unittest.TestCase):
     def test_indonesia_is_not_confused_with_india(self):
         self.assertEqual(ss.detect_region('🇮🇩|印度尼西亚-IEPL 01'), '印度尼西亚')
         self.assertEqual(ss.detect_region('🇮🇳|印度-IEPL 01'), '印度')
+
+
+class UserInfoTests(unittest.TestCase):
+    def test_userinfo_traffic_is_parsed(self):
+        info = ss.parse_userinfo(
+            'upload=1024; download=2048; total=4096; expire=1700000000')
+        self.assertEqual(info['used'], 3072)
+        self.assertEqual(info['total'], 4096)
+        self.assertEqual(info['expire'], 1700000000)
+
+    def test_userinfo_without_usage_is_ignored(self):
+        self.assertIsNone(ss.parse_userinfo(None))
+        self.assertIsNone(ss.parse_userinfo(''))
+        self.assertIsNone(ss.parse_userinfo('not-a-userinfo-header'))
+
+    def test_userinfo_total_only_is_kept(self):
+        info = ss.parse_userinfo('total=4096')
+        self.assertEqual(info['total'], 4096)
+        self.assertNotIn('used', info)
+
+
+class SubscriptionNameTests(unittest.TestCase):
+    def test_utf8_filename_is_decoded(self):
+        self.assertEqual(
+            ss.content_disposition_name("attachment;filename*=UTF-8''SakuraCat"),
+            'SakuraCat')
+
+    def test_quoted_filename_is_unescaped(self):
+        self.assertEqual(
+            ss.content_disposition_name('attachment; filename="My%20Subscription.yaml"'),
+            'My Subscription.yaml')
+
+    def test_plain_filename_is_accepted(self):
+        self.assertEqual(
+            ss.content_disposition_name('attachment; filename=Primary'),
+            'Primary')
+
+    def test_missing_filename_is_ignored(self):
+        self.assertIsNone(ss.content_disposition_name(None))
+        self.assertIsNone(ss.content_disposition_name('attachment'))
+
+
+class SettingsTests(unittest.TestCase):
+    def write_settings(self, config, local):
+        (config/'settings.json').write_text(json.dumps({
+            'PhysicalInterface': 'test', 'PythonPath': 'python',
+            'SubscriptionUrl': ''
+        }), encoding='utf-8')
+        if local is not None:
+            (config/'settings.local.json').write_text(json.dumps(local), encoding='utf-8')
+
+    def test_subscription_url_prefers_local_config(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary)
+            self.write_settings(config, {'SubscriptionUrl': 'https://example.invalid/sub'})
+            self.assertEqual(ss.subscription_url(config/'settings.json'), 'https://example.invalid/sub')
+
+    def test_subscription_url_is_empty_when_not_configured(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary)
+            self.write_settings(config, None)
+            self.assertEqual(ss.subscription_url(config/'settings.json'), '')
 
 
 if __name__ == '__main__':

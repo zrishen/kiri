@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>LocalGateway.Gui</AssemblyName>
+    <RootNamespace>LocalGateway.Gui</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\local-gateway.ico</ApplicationIcon>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <!--
+      The console has no PackageReference items. Disable the NuGet audit so a
+      restore never waits on nuget.org when the machine is offline; the
+      runtime packs used by publish are resolved from the local package cache.
+    -->
+    <NuGetAudit>false</NuGetAudit>
+    <!--
+      DPI awareness is declared in app.manifest for WPF. WFAC010 is a WinForms
+      analyzer suggestion that does not apply to a WPF application that only
+      borrows NotifyIcon from WinForms.
+    -->
+    <NoWarn>$(NoWarn);WFAC010</NoWarn>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Product>local-gateway 控制台</Product>
+    <AssemblyTitle>local-gateway 控制台</AssemblyTitle>
+    <Description>Local desktop console for the local-gateway PowerShell control scripts.</Description>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\local-gateway.ico" />
+    <Resource Include="Assets\local-gateway.png" />
+  </ItemGroup>
+
+</Project>

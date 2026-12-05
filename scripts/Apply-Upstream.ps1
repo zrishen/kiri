@@ -1,57 +1,32 @@
-param([switch]$SkipUpdate, [switch]$Fallback)
-. "$PSScriptRoot\..\Common.ps1"
+param([switch]$SkipUpdate)
+. "$PSScriptRoot\Common.ps1"
 if (-not (Test-Elevated)) { throw 'Applying the upstream requires administrator privileges.' }
 
 $outboundsFile = Join-Path $StateDir 'sakura-outbounds.json'
-$disabledFile = "$outboundsFile.disabled"
-$urlFile = Join-Path $StateDir 'sakura-subscription-url.txt'
-$disabledUrlFile = "$urlFile.disabled"
 
-if ($Fallback) {
-    if (-not (Test-TcpPort $Settings.SakuraHost $Settings.SakuraPort)) {
-        throw 'SakuraCat local proxy is not available; start SakuraCat before falling back.'
+if (-not $SkipUpdate) {
+    if ([string]::IsNullOrWhiteSpace([string]$Settings.SubscriptionUrl)) {
+        throw 'Subscription URL is not configured. Set SubscriptionUrl in config\settings.local.json or run .\scripts\Import-SakuraSubscription.ps1 first.'
     }
-    if (Test-Path -LiteralPath $outboundsFile) {
-        Move-Item -LiteralPath $outboundsFile -Destination $disabledFile -Force
-    }
-    if (Test-Path -LiteralPath $urlFile) {
-        Move-Item -LiteralPath $urlFile -Destination $disabledUrlFile -Force
-    }
-} else {
-    if (-not (Test-Path -LiteralPath $urlFile) -and (Test-Path -LiteralPath $disabledUrlFile)) {
-        Move-Item -LiteralPath $disabledUrlFile -Destination $urlFile -Force
-    }
-    if (-not $SkipUpdate) {
-        if (-not (Test-Path -LiteralPath $urlFile)) {
-            throw 'Subscription URL is not configured. Run .\scripts\Import-SakuraSubscription.ps1 first.'
-        }
-        & "$Root\Update-SakuraUpstream.ps1" -Force
-        if ($LASTEXITCODE -ne 0) { throw 'Subscription refresh failed; the running configuration was not changed.' }
-    }
-    if (-not (Test-Path -LiteralPath $outboundsFile)) {
-        throw 'Embedded subscription is not imported. Run .\scripts\Import-SakuraSubscription.ps1 first.'
-    }
-    $embedded = Get-Content -LiteralPath $outboundsFile -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ([int]$embedded.count -lt 1) { throw 'Embedded subscription contains no nodes.' }
+    & "$PSScriptRoot\Update-SakuraUpstream.ps1" -Force
+    if ($LASTEXITCODE -ne 0) { throw 'Subscription refresh failed; the running configuration was not changed.' }
 }
+if (-not (Test-Path -LiteralPath $outboundsFile)) {
+    throw 'Embedded subscription is not imported. Run .\scripts\Import-SakuraSubscription.ps1 first.'
+}
+$embedded = Get-Content -LiteralPath $outboundsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+if ([int]$embedded.count -lt 1) { throw 'Embedded subscription contains no nodes.' }
 
-$configPath = Join-Path $Root 'config.json'
+$configPath = Join-Path $ConfigDir 'config.json'
 $backupPath = Join-Path $StateDir 'config.before-upstream.json'
 if (Test-Path -LiteralPath $configPath) { Copy-Item -LiteralPath $configPath -Destination $backupPath -Force }
 try {
-    & "$Root\Generate-Config.ps1" | Out-Null
+    & "$PSScriptRoot\Generate-Config.ps1" | Out-Null
     $generated = Get-Content -LiteralPath (Join-Path $StateDir 'upstream.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-    $expected = if ($Fallback) { 'sakuracat' } else { 'subscription' }
-    if ($generated.Mode -ne $expected) {
-        throw "Generated config selected $($generated.Mode), expected $expected."
+    if ($generated.Mode -ne 'split') {
+        throw "Generated config selected $($generated.Mode), expected split."
     }
 } catch {
-    if ($Fallback -and (Test-Path -LiteralPath $disabledFile) -and -not (Test-Path -LiteralPath $outboundsFile)) {
-        Move-Item -LiteralPath $disabledFile -Destination $outboundsFile -Force
-    }
-    if ($Fallback -and (Test-Path -LiteralPath $disabledUrlFile) -and -not (Test-Path -LiteralPath $urlFile)) {
-        Move-Item -LiteralPath $disabledUrlFile -Destination $urlFile -Force
-    }
     if (Test-Path -LiteralPath $backupPath) { Copy-Item -LiteralPath $backupPath -Destination $configPath -Force }
     throw
 }
@@ -80,16 +55,13 @@ do {
 } while ((Get-Date) -lt $deadline)
 if (-not $newPid) { throw 'Core did not restart within 40 seconds.' }
 
-& "$Root\Restart-Gateway.ps1"
-if ($LASTEXITCODE -ne 0) {
-    throw 'Core switched, but the gateway restart failed. Run Restart-Gateway.ps1 manually.'
-}
+& "$PSScriptRoot\Restart-Gateway.ps1"
+if ($LASTEXITCODE -ne 0) { throw 'Core switched, but the gateway restart failed. Run .\scripts\Restart-Gateway.bat manually.' }
 Start-Sleep -Seconds 2
 $mode = Get-Content -LiteralPath (Join-Path $StateDir 'mode.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-$expectedMode = if ($Fallback) { 'sakuracat' } else { 'subscription' }
-if ($mode.upstream -ne $expectedMode) {
-    Write-Warning "Gateway has not reported $expectedMode mode yet: $($mode.upstream)"
+if ($mode.foreign -ne 'subscription') {
+    Write-Warning "Gateway has not reported the foreign upstream yet: $($mode.foreign)"
 }
 
-Write-StateJson (Join-Path $StateDir 'upstream-apply.json') @{Ok=$true;Mode=$expectedMode;OldCorePid=$oldPid;NewCorePid=$newPid;At=(Get-Date -Format o)}
-Write-Output ("Embedded upstream applied ({0}). Core PID {1} -> {2}." -f $expectedMode, $oldPid, $newPid)
+Write-StateJson (Join-Path $StateDir 'upstream-apply.json') @{Ok=$true;Mode='split';OldCorePid=$oldPid;NewCorePid=$newPid;At=(Get-Date -Format o)}
+Write-Output ("Sakura foreign upstream applied. Core PID {0} -> {1}." -f $oldPid, $newPid)

@@ -3,8 +3,8 @@ from pathlib import Path
 import sys
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gateway'))
-import route_policy as rp
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from gateway.upstream import route_policy as rp
 
 
 def result(effective, body=None, first=900, chatgpt=True, ok=True,

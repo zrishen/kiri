@@ -1,5 +1,5 @@
 param([string]$Region = '', [switch]$List)
-. "$PSScriptRoot\..\Common.ps1"
+. "$PSScriptRoot\Common.ps1"
 
 $outboundsFile = Join-Path $StateDir 'sakura-outbounds.json'
 if (-not (Test-Path -LiteralPath $outboundsFile)) {
@@ -37,6 +37,18 @@ if ($List -or -not $Region) {
     exit 0
 }
 
+$selectionFile = Join-Path $StateDir 'node-selection.json'
+if (Test-Path -LiteralPath $selectionFile) {
+    try {
+        $selection = Get-Content -LiteralPath $selectionFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ([string]$selection.mode -eq 'manual') {
+            throw 'Manual node selection is active. Run .\scripts\Select-SakuraNode.ps1 -Mode Auto first.'
+        }
+    } catch {
+        if ($_.Exception.Message -like 'Manual node selection*') { throw }
+    }
+}
+
 $match = $rows | Where-Object { $_.Region -eq $Region -or $_.Code -eq $Region -or $_.Group -eq $Region } | Select-Object -First 1
 if (-not $match) {
     throw "Unknown region: $Region. Run .\scripts\Switch-SakuraRegion.ps1 -List to see available regions."
@@ -47,9 +59,9 @@ $headers = @{ Authorization = "Bearer $secret"; 'Content-Type' = 'application/js
 $body = @{ name = $match.Group } | ConvertTo-Json -Compress
 Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:$($Settings.ControllerPort)/proxies/sakura" -Headers $headers -Body $body -TimeoutSec 5 | Out-Null
 
-$settingsPath = Join-Path $Root 'settings.local.json'
+$settingsPath = Join-Path $ConfigDir 'settings.local.json'
 if (-not (Test-Path -LiteralPath $settingsPath)) {
-    $settingsPath = Join-Path $Root 'settings.json'
+    $settingsPath = Join-Path $ConfigDir 'settings.json'
 }
 $settings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $settings | Add-Member -NotePropertyName SakuraRegion -NotePropertyValue $match.Region -Force
@@ -66,5 +78,6 @@ $pool = @($Settings.SakuraSelectionRegions | Where-Object { $_ })
 if ($pool.Count -gt 1) {
     Write-Warning ("Automatic selection is active across {0}; this manual region is a temporary override and the selector may move back to another pool region." -f ($pool -join ', '))
 }
-& $Settings.PythonPath -B (Join-Path $Root 'gateway\latency_selector.py') --once
+Push-Location $Root
+try { & $Settings.PythonPath -B -m gateway.upstream.latency_selector --once } finally { Pop-Location }
 if ($LASTEXITCODE -ne 0) { Write-Warning 'Region switched, but the latency probe did not find a verified node yet.' }

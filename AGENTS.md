@@ -2,13 +2,13 @@
 
 ## 硬边界
 
-生产是单网关进程直接监听 `8799`，重启会短暂中断，不使用双后端或滚动刷新。任何修改不得影响：
+生产是单网关进程直接监听 `8799`，重启会短暂中断，不使用双后端或滚动刷新。数据面固定为网关 TUN `tun` 加 Sakura 订阅上游；不要恢复 SakuraCat 应用、系统代理或直连兜底。任何修改不得影响：
 
 - 系统代理、TUN、防火墙、DNS、sing-box 和生产进程
-- 生产 `state/`、`logs/`、`config.json`、`settings.local.json`
+- 生产 `state/`、`logs/`、`config/config.json`、`config/settings.local.json`
 - 已经建立、不能中断的长流
 
-开发可以直接在当前检出进行，但不得启动第二个实例占用 `8799`，不得复用生产 `state/`、`logs/`、`config.json` 或 `settings.local.json` 做实验，也不得手工修改 PID/运行时状态文件。
+开发可以直接在当前检出进行，但不得启动第二个实例占用 `8799`，不得复用生产 `state/`、`logs/`、`config/config.json` 或 `config/settings.local.json` 做实验，也不得手工修改 PID/运行时状态文件。
 
 生产只用于发布后的健康检查、进程/端口检查、配置一致性检查和最小代表请求，不用于探索或验证新功能。
 
@@ -21,14 +21,16 @@
 5. 分开判断本地行为与真实网络/上游行为；端口正在监听不等于路由、进程监督或数据完整性正常。
 6. 无法安全建立完整影子环境时，不得声称已完成影子验证；应补充静态检查、配置差异检查和专项测试，并明确剩余风险。
 7. 不把密钥、Cookie、Authorization、提示词、请求正文或图片字节写入日志、测试夹具或提交。
+8. 桌面控制台的自动化验证使用 `--snapshot` 和 `--root <影子目录>`，不得在验证中触发启动、停止、重启、切换节点等变更动作；GUI 内点击这些按钮等同生产操作，只能由用户在场执行。
 
 ## 发布
 
-- 仅修改 Python 网关代码：使用 `.\Restart-Gateway.ps1` 重启单网关进程，sing-box 核心和 TUN 保持运行。
-- 修改 `Service.ps1`、`Supervisor.ps1`、生成配置、TUN 或系统路由：使用 `.\Restart-Service.ps1` 完整重启。
+- 仅修改 Python 网关代码：使用 `.\scripts\Restart-Gateway.bat` 重启单网关进程，sing-box 核心和 TUN 保持运行。
+- 修改 `scripts\Service.ps1`、生成配置、TUN 或系统路由：使用 `.\scripts\Restart-Service.bat` 完整重启。
 - 完整重启必须在同一次调用中连续完成 Stop/Start；脚本等待 `8799` 和 `Phase=running`，结果写入 `state/service-restart.json`。可由用户明确授权的 AI 会话执行。
 - 执行前确认没有必须保留的长流；若 AI 请求自身经过生产网关，先说明死锁风险并取得用户确认。
 - 替换后验证 `8799`、网关进程、sing-box 核心、健康检查和一次代表性端到端请求；失败立即止损、保留日志并回滚到已确认版本。
+- 仅修改 `gui/` 或 `scripts\Build-Gui.ps1` 时，用 `.\scripts\Build-Gui.ps1` 构建；产物在 `work\gui\publish\`，不重启服务和 TUN。
 - 报告实际验证过的修订、命令、测试结果和未覆盖风险。
 
 ## 清理
@@ -50,5 +52,5 @@
 
 - 未经明确授权，不把网关暴露到公网，也不削弱认证。
 - 本机覆盖配置和秘密不得进入 Git。
-- 安装、订阅、诊断等维护脚本位于 `scripts/`；`Service.ps1`、`Common.ps1`、`Generate-Config.ps1` 等运行时入口保留在根目录。
+- 所有 PowerShell、CMD 和 BAT 文件统一位于 `scripts/`；根目录只保留项目文档、配置目录、Python/测试/数据目录和 `gui/` 桌面控制台源码。
 - 可能造成生产停机或中断状态不明流式请求的修改，先报告约束，再决定是否执行。

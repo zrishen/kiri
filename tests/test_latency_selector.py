@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gateway'))
-import latency_selector as ls
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from gateway.upstream import latency_selector as ls
 
 
 class PickLowestTests(unittest.TestCase):
@@ -94,6 +94,18 @@ class SelectionQualityTests(unittest.TestCase):
         result = selector.select_once()
         self.assertEqual(result['tag'], 'b')
         self.assertFalse(result['quality_verified'])
+        self.assertEqual(selected, ['b'])
+
+    def test_google_capable_node_beats_a_faster_non_google_node(self):
+        selector, selected = self.selector_with(
+            {'a': 100, 'b': 400},
+            {'a': {'ok': True, 'throughput_kbps': 500, 'chatgpt_ok': True,
+                   'google_ok': False},
+             'b': {'ok': True, 'throughput_kbps': 150, 'chatgpt_ok': True,
+                   'google_ok': True}})
+        result = selector.select_once()
+        self.assertEqual(result['tag'], 'b')
+        self.assertTrue(result['google_ok'])
         self.assertEqual(selected, ['b'])
 
     def test_chatgpt_reachable_node_beats_a_faster_blocked_download(self):
@@ -381,6 +393,77 @@ class CrossRegionFallbackTests(unittest.TestCase):
         self.assertEqual(selector.pending_switch['previous_group'], 'region-kr')
         self.assertEqual(selector.pending_switch['switched_group'], 'region-us')
         self.assertTrue(selector.pending_switch['cross_region'])
+
+
+class SelectionModeTests(unittest.TestCase):
+    def selector(self, settings=None, state=None):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        (root / 'state').mkdir()
+        (root / 'state/controller-secret.txt').write_text('test-only', encoding='utf-8')
+        (root / 'state/sakura-outbounds.json').write_text(json.dumps({
+            'names': {'us-a': 'US A', 'us-b': 'US B', 'sg-a': 'SG A', 'jp-a': 'JP A'},
+            'region_groups': {
+                '美国': {'group': 'region-us', 'nodes': ['us-a', 'us-b']},
+                '新加坡': {'group': 'region-sg', 'nodes': ['sg-a']},
+                '日本': {'group': 'region-jp', 'nodes': ['jp-a']},
+            },
+        }), encoding='utf-8')
+        if state is not None:
+            (root / 'state/node-selection.json').write_text(
+                json.dumps(state), encoding='utf-8')
+        value = {
+            'ControllerPort': 1, 'MixedPort': 2,
+            'SakuraSelectionRegions': ['美国'],
+            'SakuraTunValidation': False,
+        }
+        value.update(settings or {})
+        return ls.LatencySelector(root, value)
+
+    def test_state_file_overrides_settings_and_preserves_original_node_name(self):
+        selector = self.selector(
+            settings={'SakuraNodeSelectionMode': 'auto', 'SakuraAutoScope': 'regions'},
+            state={'mode': 'manual', 'scope': 'all', 'node': 'us-b'})
+        self.assertEqual(selector.selection_mode, 'manual')
+        self.assertEqual(selector.auto_scope, 'all')
+        self.assertEqual(selector.manual_node, 'us-b')
+        self.assertEqual(selector._manual_member()['name'], 'US B')
+
+    def test_invalid_manual_without_a_node_falls_back_to_auto(self):
+        selector = self.selector(state={'mode': 'manual', 'node': ''})
+        self.assertEqual(selector.selection_mode, 'auto')
+
+    def test_manual_selection_applies_the_original_tag_without_a_scan(self):
+        selector = self.selector(state={'mode': 'manual', 'scope': 'regions', 'node': 'us-b'})
+        selector._set_group = Mock()
+        selector._set_top_region = Mock()
+        selector._measure_candidates = Mock(side_effect=AssertionError('must not scan'))
+        result = selector.select_once()
+        self.assertEqual(result['tag'], 'us-b')
+        self.assertEqual(result['name'], 'US B')
+        self.assertEqual(result['selection_mode'], 'manual')
+        selector._set_group.assert_called_once_with('region-us', 'us-b')
+        selector._set_top_region.assert_called_once_with('region-us')
+        snapshot = json.loads(
+            (selector.root / 'state/sakura-selection.json').read_text(encoding='utf-8'))
+        self.assertEqual(snapshot['selection_mode'], 'manual')
+        self.assertEqual(snapshot['active_tag'], 'us-b')
+        self.assertTrue(snapshot['applied'])
+
+    def test_auto_scope_all_uses_regions_outside_the_whitelist(self):
+        selector = self.selector(
+            state={'mode': 'auto', 'scope': 'all', 'node': ''})
+        regions, members = selector._selection_members(selector.state())
+        self.assertEqual(set(regions), {'美国', '新加坡', '日本'})
+        self.assertIn('jp-a', {item['tag'] for item in members})
+
+    def test_auto_scope_regions_keeps_the_whitelist(self):
+        selector = self.selector(
+            state={'mode': 'auto', 'scope': 'regions', 'node': ''})
+        regions, members = selector._selection_members(selector.state())
+        self.assertEqual(regions, ['美国'])
+        self.assertNotIn('jp-a', {item['tag'] for item in members})
 
 
 class HealthAwareSelectionTests(unittest.TestCase):
@@ -774,7 +857,8 @@ class SnapshotAndRestartTests(unittest.TestCase):
             'region_groups': {'Region': {'group': 'region-group', 'nodes': ['a', 'b']}},
         }), encoding='utf-8')
         if config is not None:
-            (root / 'config.json').write_text(json.dumps(config), encoding='utf-8')
+            (root / 'config').mkdir()
+            (root / 'config/config.json').write_text(json.dumps(config), encoding='utf-8')
         return ls.LatencySelector(root, {
             'ControllerPort': 1, 'MixedPort': 2,
             'SakuraMinimumThroughputKBps': 20, 'SakuraTunValidation': False,
@@ -816,7 +900,7 @@ class SnapshotAndRestartTests(unittest.TestCase):
         context = Mock()
         context.__enter__ = Mock(return_value=SimpleNamespace(ports={'a': 1}))
         context.__exit__ = Mock(return_value=False)
-        with patch('latency_selector.IsolatedProbePool', return_value=context) as pool:
+        with patch('gateway.upstream.latency_selector.IsolatedProbePool', return_value=context) as pool:
             result = selector._measure_candidates([{'tag': 'a'}, {'tag': 'missing'}])
         self.assertEqual([item['tag'] for item in result], ['a'])
         self.assertEqual(pool.call_args[0][1], ['a'])
@@ -829,8 +913,8 @@ class SnapshotAndRestartTests(unittest.TestCase):
         context = Mock()
         context.__enter__ = Mock(return_value=SimpleNamespace(ports={'a': 1, 'b': 2}))
         context.__exit__ = Mock(return_value=False)
-        with patch('latency_selector.IsolatedProbePool', return_value=context), \
-                patch('latency_selector.time.monotonic',
+        with patch('gateway.upstream.latency_selector.IsolatedProbePool', return_value=context), \
+                patch('gateway.upstream.latency_selector.time.monotonic',
                       side_effect=[0.0, 0.0, 11.0, 12.0]):
             result = selector._measure_candidates([{'tag': 'a'}, {'tag': 'b'}])
         self.assertEqual([item['tag'] for item in result], ['a'])

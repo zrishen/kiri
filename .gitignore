@@ -2,18 +2,10 @@
 /logs/
 /work/
 
-# Generated kernel configuration
-/config.json
-/config.proxy.json
-/config.next.json
-/config.stage.json
-/config.*.json
-/config*.json.stage
-/config*.json.previous
-
-# Machine-local overrides and secrets
-/settings.local.json
-/gateway/*.local.json
+# Generated kernel configuration and machine-local overrides
+/config/*
+!/config/settings.json
+!/config/README.md
 /tools/network/
 
 # Runtime state and secrets; third-party model configuration lives in gateway/
@@ -23,10 +15,10 @@
 /bin/*
 !/bin/source.json
 
-# Routing rules are deployable assets
-/rules/*
-!/rules/source.json
-!/rules/*.srs
+# Desktop console build output and IDE state
+/gui/bin/
+/gui/obj/
+/.vs/
 
 __pycache__/
 *.pyc

@@ -4,8 +4,8 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gateway'))
-import stable_json
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from gateway.core import stable_json
 
 
 class StableJsonTests(unittest.TestCase):
