@@ -1,6 +1,6 @@
 # 架构
 
-**Kiri（雾径）** 是一个纯 Electron + TypeScript 实现的本地 Windows 代理网关与透明 TUN 分流控制台：所有 IP 包进入内置 `sing-box`，兼容的 Trojan 订阅提供国外节点，`DomesticUpstream` 提供国内 VPS 兜底。项目不接管系统代理，也不依赖外部 Python、.NET 或 SakuraCat 应用。
+**Kiri（可狸）** 是一个纯 Electron + TypeScript 实现的本地 Windows 代理网关与透明 TUN 分流控制台：所有 IP 包进入内置 `sing-box`，兼容的 Trojan 订阅提供国外节点，`DomesticUpstream` 提供国内 VPS 兜底。项目不接管系统代理，也不依赖外部 Python、.NET 或 SakuraCat 应用。
 
 ## 数据流
 

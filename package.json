@@ -2,7 +2,7 @@
   "name": "kiri",
   "productName": "Kiri",
   "version": "1.0.0",
-  "description": "Kiri (雾径) — 智能三路分流与透明 TUN 桌面代理网关",
+  "description": "Kiri (可狸) — 智能三路分流与透明 TUN 桌面代理网关",
   "author": "Kiri Contributors",
   "license": "GPL-3.0-or-later",
   "main": "dist/main/index.js",

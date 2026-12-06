@@ -250,7 +250,7 @@ if (cli.helper) {
       if (!shownTrayHint && tray) {
         shownTrayHint = true;
         tray.displayBalloon({
-          title: 'Kiri 雾径',
+          title: 'Kiri 可狸',
           content: '窗口已最小化到系统托盘，双击图标可重新打开。',
         });
       }
@@ -268,7 +268,7 @@ if (cli.helper) {
       : nativeImage.createEmpty();
 
     tray = new Tray(trayIcon);
-    tray.setToolTip('Kiri — 雾径控制台');
+    tray.setToolTip('Kiri 可狸');
     tray.on('double-click', restoreMainWindow);
 
     const menu = Menu.buildFromTemplate([

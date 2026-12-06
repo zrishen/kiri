@@ -1,4 +1,4 @@
-# Kiri (雾径)
+# Kiri (可狸)
 
 [简体中文](README.md) | English
 

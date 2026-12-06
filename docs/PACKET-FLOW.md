@@ -1,6 +1,6 @@
 # 普通应用流量路径
 
-本文描述 **Kiri（雾径）** 单网关 TUN 架构下，普通应用（浏览器、VS Code、系统更新等）的 IP 包路径。文中的 `sakura-region-jp` / `sakura-041` 仅为运行时示例。
+本文描述 **Kiri（可狸）** 单网关 TUN 架构下，普通应用（浏览器、VS Code、系统更新等）的 IP 包路径。文中的 `sakura-region-jp` / `sakura-041` 仅为运行时示例。
 
 ## 路径
 

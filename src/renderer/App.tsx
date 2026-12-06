@@ -518,7 +518,7 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">Kiri</div>
-            <div className="brand-sub">雾径网关</div>
+            <div className="brand-sub">可狸网关</div>
           </div>
         </div>
 

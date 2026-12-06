@@ -93,7 +93,7 @@ describe('subscription parser and updater', () => {
         'Content-Type': 'text/plain; charset=utf-8',
         'Content-Encoding': 'gzip',
         'Subscription-Userinfo': 'upload=1000; download=2000; total=10000',
-        'Content-Disposition': "attachment; filename*=UTF-8''%E9%9B%BE%E5%BE%84%E6%B5%8B%E8%AF%95",
+        'Content-Disposition': "attachment; filename*=UTF-8''%E5%8F%AF%E7%8B%B8%E6%B5%8B%E8%AF%95",
       });
       res.end(gzBody);
     });
@@ -111,7 +111,7 @@ describe('subscription parser and updater', () => {
         fs.readFileSync(path.join(tempRoot, 'state', 'sakura-subscription.json'), 'utf-8'),
       );
       expect(status.ok).toBe(true);
-      expect(status.name).toBe('雾径测试');
+      expect(status.name).toBe('可狸测试');
       expect(status.traffic.used).toBe(3000);
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));

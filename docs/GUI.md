@@ -1,6 +1,6 @@
 # 桌面控制台
 
-**Kiri（雾径）** 桌面控制台基于 Electron 35 + React 19 + TypeScript 构建，将日常开关、节点测速、订阅管理与分流规则集中到单个 `Kiri.exe` 中，无需外部 Python 或 .NET 运行时。
+**Kiri（可狸）** 桌面控制台基于 Electron 35 + React 19 + TypeScript 构建，将日常开关、节点测速、订阅管理与分流规则集中到单个 `Kiri.exe` 中，无需外部 Python 或 .NET 运行时。
 
 ## 设计与安全边界
 

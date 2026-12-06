@@ -67,7 +67,7 @@ exports.default = async function afterPack(context) {
     vi.setProductVersion(v1, v2, v3, v4, langEntry.lang);
     vi.setStringValues(langEntry, {
       ProductName: 'Kiri',
-      FileDescription: 'Kiri (雾径)',
+      FileDescription: 'Kiri',
       InternalName: 'Kiri',
       OriginalFilename: `${productFilename}.exe`,
       CompanyName: 'Kiri Contributors',

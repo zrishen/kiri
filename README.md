@@ -1,8 +1,8 @@
-# Kiri (雾径)
+# Kiri (可狸)
 
 简体中文 | [English](README.en.md)
 
-**Kiri（雾径）** 是一个在本机运行的 Windows 桌面代理网关与透明 TUN 分流控制台（Electron + TypeScript + 内置 `sing-box`），开箱即用，无外部 Python / .NET 运行时依赖。
+**Kiri（可狸）** 是一个在本机运行的 Windows 桌面代理网关与透明 TUN 分流控制台（Electron + TypeScript + 内置 `sing-box`），开箱即用，无外部 Python / .NET 运行时依赖。
 
 ## 核心能力
 
