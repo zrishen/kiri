@@ -159,7 +159,7 @@ export function App() {
 
   const isBusy = busyAction !== null;
   const tunEnabled = Boolean(snap?.network.tunEnabled);
-  const canOperate = !isBusy && !testingNodes;
+  const canOperate = !isBusy;
   const isServiceRunning = Boolean(snap?.service.phase === 'running' && snap?.ports.publicOpen);
   const currentProxyMode = normalizeUiProxyMode(snap?.mode.proxy);
 
@@ -310,6 +310,7 @@ export function App() {
 
   useEffect(() => {
     if (
+      tab === 'nodes' &&
       !startupTestedRef.current &&
       snap &&
       snap.ports.controllerOpen &&
@@ -319,10 +320,10 @@ export function App() {
       startupTestedRef.current = true;
       const timer = window.setTimeout(() => {
         void runDelayTests(snap.catalog.nodes);
-      }, 800);
+      }, 400);
       return () => window.clearTimeout(timer);
     }
-  }, [snap, testingNodes, runDelayTests]);
+  }, [tab, snap, testingNodes, runDelayTests]);
 
   const activeNodeTag = pendingTag || snap?.node.tag || null;
   const activeNodeName = useMemo(() => {
@@ -951,7 +952,7 @@ export function App() {
                 <div className="row-gap">
                   <button
                     className="btn btn-secondary sm"
-                    disabled={!canOperate || visibleNodes.length === 0}
+                    disabled={!canOperate || testingNodes || visibleNodes.length === 0}
                     onClick={() => void runDelayTests(visibleNodes)}
                   >
                     测试延迟 ({visibleNodes.length})
