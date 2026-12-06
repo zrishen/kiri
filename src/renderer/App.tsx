@@ -11,11 +11,11 @@ declare global {
 
 type TabKey = 'overview' | 'nodes' | 'upstreams' | 'rules';
 
-const PAGE_META: Record<TabKey, { title: string; subtitle: string }> = {
-  overview: { title: '概览', subtitle: '运行状态、路由模式与流量接管开关' },
-  nodes: { title: '节点', subtitle: '选择国外代理节点、按地区筛选并测试延迟' },
-  upstreams: { title: '线路配置', subtitle: '管理国外订阅节点与国内代理出站（VPS）' },
-  rules: { title: '分流规则', subtitle: '独立管理直连域名与国外分流名单' },
+const PAGE_META: Record<TabKey, { title: string }> = {
+  overview: { title: '概览' },
+  nodes: { title: '节点' },
+  upstreams: { title: '线路配置' },
+  rules: { title: '分流规则' },
 };
 
 function formatPhase(phase: string): string {
@@ -564,7 +564,6 @@ export function App() {
         <header className="top-bar">
           <div>
             <div className="page-title">{PAGE_META[tab].title}</div>
-            <div className="page-subtitle">{PAGE_META[tab].subtitle}</div>
           </div>
           <div className="top-actions">
             <span className="updated-text">{lastUpdated}</span>
@@ -601,7 +600,6 @@ export function App() {
                     </div>
                     <div className="hero-meta">
                       <span>{intakeSummary}</span>
-                      {snap?.service.corePid && <span>· Core PID {snap.service.corePid}</span>}
                     </div>
                   </div>
                 </div>
@@ -663,40 +661,37 @@ export function App() {
               {/* 4-Mode Selector Card */}
               <section className="card">
                 <div className="card-head">
-                  <div>
-                    <div className="card-title">代理路由模式</div>
-                    <div className="card-hint">毫秒级热切换，私有与局域网地址始终直连。</div>
-                  </div>
+                  <div className="card-title">代理模式</div>
                   {snap?.node.name && (
                     <button
                       type="button"
                       className="pill accent clickable"
                       onClick={() => setTab('nodes')}
-                      title="点击前往节点页切换"
+                      title="点击切换节点"
                     >
                       国外节点：{activeNodeName}
                     </button>
                   )}
                 </div>
 
-                <div className="mode-grid" role="radiogroup" aria-label="代理路由模式">
+                <div className="mode-grid" role="radiogroup" aria-label="代理模式">
                   {(
                     [
-                      ['Rule', '规则', '直连/国外/国内三路分流', false, undefined],
-                      ['Direct', '直连', '全部公网走物理网卡直连', false, undefined],
+                      ['Rule', '规则', '按域名自动分流', false, undefined],
+                      ['Direct', '直连', '全部直连', false, undefined],
                       [
                         'Domestic',
                         '国内代理',
-                        snap?.mode.domesticConfigured ? '全部公网走国内 VPS 出站' : '需先在「线路配置」填写',
+                        snap?.mode.domesticConfigured ? '全部走国内代理' : '请先在线路配置填写',
                         !snap?.mode.domesticConfigured,
-                        !snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内代理出站' : undefined,
+                        !snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内代理' : undefined,
                       ],
                       [
                         'Foreign',
                         '国外代理',
-                        (snap?.subscription.count ?? 0) > 0 ? '全部公网走国外订阅节点' : '需先在「线路配置」导入',
+                        (snap?.subscription.count ?? 0) > 0 ? '全部走国外节点' : '请先在线路配置导入',
                         (snap?.subscription.count ?? 0) === 0,
-                        (snap?.subscription.count ?? 0) === 0 ? '请先在「线路配置」中导入可用节点' : undefined,
+                        (snap?.subscription.count ?? 0) === 0 ? '请先在「线路配置」中导入订阅' : undefined,
                       ],
                     ] as Array<[ProxyMode, string, string, boolean, string | undefined]>
                   ).map(([modeKey, label, desc, disabled, tip]) => (
@@ -732,10 +727,7 @@ export function App() {
               <div className="overview-grid">
                 <section className="card">
                   <div className="card-head">
-                    <div>
-                      <div className="card-title">流量接管方式</div>
-                      <div className="card-hint">日常轻量开系统代理（免管理员）；全机接管开 TUN。</div>
-                    </div>
+                    <div className="card-title">流量接管</div>
                   </div>
 
                   <div className="switch-item">
@@ -749,10 +741,10 @@ export function App() {
                       </div>
                       <div className="switch-desc">
                         {snap?.systemProxy.ownedByKiri
-                          ? `浏览器等应用正经 127.0.0.1:${snap.ports.publicPort} 访问`
+                          ? `已接管 127.0.0.1:${snap.ports.publicPort}`
                           : snap?.systemProxy.enabled
-                            ? `当前为 ${snap.systemProxy.server || '其他代理'}，开启将切换为 Kiri`
-                            : '免管理员权限，接管浏览器等支持系统代理的应用'}
+                            ? `当前为 ${snap.systemProxy.server || '其他代理'}`
+                            : '接管浏览器等应用流量'}
                       </div>
                     </div>
                     <button
@@ -789,9 +781,7 @@ export function App() {
                         )}
                       </div>
                       <div className="switch-desc">
-                        {tunEnabled
-                          ? '全机透明接管（浏览器、终端、AI 工具与游戏）；首次开启自动提权一次'
-                          : '已关闭（可与其他 TUN 共存，且普通权限直接启停服务）'}
+                        {tunEnabled ? '全机透明接管已开启' : '接管本机全部应用流量'}
                       </div>
                     </div>
                     <button
@@ -827,21 +817,18 @@ export function App() {
 
                 <section className="card">
                   <div className="card-head">
-                    <div>
-                      <div className="card-title">线路与规则概览</div>
-                      <div className="card-hint">点击任意卡片快速跳转到对应配置页。</div>
-                    </div>
+                    <div className="card-title">线路与规则</div>
                   </div>
 
                   <div className="stat-tiles">
                     <button type="button" className="stat-tile" onClick={() => setTab('upstreams')}>
-                      <div className="stat-tile-label">国外订阅节点</div>
+                      <div className="stat-tile-label">国外节点</div>
                       <div className="stat-tile-value">
                         {snap?.subscription.count ? `${snap.subscription.count} 个可用` : '尚未导入'}
                       </div>
                     </button>
                     <button type="button" className="stat-tile" onClick={() => setTab('upstreams')}>
-                      <div className="stat-tile-label">国内代理（VPS）</div>
+                      <div className="stat-tile-label">国内代理</div>
                       <div
                         className="stat-tile-value"
                         style={{ color: snap?.mode.domesticConfigured ? 'var(--emerald)' : 'var(--amber)' }}
@@ -850,11 +837,11 @@ export function App() {
                       </div>
                     </button>
                     <button type="button" className="stat-tile" onClick={() => setTab('rules')}>
-                      <div className="stat-tile-label">直连域名名单</div>
+                      <div className="stat-tile-label">直连域名</div>
                       <div className="stat-tile-value">{snap?.mode.directDomains ?? 0} 条</div>
                     </button>
                     <button type="button" className="stat-tile" onClick={() => setTab('rules')}>
-                      <div className="stat-tile-label">国外分流名单</div>
+                      <div className="stat-tile-label">国外分流</div>
                       <div className="stat-tile-value">{snap?.mode.foreignDomains ?? 0} 条</div>
                     </button>
                   </div>
@@ -1078,7 +1065,7 @@ export function App() {
                   </div>
                 ) : (
                   <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    直接点击上方表格中的任意节点行即可立即切换并固定
+                    点击上方节点即可切换
                   </span>
                 )}
               </div>
@@ -1090,10 +1077,7 @@ export function App() {
               {/* Card 1: Foreign Subscription */}
               <section className="card">
                 <div className="card-head">
-                  <div>
-                    <div className="card-title">国外代理（订阅节点）</div>
-                    <div className="card-hint">导入兼容的 Trojan 订阅地址；地址仅保存在本机，界面与日志不展示原文。</div>
-                  </div>
+                  <div className="card-title">国外代理</div>
                   <span className={`pill ${(snap?.subscription.count ?? 0) > 0 ? 'ok' : 'warn'}`}>
                     {(snap?.subscription.count ?? 0) > 0 ? `${snap!.subscription.count} 个节点` : '未导入'}
                   </span>
@@ -1165,12 +1149,7 @@ export function App() {
               {/* Card 2: Domestic VPS Upstream */}
               <section className="card">
                 <div className="card-head">
-                  <div>
-                    <div className="card-title">国内代理（DomesticUpstream）</div>
-                    <div className="card-hint">
-                      配置单条 sing-box 出站对象（支持直接粘贴 <code>{`"DomesticUpstream": { ... }`}</code>，自动识别去壳）。
-                    </div>
-                  </div>
+                  <div className="card-title">国内代理</div>
                   <div className="row-gap">
                     {domesticSummary ? (
                       <span className="pill ok">{domesticSummary}</span>
@@ -1207,7 +1186,7 @@ export function App() {
 
                 <div className="row-gap" style={{ justifyContent: 'space-between', marginTop: 14 }}>
                   <span style={{ fontSize: 12, color: isDomesticDirty ? 'var(--amber)' : 'var(--text-muted)' }}>
-                    {isDomesticDirty ? '国内代理配置有未保存的修改' : '已与本地配置同步'}
+                    {isDomesticDirty ? '有未保存修改' : '已保存'}
                   </span>
                   <div className="row-gap">
                     <button
@@ -1247,12 +1226,12 @@ export function App() {
           {tab === 'rules' && (
             <div className="rules-page">
               <div className="flow-strip">
-                <strong style={{ color: 'var(--text-primary)' }}>三路分流顺序：</strong>
-                <span className="pill ok">直连域名 / 内网 → 物理网卡直连</span>
+                <strong style={{ color: 'var(--text-primary)' }}>分流顺序：</strong>
+                <span className="pill ok">直连域名</span>
                 <span>→</span>
-                <span className="pill accent">国外分流域名 → 国外订阅节点</span>
+                <span className="pill accent">国外分流</span>
                 <span>→</span>
-                <span className="pill">{snap?.mode.domesticConfigured ? '其余域名 → 国内代理兜底' : '其余域名 → 默认直连'}</span>
+                <span className="pill">{snap?.mode.domesticConfigured ? '国内代理兜底' : '默认直连'}</span>
               </div>
 
               <div className="rules-columns">
@@ -1261,19 +1240,15 @@ export function App() {
                     <div className="row-gap">
                       <span className="dot ok" />
                       <strong style={{ fontSize: 13.5 }}>直连域名</strong>
-                      <span className="pill ok">DirectDomains</span>
                     </div>
                     <span className="card-hint">共 {countActiveLines(directText)} 条</span>
-                  </div>
-                  <div className="card-hint" style={{ marginTop: 4 }}>
-                    每行一个域名后缀（如 <code>qq.com</code>），空行与 <code>#</code> 注释自动忽略。
                   </div>
                   <textarea
                     className="textarea"
                     spellCheck={false}
                     value={directText}
                     onChange={(e) => setDirectText(e.target.value)}
-                    placeholder={'每行一个域名后缀，例如：\nqq.com\nbilibili.com\nbaidu.com'}
+                    placeholder={'每行一个域名，例如：\nqq.com\nbilibili.com\nbaidu.com'}
                   />
                 </div>
 
@@ -1282,26 +1257,22 @@ export function App() {
                     <div className="row-gap">
                       <span className="dot accent" />
                       <strong style={{ fontSize: 13.5 }}>国外分流域名</strong>
-                      <span className="pill accent">ForeignDomains</span>
                     </div>
                     <span className="card-hint">共 {countActiveLines(foreignText)} 条</span>
-                  </div>
-                  <div className="card-hint" style={{ marginTop: 4 }}>
-                    命中后缀将走国外订阅节点并使用远程 DNS 防污染。
                   </div>
                   <textarea
                     className="textarea"
                     spellCheck={false}
                     value={foreignText}
                     onChange={(e) => setForeignText(e.target.value)}
-                    placeholder={'每行一个域名后缀，例如：\ngoogle.com\ngithub.com\nchatgpt.com'}
+                    placeholder={'每行一个域名，例如：\ngoogle.com\ngithub.com\nchatgpt.com'}
                   />
                 </div>
               </div>
 
               <div className="bottom-bar-card">
                 <span style={{ fontSize: 12, color: isRulesDirty ? 'var(--amber)' : 'var(--text-muted)' }}>
-                  {isRulesDirty ? '分流名单有未保存的修改' : '已与本地配置同步'}
+                  {isRulesDirty ? '有未保存修改' : '已保存'}
                 </span>
                 <div className="row-gap">
                   <button
