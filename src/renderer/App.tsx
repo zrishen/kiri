@@ -142,6 +142,7 @@ export function App() {
   const [statusIsError, setStatusIsError] = useState(false);
   const [statusVisible, setStatusVisible] = useState(false);
   const statusTimerRef = useRef<number | null>(null);
+  const busyToastTimerRef = useRef<number | null>(null);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
 
   // Nodes page state
@@ -188,6 +189,10 @@ export function App() {
   const isDomesticDirty = domesticText !== savedDomesticText;
 
   const showTransientStatus = useCallback((message: string, isError: boolean) => {
+    if (busyToastTimerRef.current !== null) {
+      window.clearTimeout(busyToastTimerRef.current);
+      busyToastTimerRef.current = null;
+    }
     setStatusIsError(isError);
     setStatusMessage(message);
     setStatusVisible(true);
@@ -200,7 +205,7 @@ export function App() {
         setStatusVisible(false);
         statusTimerRef.current = null;
       },
-      isError ? 7000 : 4000,
+      isError ? 5500 : 2400,
     );
   }, []);
 
@@ -261,9 +266,18 @@ export function App() {
       actionEpochRef.current += 1;
       activeActionRef.current = true;
       setBusyAction(label);
-      setStatusIsError(false);
-      setStatusMessage(`${label}…`);
-      setStatusVisible(true);
+      if (busyToastTimerRef.current !== null) {
+        window.clearTimeout(busyToastTimerRef.current);
+      }
+      // Only show loading toast if the operation actually takes > 240ms
+      busyToastTimerRef.current = window.setTimeout(() => {
+        busyToastTimerRef.current = null;
+        if (activeActionRef.current) {
+          setStatusIsError(false);
+          setStatusMessage(`${label}…`);
+          setStatusVisible(true);
+        }
+      }, 240);
       try {
         const res = await fn();
         showTransientStatus(res.message, !res.ok);
@@ -273,6 +287,10 @@ export function App() {
         showTransientStatus(`${label}失败：${msg}`, true);
         return { ok: false, message: msg };
       } finally {
+        if (busyToastTimerRef.current !== null) {
+          window.clearTimeout(busyToastTimerRef.current);
+          busyToastTimerRef.current = null;
+        }
         activeActionRef.current = false;
         setBusyAction(null);
         await refresh(true);
@@ -596,7 +614,7 @@ export function App() {
     return items.join(' · ');
   }, [snap]);
 
-  const showToast = isBusy || statusVisible;
+  const showToast = statusVisible && Boolean(statusMessage);
 
   return (
     <div className="app-shell">
@@ -1409,12 +1427,12 @@ export function App() {
 
         {showToast && statusMessage && (
           <div className={`toast-bar ${statusIsError ? 'error' : ''}`}>
-            <span>{statusMessage}</span>
-            {isBusy && (
-              <div className="progress-track">
-                <div className="progress-fill" />
-              </div>
+            {isBusy ? (
+              <span className="toast-spinner" aria-hidden="true" />
+            ) : (
+              <span className={`dot ${statusIsError ? 'danger' : 'ok'}`} aria-hidden="true" />
             )}
+            <span>{statusMessage}</span>
           </div>
         )}
       </main>
