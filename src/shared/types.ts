@@ -190,6 +190,7 @@ export interface KiriApi {
   probeNodeDelay(tag: string): Promise<NodeDelayResult>;
   saveRules(directDomains: string[], foreignDomains: string[], domesticUpstream?: Record<string, unknown>): Promise<ActionResponse>;
   saveAndApplyRules(directDomains: string[], foreignDomains: string[], domesticUpstream?: Record<string, unknown>): Promise<ActionResponse>;
+  testDomesticUpstream(outbound: Record<string, unknown>): Promise<ActionResponse>;
   installHelperService(): Promise<ActionResponse>;
   uninstallHelperService(): Promise<ActionResponse>;
   restartElevated(): Promise<ActionResponse>;

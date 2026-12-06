@@ -23,6 +23,7 @@ import {
   setKiriTunEnabled,
   startKiriService,
   stopKiriService,
+  testDomesticUpstreamConnectivity,
   uninstallKiriHelperService,
   writeDiagnosticSnapshot,
 } from '../core/service-control';
@@ -421,6 +422,9 @@ if (cli.helper) {
       'kiri:save-and-apply-rules',
       (_e, directDomains: string[], foreignDomains: string[], domesticUpstream?: Record<string, unknown>) =>
         runSerialized(() => saveAndApplyKiriRules(dataRoot, directDomains, foreignDomains, domesticUpstream)),
+    );
+    ipcMain.handle('kiri:test-domestic-upstream', (_e, outbound: Record<string, unknown>) =>
+      testDomesticUpstreamConnectivity(dataRoot, outbound),
     );
     ipcMain.handle('kiri:install-helper', () => runSerialized(() => installKiriHelperService(dataRoot)));
     ipcMain.handle('kiri:uninstall-helper', () => runSerialized(() => uninstallKiriHelperService(dataRoot)));

@@ -1,6 +1,8 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import {
   appendRotatingLog,
@@ -28,7 +30,7 @@ import {
   pingHelper,
   startHelperServer,
 } from './service-helper';
-import { loadSettings, updateLocalSettings } from './settings';
+import { loadSettings, resolveSingBoxBinary, updateLocalSettings } from './settings';
 import { importSubscriptionUrl, OutboundsPayload, updateSubscription } from './subscription';
 import {
   disableWindowsSystemProxy,
@@ -262,6 +264,11 @@ export async function collectDashboardSnapshot(
   const helperRunning = helperPing.running;
   const tunEnabled = settings.TunEnabled !== false;
 
+  const savedProxyMode = readTextSafe(path.join(stateDir, 'proxy-mode.txt'), '').trim();
+  const modeFromJson = typeof modeJson.mode === 'string' ? modeJson.mode.trim() : '';
+  const effectiveProxyMode =
+    httpProbe.reachable && modeFromJson ? modeFromJson : savedProxyMode || modeFromJson || 'Rule';
+
   return {
     root,
     elevated,
@@ -298,7 +305,7 @@ export async function collectDashboardSnapshot(
     http: httpProbe,
     autostart: cachedAutostart,
     mode: {
-      proxy: typeof modeJson.mode === 'string' ? modeJson.mode : '',
+      proxy: effectiveProxyMode,
       foreign: typeof modeJson.foreign === 'string' ? modeJson.foreign : null,
       region: typeof modeJson.region === 'string' ? modeJson.region : null,
       nodeName: typeof modeJson.node_name === 'string' ? modeJson.node_name : null,
@@ -917,6 +924,9 @@ export async function setKiriProxyMode(root: string, mode: ProxyMode): Promise<A
   }
 
   writeTextAtomic(path.join(root, 'state', 'proxy-mode.txt'), `${mode}\n`);
+  const modePath = path.join(root, 'state', 'mode.json');
+  const existingMode = readJsonSafe<Record<string, unknown>>(modePath, {});
+  writeJsonAtomic(modePath, { ...existingMode, mode });
   const label = PROXY_MODE_LABELS[mode] || mode;
 
   const secret = readTextSafe(path.join(root, 'state', 'controller-secret.txt'), '').trim();
@@ -1243,4 +1253,155 @@ export async function saveAndApplyKiriRules(
   const saved = saveKiriRules(root, directDomains, foreignDomains, domesticUpstream);
   if (!saved.ok) return saved;
   return restartKiriService(root);
+}
+
+function getEphemeralLoopbackPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address() as net.AddressInfo;
+      srv.close(() => resolve(addr.port));
+    });
+  });
+}
+
+export async function testDomesticUpstreamConnectivity(
+  root: string,
+  outbound: Record<string, unknown>,
+): Promise<ActionResponse> {
+  if (!outbound || typeof outbound !== 'object' || Array.isArray(outbound)) {
+    return { ok: false, message: '国内代理配置必须是 JSON 对象。' };
+  }
+  const typeVal = String(outbound.type || '').trim();
+  if (!typeVal) {
+    return { ok: false, message: '请先填写国内代理配置后再测试。' };
+  }
+  if (typeVal === 'selector' || typeVal === 'urltest') {
+    return { ok: false, message: 'DomesticUpstream 必须是单条出站对象，不能为 selector 或 urltest。' };
+  }
+
+  const singBox = resolveSingBoxBinary(root);
+  if (!fs.existsSync(singBox)) {
+    return { ok: false, message: `未找到 sing-box 核心文件：${singBox}` };
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-dom-test-'));
+  const cfgPath = path.join(tmpDir, 'test.json');
+  let child: ReturnType<typeof spawn> | null = null;
+
+  try {
+    const port = await getEphemeralLoopbackPort();
+    const probeOutbound: Record<string, unknown> = {
+      ...structuredClone(outbound),
+      tag: 'domestic',
+    };
+    const testConfig = {
+      log: { level: 'error' },
+      inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: port }],
+      outbounds: [probeOutbound],
+      route: { final: 'domestic' },
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(testConfig, null, 2), 'utf-8');
+
+    // 1. Schema validation via sing-box check
+    try {
+      execFileSync(singBox, ['check', '-c', cfgPath], {
+        stdio: 'pipe',
+        windowsHide: true,
+        timeout: 8000,
+      });
+    } catch (err) {
+      const stderr =
+        err && typeof err === 'object' && 'stderr' in err && Buffer.isBuffer((err as { stderr?: unknown }).stderr)
+          ? ((err as { stderr: Buffer }).stderr.toString('utf-8').trim().split(/\r?\n/).pop() || '')
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      return { ok: false, message: `配置校验未通过：${stderr || 'sing-box check 失败'}` };
+    }
+
+    // 2. End-to-end proxy handshake probe over isolated local mixed port
+    child = spawn(singBox, ['run', '-c', cfgPath], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      windowsHide: true,
+    });
+    let stderrBuf = '';
+    child.stderr?.on('data', (d: Buffer) => {
+      if (stderrBuf.length < 2048) stderrBuf += d.toString('utf-8');
+    });
+
+    let listening = false;
+    for (let i = 0; i < 30; i += 1) {
+      if (await probeTcpPort('127.0.0.1', port, 150)) {
+        listening = true;
+        break;
+      }
+      if (child.exitCode !== null) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!listening) {
+      return { ok: false, message: `临时测试核心启动失败：${stderrBuf.trim() || '端口未就绪'}` };
+    }
+
+    const started = Date.now();
+    const statusCode = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          family: 4,
+          method: 'GET',
+          path: 'http://connect.rom.miui.com/generate_204',
+          agent: false,
+          timeout: 8000,
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on('timeout', () => req.destroy(new Error('连接国内代理超时（8 秒）')));
+      req.on('error', reject);
+      req.end();
+    });
+    const elapsedMs = Date.now() - started;
+
+    if (statusCode >= 200 && statusCode < 500) {
+      return {
+        ok: true,
+        message: `国内代理连通正常（sing-box 校验通过，隧道实测 HTTP ${statusCode}，耗时 ${elapsedMs} ms）。`,
+      };
+    }
+    return {
+      ok: false,
+      message: `国内代理返回异常状态（HTTP ${statusCode}，耗时 ${elapsedMs} ms），请检查服务端配置。`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `国内代理连通测试失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    if (child && child.exitCode === null) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore
+      }
+      await new Promise((r) => setTimeout(r, 150));
+      if (child.exitCode === null) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // Ignore temp cleanup failure
+    }
+  }
 }

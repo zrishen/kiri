@@ -21,6 +21,7 @@ const api: KiriApi = {
     ipcRenderer.invoke('kiri:save-rules', directDomains, foreignDomains, domesticUpstream),
   saveAndApplyRules: (directDomains, foreignDomains, domesticUpstream) =>
     ipcRenderer.invoke('kiri:save-and-apply-rules', directDomains, foreignDomains, domesticUpstream),
+  testDomesticUpstream: (outbound) => ipcRenderer.invoke('kiri:test-domestic-upstream', outbound),
   installHelperService: () => ipcRenderer.invoke('kiri:install-helper'),
   uninstallHelperService: () => ipcRenderer.invoke('kiri:uninstall-helper'),
   restartElevated: () => ipcRenderer.invoke('kiri:restart-elevated'),

@@ -79,3 +79,58 @@ export function countActiveLines(text: string): number {
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith('#')).length;
 }
+
+export function parseDomesticUpstreamJson(rawText: string): {
+  ok: boolean;
+  value?: Record<string, unknown>;
+  error?: string;
+} {
+  const trimmed = String(rawText ?? '').trim();
+  if (!trimmed || trimmed === '{}') {
+    return { ok: true, value: {} };
+  }
+
+  // Strip optional trailing comma and support bare `"DomesticUpstream": { ... }` snippets
+  const withoutTrailingComma = trimmed.replace(/,\s*$/, '');
+  const candidate = /^["']?DomesticUpstream["']?\s*:/i.test(withoutTrailingComma)
+    ? `{${withoutTrailingComma}}`
+    : withoutTrailingComma;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `国内代理 JSON 格式错误：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: '国内代理配置必须是 JSON 对象。' };
+  }
+
+  let obj = parsed as Record<string, unknown>;
+  if (
+    'DomesticUpstream' in obj &&
+    obj.DomesticUpstream &&
+    typeof obj.DomesticUpstream === 'object' &&
+    !Array.isArray(obj.DomesticUpstream)
+  ) {
+    obj = obj.DomesticUpstream as Record<string, unknown>;
+  }
+
+  if (Object.keys(obj).length === 0) {
+    return { ok: true, value: {} };
+  }
+
+  const typeVal = String(obj.type || '').trim();
+  if (!typeVal) {
+    return { ok: false, error: '国内代理配置缺少必填字段 "type"（例如 vless / trojan / shadowsocks）。' };
+  }
+  if (typeVal === 'selector' || typeVal === 'urltest') {
+    return { ok: false, error: 'DomesticUpstream 必须是单条出站对象，不能为 selector 或 urltest。' };
+  }
+
+  return { ok: true, value: obj };
+}

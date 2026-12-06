@@ -13,6 +13,7 @@ import {
   isProxyServerOwnedByKiri,
   parseWindowsRegProxyOutput,
 } from '../src/core/system-proxy';
+import { parseDomesticUpstreamJson } from '../src/shared/domains';
 
 describe('system-proxy parsing, 4-mode config, and non-elevated proxy-only TUN toggle', () => {
   it('parses Windows Internet Settings registry output and isolates foreign system proxies', () => {
@@ -156,8 +157,27 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
       const snap = await collectDashboardSnapshot(tempRoot, false);
       expect(snap.network.tunEnabled).toBe(false);
       expect(snap.canControlService).toBe(true);
+      expect(snap.mode.proxy).toBe('Foreign');
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
+  });
+
+  it('parses DomesticUpstream JSON from bare objects, wrapped objects, or property snippets', () => {
+    const bare = parseDomesticUpstreamJson('{"type":"vless","server":"198.51.100.1","server_port":443}');
+    expect(bare.ok).toBe(true);
+    expect(bare.value?.type).toBe('vless');
+
+    const snippet = parseDomesticUpstreamJson('"DomesticUpstream": { "type": "vless", "server": "198.51.100.2" },');
+    expect(snippet.ok).toBe(true);
+    expect(snippet.value?.server).toBe('198.51.100.2');
+
+    const wrapped = parseDomesticUpstreamJson('{"DomesticUpstream":{"type":"trojan","server":"198.51.100.3"}}');
+    expect(wrapped.ok).toBe(true);
+    expect(wrapped.value?.type).toBe('trojan');
+
+    expect(parseDomesticUpstreamJson('{}').value).toEqual({});
+    expect(parseDomesticUpstreamJson('{"type":"selector"}').ok).toBe(false);
+    expect(parseDomesticUpstreamJson('not json').ok).toBe(false);
   });
 });

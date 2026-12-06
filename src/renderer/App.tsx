@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { countActiveLines, parseDomainLines } from '../shared/domains';
+import { countActiveLines, parseDomesticUpstreamJson, parseDomainLines } from '../shared/domains';
 import { ActionResponse, DashboardSnapshot, KiriApi, NodeDelayResult, ProxyMode } from '../shared/types';
 
 declare global {
@@ -128,6 +128,8 @@ export function App() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState('就绪');
   const [statusIsError, setStatusIsError] = useState(false);
+  const [statusVisible, setStatusVisible] = useState(false);
+  const statusTimerRef = useRef<number | null>(null);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
 
   // Nodes page state
@@ -152,7 +154,7 @@ export function App() {
   const [savedDirectText, setSavedDirectText] = useState('');
   const [savedForeignText, setSavedForeignText] = useState('');
   const [savedDomesticText, setSavedDomesticText] = useState('{}');
-  const [showDomesticEditor, setShowDomesticEditor] = useState(false);
+  const [showDomesticEditor, setShowDomesticEditor] = useState(true);
   const rulesInitializedRef = useRef(false);
 
   const isBusy = busyAction !== null;
@@ -206,27 +208,42 @@ export function App() {
     return () => window.clearInterval(id);
   }, [refresh]);
 
+  const showTransientStatus = useCallback((message: string, isError: boolean) => {
+    setStatusIsError(isError);
+    setStatusMessage(message);
+    setStatusVisible(true);
+    if (statusTimerRef.current !== null) {
+      window.clearTimeout(statusTimerRef.current);
+      statusTimerRef.current = null;
+    }
+    if (!isError) {
+      statusTimerRef.current = window.setTimeout(() => {
+        setStatusVisible(false);
+        statusTimerRef.current = null;
+      }, 4500);
+    }
+  }, []);
+
   const runAction = useCallback(
     async (label: string, fn: () => Promise<ActionResponse>) => {
       setBusyAction(label);
       setStatusIsError(false);
       setStatusMessage(`${label}…`);
+      setStatusVisible(true);
       try {
         const res = await fn();
-        setStatusIsError(!res.ok);
-        setStatusMessage(res.message);
+        showTransientStatus(res.message, !res.ok);
         return res;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setStatusIsError(true);
-        setStatusMessage(`${label}失败：${msg}`);
+        showTransientStatus(`${label}失败：${msg}`, true);
         return { ok: false, message: msg };
       } finally {
         setBusyAction(null);
         await refresh(true);
       }
     },
-    [refresh],
+    [refresh, showTransientStatus],
   );
 
   const askConfirm = (message: string, onConfirm: () => void, danger = false) => {
@@ -403,21 +420,31 @@ export function App() {
 
     let parsedDomestic: Record<string, unknown> | undefined;
     if (domesticText !== savedDomesticText) {
-      try {
-        const obj = JSON.parse(domesticText || '{}');
-        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-          return { ok: false, error: '国内兜底出站（DomesticUpstream）必须是合法 JSON 对象。' };
-        }
-        parsedDomestic = obj as Record<string, unknown>;
-      } catch (err) {
-        return {
-          ok: false,
-          error: `国内兜底出站 JSON 格式错误：${err instanceof Error ? err.message : String(err)}`,
-        };
+      const domRes = parseDomesticUpstreamJson(domesticText);
+      if (!domRes.ok) {
+        return { ok: false, error: domRes.error };
       }
+      parsedDomestic = domRes.value;
     }
 
     return { ok: true, direct: directRes.domains, foreign: foreignRes.domains, domestic: parsedDomestic };
+  };
+
+  const handleTestDomestic = () => {
+    const domRes = parseDomesticUpstreamJson(domesticText);
+    if (!domRes.ok) {
+      showTransientStatus(domRes.error || '国内代理配置格式无效', true);
+      return;
+    }
+    if (!domRes.value || Object.keys(domRes.value).length === 0) {
+      showTransientStatus('请先粘贴国内代理出站 JSON 配置后再测试。', true);
+      return;
+    }
+    const normalizedText = JSON.stringify(domRes.value, null, 2);
+    if (normalizedText !== domesticText) {
+      setDomesticText(normalizedText);
+    }
+    void runAction('测试国内代理连通性', () => window.kiri.testDomesticUpstream(domRes.value!));
   };
 
   const handleSaveRules = async (applyAfter: boolean) => {
@@ -459,7 +486,7 @@ export function App() {
   };
 
   const adminTooltip = undefined;
-  const showStatusBar = isBusy || statusIsError;
+  const showStatusBar = isBusy || statusIsError || statusVisible;
 
   return (
     <div className="app-shell">
@@ -670,9 +697,18 @@ export function App() {
                   <div className="routing-badges">
                     <span className="badge">直连名单 {snap?.mode.directDomains ?? 0} 条</span>
                     <span className="badge">国外名单 {snap?.mode.foreignDomains ?? 0} 条</span>
-                    <span className={`badge ${snap?.mode.domesticConfigured ? 'ok' : 'warn'}`}>
-                      国内代理：{snap?.mode.domesticConfigured ? '已配置' : '未配置'}
-                    </span>
+                    <button
+                      type="button"
+                      className={`badge ${snap?.mode.domesticConfigured ? 'ok' : 'warn'}`}
+                      style={{ border: 'none', cursor: 'pointer', font: 'inherit' }}
+                      title="点击前往「规则」页配置国内代理出站"
+                      onClick={() => {
+                        setShowDomesticEditor(true);
+                        setTab('rules');
+                      }}
+                    >
+                      国内代理：{snap?.mode.domesticConfigured ? '已配置' : '未配置（点此配置）'}
+                    </button>
                   </div>
 
                   <div className="divider" />
@@ -1129,23 +1165,38 @@ export function App() {
 
               <div className="rule-block">
                 <div className="rule-head">
-                  <button
-                    className="btn btn-secondary sm"
-                    onClick={() => setShowDomesticEditor((v) => !v)}
-                  >
-                    {showDomesticEditor ? '收起国内兜底出站配置' : '配置国内兜底出站（DomesticUpstream JSON）'}
-                  </button>
-                  <span className={`badge ${snap?.mode.domesticConfigured ? 'ok' : 'warn'}`}>
-                    {snap?.mode.domesticConfigured ? '已配置' : '未配置（可选，国内代理用）'}
-                  </span>
+                  <div className="row-gap">
+                    <span style={{ fontWeight: 600 }}>国内代理出站（DomesticUpstream JSON）</span>
+                    <span className={`badge ${snap?.mode.domesticConfigured ? 'ok' : 'warn'}`}>
+                      {snap?.mode.domesticConfigured ? '已配置' : '未配置（可选，国内代理用）'}
+                    </span>
+                  </div>
+                  <div className="row-gap">
+                    <button
+                      type="button"
+                      className="btn btn-secondary sm"
+                      disabled={!canOperate}
+                      onClick={handleTestDomestic}
+                    >
+                      测试连通性
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary sm"
+                      onClick={() => setShowDomesticEditor((v) => !v)}
+                    >
+                      {showDomesticEditor ? '收起' : '展开'}
+                    </button>
+                  </div>
                 </div>
                 {showDomesticEditor && (
                   <textarea
                     className="textarea"
-                    rows={6}
+                    rows={8}
                     spellCheck={false}
                     value={domesticText}
                     onChange={(e) => setDomesticText(e.target.value)}
+                    placeholder='直接粘贴单条出站对象，支持 { "type": "vless", ... } 或 "DomesticUpstream": { ... }'
                   />
                 )}
               </div>
