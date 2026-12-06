@@ -944,62 +944,58 @@ export function App() {
               </div>
 
               <div className="table-wrap">
-                <table className="node-table">
-                  <thead>
-                    <tr>
-                      <th style={{ width: 52, textAlign: 'center' }}>状态</th>
-                      <th>节点名称</th>
-                      <th style={{ width: 120 }}>地区</th>
-                      <th style={{ width: 120 }}>标签</th>
-                      <th style={{ width: 100 }}>延迟</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {visibleNodes.length === 0 ? (
-                      <tr>
-                        <td colSpan={5} style={{ textAlign: 'center', padding: 36, color: 'var(--text-muted)' }}>
-                          暂无可展示节点，请先前往「线路配置」导入订阅
-                        </td>
-                      </tr>
-                    ) : (
-                      visibleNodes.map((n) => {
-                        const isCurr = n.tag === activeNodeTag;
-                        const d = delays[n.tag];
-                        let delayText = '—';
-                        let delayClass = 'delay-muted';
-                        if (d?.status === 'testing') {
-                          delayText = '测试中…';
-                          delayClass = 'delay-testing';
-                        } else if (d?.status === 'ok' && d.delayMs !== null) {
-                          delayText = `${d.delayMs} ms`;
-                          delayClass = d.delayMs <= 160 ? 'delay-fast' : d.delayMs <= 360 ? 'delay-mid' : 'delay-err';
-                        } else if (d?.status === 'timeout') {
-                          delayText = '超时';
-                          delayClass = 'delay-err';
-                        } else if (d?.status === 'error') {
-                          delayText = '失败';
-                          delayClass = 'delay-err';
-                        }
+                <div className="node-list-head">
+                  <div style={{ textAlign: 'center' }}>状态</div>
+                  <div>节点名称</div>
+                  <div>地区</div>
+                  <div>标签</div>
+                  <div>延迟</div>
+                </div>
+                <div className="node-list-body">
+                  {visibleNodes.length === 0 ? (
+                    <div className="node-empty">
+                      暂无可展示节点，请先前往「线路配置」导入订阅
+                    </div>
+                  ) : (
+                    visibleNodes.map((n) => {
+                      const isCurr = n.tag === activeNodeTag;
+                      const d = delays[n.tag];
+                      let delayText = '—';
+                      let delayClass = 'delay-muted';
+                      if (d?.status === 'testing') {
+                        delayText = '测试中…';
+                        delayClass = 'delay-testing';
+                      } else if (d?.status === 'ok' && d.delayMs !== null) {
+                        delayText = `${d.delayMs} ms`;
+                        delayClass = d.delayMs <= 160 ? 'delay-fast' : d.delayMs <= 360 ? 'delay-mid' : 'delay-err';
+                      } else if (d?.status === 'timeout') {
+                        delayText = '超时';
+                        delayClass = 'delay-err';
+                      } else if (d?.status === 'error') {
+                        delayText = '失败';
+                        delayClass = 'delay-err';
+                      }
 
-                        return (
-                          <tr
-                            key={n.tag}
-                            className={isCurr ? 'selected' : ''}
-                            onClick={() => void handleRowSwitch(n.tag)}
-                          >
-                            <td style={{ textAlign: 'center' }}>{isCurr && <span className="dot accent" />}</td>
-                            <td title={n.name}>{n.name}</td>
-                            <td>{n.region}</td>
-                            <td style={{ fontFamily: 'Consolas, monospace', fontSize: 12 }}>{n.tag}</td>
-                            <td className={delayClass} title={d?.hint || ''}>
-                              {delayText}
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
+                      return (
+                        <div
+                          key={n.tag}
+                          className={`node-list-row ${isCurr ? 'selected' : ''}`}
+                          onClick={() => void handleRowSwitch(n.tag)}
+                        >
+                          <div style={{ textAlign: 'center' }}>{isCurr && <span className="dot accent" />}</div>
+                          <div className="node-cell-ellipsis" title={n.name}>{n.name}</div>
+                          <div className="node-cell-ellipsis">{n.region}</div>
+                          <div className="node-cell-ellipsis" style={{ fontFamily: 'Consolas, monospace', fontSize: 12 }}>
+                            {n.tag}
+                          </div>
+                          <div className={delayClass} title={d?.hint || ''}>
+                            {delayText}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               </div>
 
               <div className="bottom-bar-card">
