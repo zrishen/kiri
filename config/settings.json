@@ -4,6 +4,7 @@
   "DnsPort": 12553,
   "ControllerPort": 12540,
   "TunName": "tun",
+  "TunEnabled": false,
   "DirectDomains": [],
   "ForeignDomains": [
     "chatgpt.com",

@@ -156,12 +156,9 @@ export function App() {
   const rulesInitializedRef = useRef(false);
 
   const isBusy = busyAction !== null;
-  const canControlService = Boolean(snap?.canControlService);
-  const hasElevatedOrHelper = Boolean(snap?.elevated || snap?.helper.running);
-  const tunEnabled = snap?.network.tunEnabled !== false;
+  const tunEnabled = Boolean(snap?.network.tunEnabled);
   const canOperate = !isBusy && !testingNodes;
-  const canOperateAdmin = canOperate && canControlService;
-  const canOperateAutostart = canOperate && hasElevatedOrHelper;
+  const canOperateAdmin = canOperate;
   const isServiceRunning = Boolean(snap?.service.phase === 'running' && snap?.ports.publicOpen);
   const currentProxyMode = normalizeUiProxyMode(snap?.mode.proxy);
 
@@ -461,12 +458,7 @@ export function App() {
     }
   };
 
-  const adminTooltip = !canControlService
-    ? 'TUN 模式需要后台服务或管理员权限；也可关闭 TUN 开关以普通权限直接运行本地代理'
-    : undefined;
-  const autostartTooltip = !hasElevatedOrHelper
-    ? '配置开机自启任务需要后台服务或管理员权限'
-    : undefined;
+  const adminTooltip = undefined;
   const showStatusBar = isBusy || statusIsError;
 
   return (
@@ -538,42 +530,6 @@ export function App() {
         </header>
 
         <div className="content-wrap">
-          {snap && snap.network.tunEnabled && !snap.canControlService && (
-            <div className="elevation-banner">
-              <div className="elevation-copy">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" style={{ flexShrink: 0 }}>
-                  <circle cx="12" cy="12" r="9.5" stroke="#64748B" strokeWidth="1.8" />
-                  <path d="M12 10.5v6M12 7.5h.01" stroke="#64748B" strokeWidth="2" strokeLinecap="round" />
-                </svg>
-                <span>
-                  {snap.helper.installed
-                    ? '后台服务 KiriHelper 未运行：点击右侧恢复免提权 TUN；或在下方关闭「TUN 模式」直接以普通权限运行本地代理 + 系统代理。'
-                    : '当前已启用 TUN 模式：点击「安装后台服务」授权一次即可免 UAC 启停 TUN；也可关闭下方「TUN 模式」以普通权限直接配合系统代理使用。'}
-                </span>
-              </div>
-              <div className="row-gap" style={{ flexShrink: 0 }}>
-                <button
-                  className="btn btn-primary sm"
-                  disabled={isBusy}
-                  onClick={() =>
-                    void runAction(snap.helper.installed ? '启动后台服务' : '安装后台服务', () =>
-                      window.kiri.installHelperService(),
-                    )
-                  }
-                >
-                  {snap.helper.installed ? '启动后台服务' : '安装后台服务（推荐）'}
-                </button>
-                <button
-                  className="btn btn-secondary sm"
-                  disabled={isBusy}
-                  onClick={() => void runAction('管理员提权重启', () => window.kiri.restartElevated())}
-                >
-                  管理员重启
-                </button>
-              </div>
-            </div>
-          )}
-
           {tab === 'overview' && (
             <div>
               <div className="kpi-grid">
@@ -728,8 +684,8 @@ export function App() {
                         {tunEnabled
                           ? snap?.network.tunUp
                             ? `已接管全机流量（${snap.network.tunName}），无需再开系统代理`
-                            : '已开启（全机透明接管，需后台服务或管理员）'
-                          : '已关闭（仅本地 8799 代理，免管理员、可与其他 TUN 共存）'}
+                            : '已开启（启动服务后接管全机流量）'
+                          : '已关闭（免管理员本地 8799 代理，首次开启 TUN 自动授权一次）'}
                       </div>
                     </div>
                     <button
@@ -737,8 +693,7 @@ export function App() {
                       role="switch"
                       aria-checked={tunEnabled}
                       className={`toggle-switch ${tunEnabled ? 'on' : ''}`}
-                      disabled={!canOperate || (!tunEnabled && !hasElevatedOrHelper)}
-                      title={!tunEnabled && !hasElevatedOrHelper ? '开启 TUN 模式请先安装后台服务或管理员重启' : undefined}
+                      disabled={!canOperate}
                       onClick={() => {
                         const next = !tunEnabled;
                         if (isServiceRunning) {
@@ -805,16 +760,14 @@ export function App() {
                     <div className="row-gap">
                       <button
                         className="btn btn-secondary sm"
-                        disabled={!canOperateAutostart}
-                        title={autostartTooltip}
+                        disabled={!canOperate}
                         onClick={() => void runAction('启用开机自启', () => window.kiri.enableAutostart())}
                       >
                         启用
                       </button>
                       <button
                         className="btn btn-danger sm"
-                        disabled={!canOperateAutostart}
-                        title={autostartTooltip}
+                        disabled={!canOperate}
                         onClick={() =>
                           askConfirm(
                             '关闭自启会禁用计划任务并请求停止当前服务。继续？',
@@ -825,48 +778,20 @@ export function App() {
                       >
                         关闭
                       </button>
-                    </div>
-                  </div>
-
-                  <div className="divider" />
-
-                  <div className="row-gap" style={{ justifyContent: 'space-between' }}>
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 13 }}>后台服务模式</div>
-                      <div className="kpi-hint" style={{ marginTop: 2 }}>
-                        {snap?.helper.running
-                          ? `运行中（PID ${snap.helper.pid ?? '—'}，普通权限免提权）`
-                          : snap?.helper.installed
-                            ? '已安装（当前未运行）'
-                            : '未安装（安装一次后无需管理员重启）'}
-                      </div>
-                    </div>
-                    <div className="row-gap">
-                      {snap?.helper.running ? (
+                      {snap?.helper.installed && (
                         <button
-                          className="btn btn-danger sm"
+                          className="btn btn-secondary sm"
                           disabled={!canOperate}
+                          title="移除后台提权计划任务 KiriHelper"
                           onClick={() =>
                             askConfirm(
-                              '卸载后台服务后，后续启停 TUN 或完整重启将需要重新授权。继续？',
-                              () => void runAction('卸载后台服务', () => window.kiri.uninstallHelperService()),
+                              '移除后台提权服务后，下次开启 TUN 时会再次弹出一次授权确认。继续？',
+                              () => void runAction('卸载后台提权', () => window.kiri.uninstallHelperService()),
                               true,
                             )
                           }
                         >
-                          卸载服务
-                        </button>
-                      ) : (
-                        <button
-                          className="btn btn-primary sm"
-                          disabled={!canOperate}
-                          onClick={() =>
-                            void runAction(snap?.helper.installed ? '启动后台服务' : '安装后台服务', () =>
-                              window.kiri.installHelperService(),
-                            )
-                          }
-                        >
-                          {snap?.helper.installed ? '启动服务' : '安装服务'}
+                          卸载提权
                         </button>
                       )}
                     </div>

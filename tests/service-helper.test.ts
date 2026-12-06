@@ -11,13 +11,12 @@ import {
 } from '../src/core/service-control';
 import {
   callHelperAction,
-  getHelperPipePath,
   pingHelper,
   startHelperServer,
 } from '../src/core/service-helper';
 
-function rawPipeRequest(
-  pipePath: string,
+function rawLoopbackRequest(
+  port: number,
   method: string,
   urlPath: string,
   headers: Record<string, string> = {},
@@ -25,7 +24,7 @@ function rawPipeRequest(
 ): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { socketPath: pipePath, method, path: urlPath, headers, agent: false },
+      { host: '127.0.0.1', port, family: 4, method, path: urlPath, headers, agent: false },
       (res) => {
         const chunks: Buffer[] = [];
         res.on('data', (c: Buffer) => chunks.push(c));
@@ -38,10 +37,8 @@ function rawPipeRequest(
   });
 }
 
-describe('service-helper named-pipe IPC', () => {
-  it('isolates pipe paths per data root and builds launch specs for unpacked/portable/dev', () => {
-    expect(getHelperPipePath('D:\\code\\kiri')).not.toBe(getHelperPipePath('D:\\code\\kiri\\work\\temp\\shadow'));
-
+describe('service-helper loopback IPC', () => {
+  it('builds launch specs cleanly for unpacked, portable, and dev executables', () => {
     const unpacked = getHelperLaunchSpec('D:\\code\\kiri', {}, 'D:\\Apps\\Kiri\\Kiri.exe', 'D:\\code\\kiri');
     expect(unpacked).toEqual({
       executable: 'D:\\Apps\\Kiri\\Kiri.exe',
@@ -63,7 +60,7 @@ describe('service-helper named-pipe IPC', () => {
     expect(dev.args).toEqual(['D:\\code\\kiri', '--helper', '--root', 'D:\\code\\kiri']);
   });
 
-  it('enforces token auth, routes actions over Windows Named Pipe, and unlocks non-elevated dashboard', async () => {
+  it('enforces token auth over 127.0.0.1 ephemeral port and delegates privileged TUN actions seamlessly', async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-helper-test-'));
     writeJsonAtomic(path.join(tempRoot, 'config', 'settings.json'), {
       PublicPort: 58798,
@@ -71,6 +68,7 @@ describe('service-helper named-pipe IPC', () => {
       ControllerPort: 52541,
       DnsPort: 52554,
       TunName: 'kiri-helper-shadow-tun',
+      TunEnabled: true,
     });
 
     const calls: string[] = [];
@@ -106,16 +104,17 @@ describe('service-helper named-pipe IPC', () => {
 
     try {
       // Unauthenticated and wrong-token requests must be rejected with 401
-      const noAuth = await rawPipeRequest(handle.pipePath, 'GET', '/ping');
+      const noAuth = await rawLoopbackRequest(handle.port, 'GET', '/ping');
       expect(noAuth.status).toBe(401);
 
-      const badAuth = await rawPipeRequest(handle.pipePath, 'GET', '/ping', { 'X-Kiri-Token': 'wrong-token' });
+      const badAuth = await rawLoopbackRequest(handle.port, 'GET', '/ping', { 'X-Kiri-Token': 'wrong-token' });
       expect(badAuth.status).toBe(401);
 
       // Authenticated ping succeeds
       const ping = await pingHelper(tempRoot, 1000);
       expect(ping.running).toBe(true);
       expect(ping.pid).toBe(process.pid);
+      expect(ping.port).toBe(handle.port);
 
       // Authenticated action calls work
       const rulesRes = await callHelperAction(tempRoot, '/action/rules/save-and-apply', {
@@ -133,7 +132,7 @@ describe('service-helper named-pipe IPC', () => {
       expect(startRes).toEqual({ ok: true, message: 'started via helper' });
       expect(calls).toEqual(['rules:1/2', 'start']);
 
-      // Dashboard snapshot recognizes helper and unlocks canControlService
+      // Dashboard snapshot recognizes running helper
       const snap = await collectDashboardSnapshot(tempRoot, false);
       expect(snap.helper.running).toBe(true);
       expect(snap.helper.pid).toBe(process.pid);

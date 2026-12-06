@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import {
   appendRotatingLog,
   protectSecretFile,
+  readJsonSafe,
   readTextSafe,
   writeJsonAtomic,
   writeTextAtomic,
@@ -20,6 +21,7 @@ const MAX_IPC_BODY_BYTES = 512 * 1024;
 export interface HelperPingResult {
   running: boolean;
   pid: number | null;
+  port: number | null;
   elevated: boolean;
   root: string | null;
 }
@@ -40,18 +42,14 @@ export interface HelperActionHandlers {
 }
 
 export interface HelperServerHandle {
-  pipePath: string;
+  port: number;
+  endpoint: string;
   server: http.Server;
   close(): Promise<void>;
 }
 
-export function getHelperPipePath(root: string): string {
-  const normalized = path.resolve(root).toLowerCase();
-  const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 16);
-  if (process.platform === 'win32') {
-    return `\\\\.\\pipe\\kiri-helper-${hash}`;
-  }
-  return path.join(os.tmpdir(), `kiri-helper-${hash}.sock`);
+export function getHelperStatePath(root: string): string {
+  return path.join(root, 'state', 'helper.json');
 }
 
 export function getHelperSecretPath(root: string): string {
@@ -60,6 +58,13 @@ export function getHelperSecretPath(root: string): string {
 
 export function readHelperSecret(root: string): string {
   return readTextSafe(getHelperSecretPath(root), '').trim();
+}
+
+export function readHelperEndpoint(root: string): { pid: number | null; port: number | null } {
+  const data = readJsonSafe<{ Pid?: number; Port?: number }>(getHelperStatePath(root), {});
+  const port = typeof data.Port === 'number' && data.Port > 0 && data.Port < 65536 ? data.Port : null;
+  const pid = typeof data.Pid === 'number' && data.Pid > 0 ? data.Pid : null;
+  return { pid, port };
 }
 
 export function ensureHelperSecret(root: string): string {
@@ -139,17 +144,8 @@ export async function startHelperServer(options: {
   }
   ensureRootInitialized(root);
   const secret = ensureHelperSecret(root);
-  const pipePath = getHelperPipePath(root);
   const logPath = path.join(root, 'logs', 'helper.log');
-  const statePath = path.join(root, 'state', 'helper.json');
-
-  if (process.platform !== 'win32' && fs.existsSync(pipePath)) {
-    try {
-      fs.unlinkSync(pipePath);
-    } catch {
-      // Ignore stale socket cleanup failure
-    }
-  }
+  const statePath = getHelperStatePath(root);
 
   let queue: Promise<unknown> = Promise.resolve();
   const serialize = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -262,24 +258,32 @@ export async function startHelperServer(options: {
     }
   });
 
+  // Bind strictly to IPv4 loopback on an OS-assigned ephemeral port so Medium-Integrity
+  // GUI clients can connect cleanly to High-Integrity KiriHelper without Windows Named Pipe DACL EACCES.
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(pipePath, () => {
+    server.listen(0, '127.0.0.1', () => {
       server.off('error', reject);
       resolve();
     });
   });
 
+  const addr = server.address() as net.AddressInfo;
+  const port = addr.port;
+  const endpoint = `127.0.0.1:${port}`;
+
   writeJsonAtomic(statePath, {
     Pid: process.pid,
-    Pipe: pipePath,
+    Port: port,
+    Endpoint: endpoint,
     StartedAt: new Date().toISOString(),
   });
-  appendRotatingLog(logPath, `KiriHelper listening on ${pipePath} (PID ${process.pid}).`);
+  appendRotatingLog(logPath, `KiriHelper listening on http://${endpoint} (PID ${process.pid}).`);
 
   let closed = false;
   const handle: HelperServerHandle = {
-    pipePath,
+    port,
+    endpoint,
     server,
     close: async () => {
       if (closed) return;
@@ -291,13 +295,6 @@ export async function startHelperServer(options: {
         if (fs.existsSync(statePath)) fs.unlinkSync(statePath);
       } catch {
         // Ignore cleanup failure
-      }
-      if (process.platform !== 'win32' && fs.existsSync(pipePath)) {
-        try {
-          fs.unlinkSync(pipePath);
-        } catch {
-          // Ignore
-        }
       }
       appendRotatingLog(logPath, 'KiriHelper stopped.');
     },
@@ -317,7 +314,10 @@ export function requestHelperIpc<T>(
   if (!secret) {
     return Promise.reject(new Error('helper secret not found'));
   }
-  const pipePath = getHelperPipePath(root);
+  const { port } = readHelperEndpoint(root);
+  if (!port) {
+    return Promise.reject(new Error('helper port not found'));
+  }
   const payload = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf-8') : null;
 
   return new Promise((resolve, reject) => {
@@ -332,7 +332,9 @@ export function requestHelperIpc<T>(
 
     const req = http.request(
       {
-        socketPath: pipePath,
+        host: '127.0.0.1',
+        port,
+        family: 4,
         method,
         path: urlPath,
         headers,
@@ -363,7 +365,11 @@ export function requestHelperIpc<T>(
   });
 }
 
-export async function pingHelper(root: string, timeoutMs = 600): Promise<HelperPingResult> {
+export async function pingHelper(root: string, timeoutMs = 450): Promise<HelperPingResult> {
+  const { port } = readHelperEndpoint(root);
+  if (!port) {
+    return { running: false, pid: null, port: null, elevated: false, root: null };
+  }
   try {
     const res = await requestHelperIpc<{ ok?: boolean; pid?: number; elevated?: boolean; root?: string }>(
       root,
@@ -376,6 +382,7 @@ export async function pingHelper(root: string, timeoutMs = 600): Promise<HelperP
       return {
         running: true,
         pid: typeof res.data.pid === 'number' ? res.data.pid : null,
+        port,
         elevated: Boolean(res.data.elevated),
         root: typeof res.data.root === 'string' ? res.data.root : null,
       };
@@ -383,7 +390,7 @@ export async function pingHelper(root: string, timeoutMs = 600): Promise<HelperP
   } catch {
     // Helper not running or unreachable
   }
-  return { running: false, pid: null, elevated: false, root: null };
+  return { running: false, pid: null, port: null, elevated: false, root: null };
 }
 
 export async function callHelperAction(

@@ -22,6 +22,7 @@ import {
   callHelperAction,
   ensureHelperSecret,
   getHelperSecretPath,
+  getHelperStatePath,
   HELPER_TASK_NAME,
   HelperServerHandle,
   pingHelper,
@@ -264,7 +265,7 @@ export async function collectDashboardSnapshot(
   return {
     root,
     elevated,
-    canControlService: !tunEnabled || elevated || helperRunning,
+    canControlService: true,
     helper: {
       installed: cachedHelperInstalled || helperRunning,
       running: helperRunning,
@@ -493,14 +494,30 @@ export async function installKiriHelperService(root: string): Promise<ActionResp
     return { ok: false, message: '后台服务模式仅支持 Windows。' };
   }
   ensureHelperSecret(root);
+  const statePath = getHelperStatePath(root);
+  const prevHelper = readJsonSafe<{ Pid?: number }>(statePath, {});
+  try {
+    if (fs.existsSync(statePath)) fs.unlinkSync(statePath);
+  } catch {
+    // Ignore stale helper state cleanup failure
+  }
+
   const spec = getHelperLaunchSpec(root);
   const escapedExe = spec.executable.replace(/'/g, "''");
   const escapedRoot = root.replace(/'/g, "''");
   const argString = spec.args.map(formatPsQuotedArg).join(' ').replace(/'/g, "''");
+  const killPrevLine =
+    typeof prevHelper.Pid === 'number' && prevHelper.Pid > 0
+      ? `Stop-Process -Id ${prevHelper.Pid} -Force -ErrorAction SilentlyContinue`
+      : '';
 
   const script = `
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
+    if (Get-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -ErrorAction SilentlyContinue) {
+      Stop-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -ErrorAction SilentlyContinue | Out-Null
+    }
+    ${killPrevLine}
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $action = New-ScheduledTaskAction -Execute '${escapedExe}' -Argument '${argString}' -WorkingDirectory '${escapedRoot}'
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
@@ -513,20 +530,37 @@ export async function installKiriHelperService(root: string): Promise<ActionResp
   appendRotatingLog(path.join(root, 'logs', 'gui.log'), 'Action: installHelperService');
   const res = await runElevatedPowerShellScript(script, 45_000);
   if (!res.ok) {
-    return { ok: false, message: '已取消管理员授权或安装后台服务失败。' };
+    return { ok: false, message: '已取消管理员授权，操作未执行。' };
   }
 
-  const deadline = Date.now() + 15_000;
+  const deadline = Date.now() + 25_000;
   while (Date.now() < deadline) {
     const ping = await pingHelper(root, 400);
     if (ping.running) {
       cachedHelperInstalled = true;
-      return { ok: true, message: '后台服务已安装并启动，现在普通权限即可直接操作全部功能。' };
+      return { ok: true, message: '后台特权通道已就绪，后续免管理员操作。' };
     }
     await new Promise((r) => setTimeout(r, 350));
   }
 
   return { ok: false, message: '后台服务已注册但未能及时就绪，请检查 logs/helper.log。' };
+}
+
+async function ensurePrivilegedOrHelper(
+  root: string,
+): Promise<{ ok: true; viaHelper: boolean } | { ok: false; message: string }> {
+  if (isProcessElevated()) {
+    return { ok: true, viaHelper: false };
+  }
+  if ((await pingHelper(root, 400)).running) {
+    return { ok: true, viaHelper: true };
+  }
+  // Automatically register & start KiriHelper once on demand (single UAC, zero manual setup)
+  const installed = await installKiriHelperService(root);
+  if (!installed.ok) {
+    return { ok: false, message: installed.message };
+  }
+  return { ok: true, viaHelper: true };
 }
 
 function unregisterHelperTaskElevated(root: string): ActionResponse {
@@ -639,26 +673,20 @@ export async function runKiriHelperDaemon(
   return handle;
 }
 
-export async function canControlPrivilegedService(root: string): Promise<boolean> {
-  const settings = loadSettings(root, false);
-  if (settings.TunEnabled === false) return true;
-  if (isProcessElevated()) return true;
-  const ping = await pingHelper(root, 400);
-  return ping.running;
+export async function canControlPrivilegedService(_root: string): Promise<boolean> {
+  return true;
 }
 
 export async function startKiriService(root: string): Promise<ActionResponse> {
   const settings = loadSettings(root, true);
   const tunEnabled = settings.TunEnabled !== false;
 
-  if (tunEnabled && !isProcessElevated()) {
-    if ((await pingHelper(root, 500)).running) {
+  if (tunEnabled) {
+    const priv = await ensurePrivilegedOrHelper(root);
+    if (!priv.ok) return priv;
+    if (priv.viaHelper) {
       return callHelperAction(root, '/action/start');
     }
-    return {
-      ok: false,
-      message: 'TUN 模式启动服务需要后台服务或管理员权限；也可关闭 TUN 模式后以普通权限直接启动本地代理。',
-    };
   }
 
   if (tunEnabled) {
@@ -710,15 +738,16 @@ export async function stopKiriService(root: string): Promise<ActionResponse> {
   const settings = loadSettings(root, false);
   const tunEnabled = settings.TunEnabled !== false;
 
-  if (tunEnabled && !isProcessElevated()) {
-    if ((await pingHelper(root, 500)).running) {
+  if (tunEnabled) {
+    const priv = await ensurePrivilegedOrHelper(root);
+    if (!priv.ok) return priv;
+    if (priv.viaHelper) {
       const res = await callHelperAction(root, '/action/stop');
       if (res.ok) {
         await disableWindowsSystemProxy(settings.PublicPort, true).catch(() => undefined);
       }
       return res;
     }
-    return { ok: false, message: '停止 TUN 服务需要后台服务或管理员权限。' };
   }
 
   const stopPath = path.join(root, 'state', 'service.stop');
@@ -743,11 +772,12 @@ export async function stopKiriService(root: string): Promise<ActionResponse> {
 export async function restartKiriService(root: string): Promise<ActionResponse> {
   const settingsCheck = loadSettings(root, false);
   const tunEnabled = settingsCheck.TunEnabled !== false;
-  if (tunEnabled && !isProcessElevated()) {
-    if ((await pingHelper(root, 500)).running) {
+  if (tunEnabled) {
+    const priv = await ensurePrivilegedOrHelper(root);
+    if (!priv.ok) return priv;
+    if (priv.viaHelper) {
       return callHelperAction(root, '/action/restart');
     }
-    return { ok: false, message: '完整重启 TUN 服务需要后台服务或管理员权限。' };
   }
   const startedAt = new Date().toISOString();
   const restartFile = path.join(root, 'state', 'service-restart.json');
@@ -914,16 +944,12 @@ export async function setKiriTunEnabled(root: string, enabled: boolean): Promise
     (await probeTcpPort('127.0.0.1', settings.PublicPort, 300));
 
   const needsHelper = enabled || (isRunning && settings.TunEnabled !== false);
-  if (needsHelper && !isProcessElevated()) {
-    if ((await pingHelper(root, 500)).running) {
+  if (needsHelper) {
+    const priv = await ensurePrivilegedOrHelper(root);
+    if (!priv.ok) return priv;
+    if (priv.viaHelper) {
       return callHelperAction(root, '/action/tun', { enabled });
     }
-    return {
-      ok: false,
-      message: enabled
-        ? '开启 TUN 模式需要后台服务或管理员权限，请先点击顶部「安装后台服务」或「管理员重启」。'
-        : '关闭运行中的 TUN 服务需要后台服务或管理员权限。',
-    };
   }
 
   updateLocalSettings(root, { TunEnabled: enabled });
@@ -979,11 +1005,10 @@ export async function setKiriSystemProxy(root: string, enabled: boolean): Promis
 }
 
 export async function enableKiriAutostart(root: string): Promise<ActionResponse> {
-  if (!isProcessElevated()) {
-    if ((await pingHelper(root, 500)).running) {
-      return callHelperAction(root, '/action/autostart/enable');
-    }
-    return { ok: false, message: '启用开机自启需要管理员权限，请先安装后台服务或提权。' };
+  const priv = await ensurePrivilegedOrHelper(root);
+  if (!priv.ok) return priv;
+  if (priv.viaHelper) {
+    return callHelperAction(root, '/action/autostart/enable');
   }
   const spec = getSupervisorLaunchSpec(root);
   const escapedRoot = root.replace(/'/g, "''");
@@ -1023,11 +1048,10 @@ export async function enableKiriAutostart(root: string): Promise<ActionResponse>
 }
 
 export async function disableKiriAutostart(root: string): Promise<ActionResponse> {
-  if (!isProcessElevated()) {
-    if ((await pingHelper(root, 500)).running) {
-      return callHelperAction(root, '/action/autostart/disable');
-    }
-    return { ok: false, message: '关闭开机自启需要管理员权限，请先安装后台服务或提权。' };
+  const priv = await ensurePrivilegedOrHelper(root);
+  if (!priv.ok) return priv;
+  if (priv.viaHelper) {
+    return callHelperAction(root, '/action/autostart/disable');
   }
   try {
     const script = `
@@ -1205,15 +1229,16 @@ export async function saveAndApplyKiriRules(
 ): Promise<ActionResponse> {
   const settings = loadSettings(root, false);
   const tunEnabled = settings.TunEnabled !== false;
-  if (tunEnabled && !isProcessElevated()) {
-    if ((await pingHelper(root, 500)).running) {
+  if (tunEnabled) {
+    const priv = await ensurePrivilegedOrHelper(root);
+    if (!priv.ok) return priv;
+    if (priv.viaHelper) {
       return callHelperAction(root, '/action/rules/save-and-apply', {
         directDomains,
         foreignDomains,
         domesticUpstream,
       });
     }
-    return { ok: false, message: 'TUN 模式下保存并应用需要后台服务或管理员权限。' };
   }
   const saved = saveKiriRules(root, directDomains, foreignDomains, domesticUpstream);
   if (!saved.ok) return saved;

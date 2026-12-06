@@ -97,6 +97,7 @@ describe('domains, sanitizer, endpoint catalog, and config generator', () => {
     try {
       writeJsonAtomic(path.join(tempRoot, 'config', 'settings.json'), {
         PhysicalInterface: 'WLAN',
+        TunEnabled: true,
         DirectDomains: ['qq.com'],
         ForeignDomains: ['google.com'],
         DomesticUpstream: { type: 'vless', server: '203.0.113.10', server_port: 443, uuid: '00000000-0000-0000-0000-000000000000' },

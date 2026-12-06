@@ -11,7 +11,7 @@ export const DEFAULT_SETTINGS: GatewaySettings = {
   DnsPort: 12553,
   ControllerPort: 12540,
   TunName: 'tun',
-  TunEnabled: true,
+  TunEnabled: false,
   DirectDomains: [],
   ForeignDomains: [
     'chatgpt.com',
