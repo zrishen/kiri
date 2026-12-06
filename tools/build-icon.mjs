@@ -4,6 +4,8 @@ import zlib from 'node:zlib';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const ASSETS_DIR = path.join(ROOT, 'assets');
+const MASTER_PNG = path.join(ASSETS_DIR, 'kiri-master.png');
+const RENDERER_ICON = path.join(ROOT, 'src', 'renderer', 'kiri-icon.png');
 
 function crc32(buf) {
   let c = 0xffffffff;
@@ -51,91 +53,127 @@ function encodePng(width, height, rgba) {
   ]);
 }
 
-function distToSegment(px, py, x1, y1, x2, y2) {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const lenSq = dx * dx + dy * dy;
-  let t = lenSq > 0 ? ((px - x1) * dx + (py - y1) * dy) / lenSq : 0;
-  t = Math.max(0, Math.min(1, t));
-  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
 }
 
-function renderKiriIcon(size) {
-  const rgba = Buffer.alloc(size * size * 4);
-  const pad = size * 0.06;
-  const inner = size - pad * 2;
-  const radius = inner * 0.24;
+function decodeRgbaPng(buf) {
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let colorType = 6;
+  const idatChunks = [];
 
-  // Stylized "K" / 3-way mist split node glyph in normalized [0, 1] coords
-  const cx = 0.34;
-  const cy = 0.5;
-  const nodes = [
-    [0.34, 0.26],
-    [0.34, 0.74],
-    [0.72, 0.28],
-    [0.72, 0.72],
-    [0.74, 0.5],
-  ];
-  const segments = [
-    [0.34, 0.26, 0.34, 0.74],
-    [cx, cy, 0.72, 0.28],
-    [cx, cy, 0.72, 0.72],
-    [cx, cy, 0.74, 0.5],
-  ];
-  const strokeW = 0.052;
-  const nodeR = 0.068;
+  while (offset + 8 <= buf.length) {
+    const len = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    const data = buf.subarray(offset + 8, offset + 8 + len);
+    offset += 12 + len;
 
-  for (let y = 0; y < size; y += 1) {
-    for (let x = 0; x < size; x += 1) {
-      const idx = (y * size + x) * 4;
-      const rx = x + 0.5 - pad;
-      const ry = y + 0.5 - pad;
-
-      // Signed distance to rounded rect
-      const qx = Math.abs(rx - inner / 2) - (inner / 2 - radius);
-      const qy = Math.abs(ry - inner / 2) - (inner / 2 - radius);
-      const sdf = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - radius;
-      const bgAlpha = Math.max(0, Math.min(1, 0.5 - sdf));
-      if (bgAlpha <= 0) continue;
-
-      const nx = (x + 0.5) / size;
-      const ny = (y + 0.5) / size;
-
-      // Smooth cool azure-indigo gradient (#1D4ED8 -> #0EA5E9)
-      const t = Math.max(0, Math.min(1, nx * 0.65 + ny * 0.35));
-      let r = Math.round(29 + (14 - 29) * t);
-      let g = Math.round(78 + (165 - 78) * t);
-      let b = Math.round(216 + (233 - 216) * t);
-
-      // Subtle mist glow in upper-left
-      const glow = Math.max(0, 1 - Math.hypot(nx - 0.28, ny - 0.24) * 1.45);
-      r = Math.min(255, Math.round(r + glow * 45));
-      g = Math.min(255, Math.round(g + glow * 55));
-      b = Math.min(255, Math.round(b + glow * 35));
-
-      let fg = 0;
-      for (const [x1, y1, x2, y2] of segments) {
-        const d = distToSegment(nx, ny, x1, y1, x2, y2) - strokeW * 0.5;
-        fg = Math.max(fg, Math.max(0, Math.min(1, 0.5 - d * size)));
-      }
-      for (const [px, py] of nodes) {
-        const d = Math.hypot(nx - px, ny - py) - nodeR;
-        fg = Math.max(fg, Math.max(0, Math.min(1, 0.5 - d * size)));
-      }
-      const centerD = Math.hypot(nx - cx, ny - cy) - nodeR * 1.15;
-      fg = Math.max(fg, Math.max(0, Math.min(1, 0.5 - centerD * size)));
-
-      r = Math.round(r * (1 - fg) + 255 * fg);
-      g = Math.round(g * (1 - fg) + 255 * fg);
-      b = Math.round(b * (1 - fg) + 255 * fg);
-
-      rgba[idx] = r;
-      rgba[idx + 1] = g;
-      rgba[idx + 2] = b;
-      rgba[idx + 3] = Math.round(bgAlpha * 255);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      colorType = data[9];
+    } else if (type === 'IDAT') {
+      idatChunks.push(data);
+    } else if (type === 'IEND') {
+      break;
     }
   }
-  return encodePng(size, size, rgba);
+
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 4;
+  const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+  const stride = width * bpp;
+  const recon = Buffer.alloc(height * stride);
+
+  for (let y = 0; y < height; y += 1) {
+    const filter = raw[y * (stride + 1)];
+    const srcOff = y * (stride + 1) + 1;
+    const dstOff = y * stride;
+    for (let x = 0; x < stride; x += 1) {
+      const val = raw[srcOff + x];
+      const a = x >= bpp ? recon[dstOff + x - bpp] : 0;
+      const b = y > 0 ? recon[dstOff - stride + x] : 0;
+      const c = y > 0 && x >= bpp ? recon[dstOff - stride + x - bpp] : 0;
+      let out = val;
+      if (filter === 1) out = (val + a) & 0xff;
+      else if (filter === 2) out = (val + b) & 0xff;
+      else if (filter === 3) out = (val + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) out = (val + paethPredictor(a, b, c)) & 0xff;
+      recon[dstOff + x] = out;
+    }
+  }
+
+  if (bpp === 4) {
+    return { width, height, rgba: recon };
+  }
+  const rgba = Buffer.alloc(width * height * 4);
+  for (let i = 0; i < width * height; i += 1) {
+    rgba[i * 4] = recon[i * 3];
+    rgba[i * 4 + 1] = recon[i * 3 + 1];
+    rgba[i * 4 + 2] = recon[i * 3 + 2];
+    rgba[i * 4 + 3] = 255;
+  }
+  return { width, height, rgba };
+}
+
+function resizeRgbaArea(src, dstSize) {
+  const { width: sw, height: sh, rgba } = src;
+  const out = Buffer.alloc(dstSize * dstSize * 4);
+  const scaleX = sw / dstSize;
+  const scaleY = sh / dstSize;
+
+  for (let dy = 0; dy < dstSize; dy += 1) {
+    const sy0 = dy * scaleY;
+    const sy1 = (dy + 1) * scaleY;
+    const iy0 = Math.floor(sy0);
+    const iy1 = Math.min(sh - 1, Math.ceil(sy1) - 1);
+
+    for (let dx = 0; dx < dstSize; dx += 1) {
+      const sx0 = dx * scaleX;
+      const sx1 = (dx + 1) * scaleX;
+      const ix0 = Math.floor(sx0);
+      const ix1 = Math.min(sw - 1, Math.ceil(sx1) - 1);
+
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let sumA = 0;
+      let totalW = 0;
+
+      for (let sy = iy0; sy <= iy1; sy += 1) {
+        const wy = Math.min(sy + 1, sy1) - Math.max(sy, sy0);
+        if (wy <= 0) continue;
+        for (let sx = ix0; sx <= ix1; sx += 1) {
+          const wx = Math.min(sx + 1, sx1) - Math.max(sx, sx0);
+          if (wx <= 0) continue;
+          const w = wx * wy;
+          const idx = (sy * sw + sx) * 4;
+          const a = rgba[idx + 3] / 255;
+          sumR += rgba[idx] * a * w;
+          sumG += rgba[idx + 1] * a * w;
+          sumB += rgba[idx + 2] * a * w;
+          sumA += a * w;
+          totalW += w;
+        }
+      }
+
+      const outIdx = (dy * dstSize + dx) * 4;
+      if (sumA > 1e-6 && totalW > 0) {
+        out[outIdx] = Math.min(255, Math.round(sumR / sumA));
+        out[outIdx + 1] = Math.min(255, Math.round(sumG / sumA));
+        out[outIdx + 2] = Math.min(255, Math.round(sumB / sumA));
+        out[outIdx + 3] = Math.min(255, Math.round((sumA / totalW) * 255));
+      }
+    }
+  }
+  return encodePng(dstSize, dstSize, out);
 }
 
 function buildIco(pngBuffers) {
@@ -164,13 +202,26 @@ function buildIco(pngBuffers) {
 }
 
 fs.mkdirSync(ASSETS_DIR, { recursive: true });
-const png256 = renderKiriIcon(256);
+if (!fs.existsSync(MASTER_PNG)) {
+  throw new Error(`Missing master icon: ${MASTER_PNG}`);
+}
+
+const master = decodeRgbaPng(fs.readFileSync(MASTER_PNG));
+const png16 = resizeRgbaArea(master, 16);
+const png32 = resizeRgbaArea(master, 32);
+const png48 = resizeRgbaArea(master, 48);
+const png128 = resizeRgbaArea(master, 128);
+const png256 = resizeRgbaArea(master, 256);
+
 fs.writeFileSync(path.join(ASSETS_DIR, 'kiri.png'), png256);
-const ico = buildIco([
-  { size: 16, data: renderKiriIcon(16) },
-  { size: 32, data: renderKiriIcon(32) },
-  { size: 48, data: renderKiriIcon(48) },
-  { size: 256, data: png256 },
-]);
-fs.writeFileSync(path.join(ASSETS_DIR, 'kiri.ico'), ico);
-console.log('Generated assets/kiri.png and assets/kiri.ico');
+fs.writeFileSync(RENDERER_ICON, png128);
+fs.writeFileSync(
+  path.join(ASSETS_DIR, 'kiri.ico'),
+  buildIco([
+    { size: 16, data: png16 },
+    { size: 32, data: png32 },
+    { size: 48, data: png48 },
+    { size: 256, data: png256 },
+  ]),
+);
+console.log('Generated assets/kiri.png, assets/kiri.ico, and src/renderer/kiri-icon.png from kiri-master.png');

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import kiriIconUrl from './kiri-icon.png';
 import { countActiveLines, parseDomesticUpstreamJson, parseDomainLines } from '../shared/domains';
 import { ActionResponse, DashboardSnapshot, KiriApi, NodeDelayResult, ProxyMode } from '../shared/types';
 
@@ -8,13 +9,13 @@ declare global {
   }
 }
 
-type TabKey = 'overview' | 'nodes' | 'subscription' | 'rules';
+type TabKey = 'overview' | 'nodes' | 'upstreams' | 'rules';
 
 const PAGE_META: Record<TabKey, { title: string; subtitle: string }> = {
-  overview: { title: '概览', subtitle: '服务状态与常用开关' },
-  nodes: { title: '节点', subtitle: '选择节点、查看地区并测试真实延迟' },
-  subscription: { title: '订阅', subtitle: '订阅状态与流量' },
-  rules: { title: '规则', subtitle: '直连、国外分流名单与国内兜底配置' },
+  overview: { title: '概览', subtitle: '运行状态、路由模式与流量接管开关' },
+  nodes: { title: '节点', subtitle: '选择国外代理节点、按地区筛选并测试延迟' },
+  upstreams: { title: '线路配置', subtitle: '管理国外订阅节点与国内代理出站（VPS）' },
+  rules: { title: '分流规则', subtitle: '独立管理直连域名与国外分流名单' },
 };
 
 function formatPhase(phase: string): string {
@@ -34,7 +35,7 @@ function formatPhase(phase: string): string {
     case 'failed':
       return '异常';
     case '':
-      return '未知';
+      return '未启动';
     default:
       return phase;
   }
@@ -52,7 +53,7 @@ function formatProxyMode(mode: string): string {
     case 'global':
       return '国外代理';
     case '':
-      return '未知';
+      return '规则分流';
     default:
       return mode;
   }
@@ -83,9 +84,9 @@ function formatHealth(health: string | null): string {
     case 'low':
       return '质量偏低';
     case 'blocked':
-      return 'ChatGPT 受限';
+      return '受限';
     case 'disconnected':
-      return '连接断开';
+      return '断开';
     case 'unhealthy':
     case 'failed':
       return '异常';
@@ -126,7 +127,7 @@ export function App() {
   const [snap, setSnap] = useState<DashboardSnapshot | null>(null);
   const [lastUpdated, setLastUpdated] = useState('尚未刷新');
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState('就绪');
+  const [statusMessage, setStatusMessage] = useState('');
   const [statusIsError, setStatusIsError] = useState(false);
   const [statusVisible, setStatusVisible] = useState(false);
   const statusTimerRef = useRef<number | null>(null);
@@ -144,30 +145,43 @@ export function App() {
   const cancelTestRef = useRef(false);
   const startupTestedRef = useRef(false);
 
-  // Subscription page state
+  // Upstreams page state (Subscription + Domestic VPS)
   const [importUrl, setImportUrl] = useState('');
+  const [domesticText, setDomesticText] = useState('{}');
+  const [savedDomesticText, setSavedDomesticText] = useState('{}');
 
-  // Rules page state
+  // Rules page state (Domain lists ONLY)
   const [directText, setDirectText] = useState('');
   const [foreignText, setForeignText] = useState('');
-  const [domesticText, setDomesticText] = useState('{}');
   const [savedDirectText, setSavedDirectText] = useState('');
   const [savedForeignText, setSavedForeignText] = useState('');
-  const [savedDomesticText, setSavedDomesticText] = useState('{}');
-  const [showDomesticEditor, setShowDomesticEditor] = useState(true);
-  const rulesInitializedRef = useRef(false);
+  const editorsInitializedRef = useRef(false);
 
   const isBusy = busyAction !== null;
   const tunEnabled = Boolean(snap?.network.tunEnabled);
   const canOperate = !isBusy && !testingNodes;
-  const canOperateAdmin = canOperate;
   const isServiceRunning = Boolean(snap?.service.phase === 'running' && snap?.ports.publicOpen);
   const currentProxyMode = normalizeUiProxyMode(snap?.mode.proxy);
 
-  const isRulesDirty =
-    directText !== savedDirectText ||
-    foreignText !== savedForeignText ||
-    domesticText !== savedDomesticText;
+  const isRulesDirty = directText !== savedDirectText || foreignText !== savedForeignText;
+  const isDomesticDirty = domesticText !== savedDomesticText;
+
+  const showTransientStatus = useCallback((message: string, isError: boolean) => {
+    setStatusIsError(isError);
+    setStatusMessage(message);
+    setStatusVisible(true);
+    if (statusTimerRef.current !== null) {
+      window.clearTimeout(statusTimerRef.current);
+      statusTimerRef.current = null;
+    }
+    statusTimerRef.current = window.setTimeout(
+      () => {
+        setStatusVisible(false);
+        statusTimerRef.current = null;
+      },
+      isError ? 7000 : 4000,
+    );
+  }, []);
 
   const refresh = useCallback(async (forceFull = false) => {
     try {
@@ -180,23 +194,23 @@ export function App() {
       setNodeMode(next.node.selectionMode);
       setAutoScope(next.node.selectionScope);
 
-      if (!rulesInitializedRef.current) {
+      if (!editorsInitializedRef.current) {
         const dText = next.rules.directDomains.join('\n');
         const fText = next.rules.foreignDomains.join('\n');
-        const domText = JSON.stringify(next.rules.domesticUpstream || {}, null, 2);
+        const domObj = next.rules.domesticUpstream || {};
+        const domText = Object.keys(domObj).length > 0 ? JSON.stringify(domObj, null, 2) : '';
         setDirectText(dText);
         setForeignText(fText);
-        setDomesticText(domText);
         setSavedDirectText(dText);
         setSavedForeignText(fText);
+        setDomesticText(domText);
         setSavedDomesticText(domText);
-        rulesInitializedRef.current = true;
+        editorsInitializedRef.current = true;
       }
     } catch (err) {
-      setStatusIsError(true);
-      setStatusMessage(`刷新状态失败：${err instanceof Error ? err.message : String(err)}`);
+      showTransientStatus(`刷新状态失败：${err instanceof Error ? err.message : String(err)}`, true);
     }
-  }, []);
+  }, [showTransientStatus]);
 
   useEffect(() => {
     void refresh(true);
@@ -207,22 +221,6 @@ export function App() {
     }, 5000);
     return () => window.clearInterval(id);
   }, [refresh]);
-
-  const showTransientStatus = useCallback((message: string, isError: boolean) => {
-    setStatusIsError(isError);
-    setStatusMessage(message);
-    setStatusVisible(true);
-    if (statusTimerRef.current !== null) {
-      window.clearTimeout(statusTimerRef.current);
-      statusTimerRef.current = null;
-    }
-    if (!isError) {
-      statusTimerRef.current = window.setTimeout(() => {
-        setStatusVisible(false);
-        statusTimerRef.current = null;
-      }, 4500);
-    }
-  }, []);
 
   const runAction = useCallback(
     async (label: string, fn: () => Promise<ActionResponse>) => {
@@ -310,7 +308,6 @@ export function App() {
     setTestingNodes(false);
   }, []);
 
-  // Auto-test once on startup when controller is open and nodes exist
   useEffect(() => {
     if (
       !startupTestedRef.current &&
@@ -332,7 +329,7 @@ export function App() {
     if (pendingTag) {
       return snap?.catalog.nodes.find((n) => n.tag === pendingTag)?.name || pendingTag;
     }
-    return snap?.node.name || '暂无节点信息';
+    return snap?.node.name || '未选择节点';
   }, [pendingTag, snap]);
 
   const activeNodeDetail = useMemo(() => {
@@ -350,43 +347,28 @@ export function App() {
     return parts.join(' · ');
   }, [pendingTag, snap, activeNodeName]);
 
-  const portsHint = useMemo(() => {
-    if (!snap) return '';
-    const parts: string[] = [];
-    if (!snap.ports.publicOpen || !snap.ports.mixedOpen) {
-      parts.push('端口未监听');
-    }
-    if (snap.network.tunEnabled) {
-      parts.push(`TUN ${snap.network.tunUp ? '已接管' : '未接管'}`);
-      if (snap.network.otherTun) {
-        parts.push(`冲突 TUN：${snap.network.otherTun}`);
-      }
-    } else {
-      parts.push('仅本地代理');
-    }
-    if (snap.systemProxy.ownedByKiri) {
-      parts.push('系统代理 开');
-    } else if (snap.systemProxy.enabled) {
-      parts.push('外部系统代理');
-    }
-    return parts.join(' · ');
-  }, [snap]);
+  const domesticSummary = useMemo(() => {
+    const dom = snap?.rules.domesticUpstream;
+    if (!dom || !dom.type) return null;
+    const proto = String(dom.type).toUpperCase();
+    const host = dom.server ? String(dom.server) : '';
+    const port = dom.server_port ? `:${dom.server_port}` : '';
+    return host ? `${proto} · ${host}${port}` : proto;
+  }, [snap?.rules.domesticUpstream]);
 
-  const lastRestartText = useMemo(() => {
-    const lr = snap?.lastRestart;
-    if (!lr || lr.ok === null) return '暂无重启记录';
-    if (lr.ok) return `上次重启成功（${formatTimeShort(lr.finishedAt)}）`;
-    return `上次重启失败：${lr.error || lr.phase || '未知原因'}`;
-  }, [snap?.lastRestart]);
+  const trafficPercent = useMemo(() => {
+    const used = snap?.subscription.usedBytes;
+    const total = snap?.subscription.totalBytes;
+    if (used === null || used === undefined || !total || total <= 0) return null;
+    return Math.min(100, Math.max(0, Math.round((used / total) * 100)));
+  }, [snap?.subscription.usedBytes, snap?.subscription.totalBytes]);
 
   const handleRowSwitch = async (tag: string) => {
     if (!canOperate || tag === activeNodeTag) return;
     setPendingTag(tag);
     try {
       const res = await runAction('切换节点', () => window.kiri.selectNode(tag));
-      if (res.ok) {
-        setNodeMode('manual');
-      }
+      if (res.ok) setNodeMode('manual');
     } finally {
       setPendingTag(null);
     }
@@ -395,8 +377,7 @@ export function App() {
   const handleImportSubscription = () => {
     const trimmed = importUrl.trim();
     if (!/^https?:\/\//i.test(trimmed)) {
-      setStatusIsError(true);
-      setStatusMessage('请输入以 http:// 或 https:// 开头的订阅地址。');
+      showTransientStatus('请输入以 http:// 或 https:// 开头的订阅地址。', true);
       return;
     }
     askConfirm('导入订阅会覆盖当前订阅和节点列表。继续？', () => {
@@ -406,122 +387,150 @@ export function App() {
     });
   };
 
-  const parseRulesInputs = (): {
-    ok: boolean;
-    direct?: string[];
-    foreign?: string[];
-    domestic?: Record<string, unknown>;
-    error?: string;
-  } => {
-    const directRes = parseDomainLines(directText, '直连域名');
-    if (!directRes.ok) return { ok: false, error: directRes.error };
-    const foreignRes = parseDomainLines(foreignText, '国外分流域名');
-    if (!foreignRes.ok) return { ok: false, error: foreignRes.error };
-
-    let parsedDomestic: Record<string, unknown> | undefined;
-    if (domesticText !== savedDomesticText) {
-      const domRes = parseDomesticUpstreamJson(domesticText);
-      if (!domRes.ok) {
-        return { ok: false, error: domRes.error };
-      }
-      parsedDomestic = domRes.value;
-    }
-
-    return { ok: true, direct: directRes.domains, foreign: foreignRes.domains, domestic: parsedDomestic };
-  };
-
-  const handleTestDomestic = () => {
-    const domRes = parseDomesticUpstreamJson(domesticText);
-    if (!domRes.ok) {
-      showTransientStatus(domRes.error || '国内代理配置格式无效', true);
-      return;
-    }
-    if (!domRes.value || Object.keys(domRes.value).length === 0) {
-      showTransientStatus('请先粘贴国内代理出站 JSON 配置后再测试。', true);
-      return;
-    }
-    const normalizedText = JSON.stringify(domRes.value, null, 2);
-    if (normalizedText !== domesticText) {
-      setDomesticText(normalizedText);
-    }
-    void runAction('测试国内代理连通性', () => window.kiri.testDomesticUpstream(domRes.value!));
-  };
-
   const handleSaveRules = async (applyAfter: boolean) => {
-    const parsed = parseRulesInputs();
-    if (!parsed.ok) {
-      setStatusIsError(true);
-      setStatusMessage(parsed.error || '规则格式无效');
+    const directRes = parseDomainLines(directText, '直连域名');
+    if (!directRes.ok) {
+      showTransientStatus(directRes.error || '直连域名格式无效', true);
+      return;
+    }
+    const foreignRes = parseDomainLines(foreignText, '国外分流域名');
+    if (!foreignRes.ok) {
+      showTransientStatus(foreignRes.error || '国外分流域名格式无效', true);
       return;
     }
 
     const doExec = async () => {
-      const res = await runAction(applyAfter ? '保存并应用规则' : '保存规则', () =>
+      const res = await runAction(applyAfter ? '保存并应用分流规则' : '保存分流规则', () =>
         applyAfter
-          ? window.kiri.saveAndApplyRules(parsed.direct!, parsed.foreign!, parsed.domestic)
-          : window.kiri.saveRules(parsed.direct!, parsed.foreign!, parsed.domestic),
+          ? window.kiri.saveAndApplyRules(directRes.domains, foreignRes.domains)
+          : window.kiri.saveRules(directRes.domains, foreignRes.domains),
       );
       if (res.ok) {
-        const normDirect = parsed.direct!.join('\n');
-        const normForeign = parsed.foreign!.join('\n');
-        const normDom =
-          parsed.domestic !== undefined ? JSON.stringify(parsed.domestic, null, 2) : savedDomesticText;
-        setDirectText(normDirect);
-        setForeignText(normForeign);
-        setDomesticText(normDom);
-        setSavedDirectText(normDirect);
-        setSavedForeignText(normForeign);
-        setSavedDomesticText(normDom);
+        const normD = directRes.domains.join('\n');
+        const normF = foreignRes.domains.join('\n');
+        setDirectText(normD);
+        setForeignText(normF);
+        setSavedDirectText(normD);
+        setSavedForeignText(normF);
       }
     };
 
-    if (applyAfter) {
-      const prompt = isRulesDirty
-        ? '保存并应用会重新生成配置并完整重启服务（含 TUN），会短暂中断现有连接，通常需要 30–90 秒。继续？'
-        : '当前规则已保存。应用需要完整重启服务（含 TUN），会短暂中断现有连接。继续？';
-      askConfirm(prompt, () => void doExec(), true);
+    if (applyAfter && isServiceRunning) {
+      askConfirm(
+        '保存并应用会重新生成配置并重启服务，会短暂中断现有连接。继续？',
+        () => void doExec(),
+        true,
+      );
     } else {
       await doExec();
     }
   };
 
-  const adminTooltip = undefined;
-  const showStatusBar = isBusy || statusIsError || statusVisible;
+  const handleSaveDomestic = async (applyAfter: boolean) => {
+    const domRes = parseDomesticUpstreamJson(domesticText);
+    if (!domRes.ok) {
+      showTransientStatus(domRes.error || '国内代理 JSON 格式无效', true);
+      return;
+    }
+    const currentDirect = snap?.rules.directDomains ?? [];
+    const currentForeign = snap?.rules.foreignDomains ?? [];
+    const cleanObj = domRes.value ?? {};
+    const prettyText = Object.keys(cleanObj).length > 0 ? JSON.stringify(cleanObj, null, 2) : '';
+
+    const doExec = async () => {
+      const res = await runAction(applyAfter ? '保存并应用国内代理' : '保存国内代理配置', () =>
+        applyAfter
+          ? window.kiri.saveAndApplyRules(currentDirect, currentForeign, cleanObj)
+          : window.kiri.saveRules(currentDirect, currentForeign, cleanObj),
+      );
+      if (res.ok) {
+        setDomesticText(prettyText);
+        setSavedDomesticText(prettyText);
+      }
+    };
+
+    if (applyAfter && isServiceRunning) {
+      askConfirm('应用国内代理配置将重启服务以重新加载出站。继续？', () => void doExec(), true);
+    } else {
+      await doExec();
+    }
+  };
+
+  const handleTestDomestic = () => {
+    const domRes = parseDomesticUpstreamJson(domesticText);
+    if (!domRes.ok) {
+      showTransientStatus(domRes.error || '国内代理 JSON 格式无效', true);
+      return;
+    }
+    if (!domRes.value || Object.keys(domRes.value).length === 0) {
+      showTransientStatus('请先粘贴国内代理出站 JSON 后再测试。', true);
+      return;
+    }
+    const pretty = JSON.stringify(domRes.value, null, 2);
+    if (pretty !== domesticText) setDomesticText(pretty);
+    void runAction('测试国内代理连通性', () => window.kiri.testDomesticUpstream(domRes.value!));
+  };
+
+  const handleFormatDomestic = () => {
+    const domRes = parseDomesticUpstreamJson(domesticText);
+    if (!domRes.ok) {
+      showTransientStatus(domRes.error || '国内代理 JSON 格式无效', true);
+      return;
+    }
+    const obj = domRes.value ?? {};
+    setDomesticText(Object.keys(obj).length > 0 ? JSON.stringify(obj, null, 2) : '');
+    showTransientStatus('已自动去壳并格式化 JSON。', false);
+  };
+
+  const heroOrbClass = isServiceRunning
+    ? 'running'
+    : snap?.service.phase === 'blocked'
+      ? 'blocked'
+      : 'stopped';
+
+  const intakeSummary = useMemo(() => {
+    if (!snap) return '—';
+    const items: string[] = [];
+    if (snap.network.tunEnabled) {
+      items.push(snap.network.tunUp ? `TUN 已接管 (${snap.network.tunName})` : 'TUN 已开启');
+    }
+    if (snap.systemProxy.ownedByKiri) {
+      items.push(`系统代理 :${snap.ports.publicPort}`);
+    }
+    if (items.length === 0) {
+      items.push(`仅本地代理 127.0.0.1:${snap.ports.publicPort}`);
+    }
+    if (snap.network.tunEnabled && snap.network.otherTun) {
+      items.push(`检测到冲突 TUN: ${snap.network.otherTun}`);
+    }
+    return items.join(' · ');
+  }, [snap]);
+
+  const showToast = isBusy || statusVisible;
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-mark" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-              <path
-                d="M7 5v14M7 12l9-6.5M7 12l9.5 0M7 12l9 6.5"
-                stroke="currentColor"
-                strokeWidth="2.3"
-                strokeLinecap="round"
-              />
-              <circle cx="7" cy="12" r="2.2" fill="currentColor" />
-              <circle cx="16.5" cy="5.5" r="2" fill="currentColor" />
-              <circle cx="17.5" cy="12" r="2" fill="currentColor" />
-              <circle cx="16.5" cy="18.5" r="2" fill="currentColor" />
-            </svg>
+            <img src={kiriIconUrl} alt="Kiri" className="brand-icon-img" />
           </div>
           <div>
             <div className="brand-title">Kiri</div>
-            <div className="brand-sub">雾径控制台</div>
+            <div className="brand-sub">雾径网关</div>
           </div>
         </div>
 
-        <div className="nav-section-label">导航</div>
+        <div className="nav-section-label">工作区</div>
         <nav className="nav-list">
           {(
             [
-              ['overview', '概览'],
-              ['nodes', '节点'],
-              ['subscription', '订阅'],
-              ['rules', '规则'],
-            ] as Array<[TabKey, string]>
-          ).map(([key, label]) => (
+              ['overview', '概览', null],
+              ['nodes', '节点', snap?.catalog.nodes.length ? String(snap.catalog.nodes.length) : null],
+              ['upstreams', '线路配置', isDomesticDirty ? '•' : null],
+              ['rules', '分流规则', isRulesDirty ? '•' : null],
+            ] as Array<[TabKey, string, string | null]>
+          ).map(([key, label, badge]) => (
             <button
               key={key}
               className={`nav-item ${tab === key ? 'active' : ''}`}
@@ -529,15 +538,21 @@ export function App() {
             >
               <NavIcon tab={key} />
               <span>{label}</span>
+              {badge && <span className="nav-badge">{badge}</span>}
             </button>
           ))}
         </nav>
 
         <div className="sidebar-footer">
-          <div className="sidebar-status-label">服务状态</div>
-          <div className="service-pill">
-            <span className={`dot ${isServiceRunning ? 'ok' : 'danger'}`} />
-            <span>{isServiceRunning ? '运行中' : formatPhase(snap?.service.phase || '')}</span>
+          <div className="sidebar-status-row">
+            <div className="service-pill">
+              <span className={`dot ${isServiceRunning ? 'ok' : snap?.service.phase === 'blocked' ? 'warn' : 'danger'}`} />
+              <span>{isServiceRunning ? '运行中' : formatPhase(snap?.service.phase || '')}</span>
+            </div>
+            <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>{formatProxyMode(currentProxyMode)}</span>
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            端口 {snap ? snap.ports.publicPort : 8799} · {tunEnabled ? 'TUN' : '本地代理'}
           </div>
         </div>
       </aside>
@@ -556,69 +571,54 @@ export function App() {
           </div>
         </header>
 
-        <div className="content-wrap">
+        <div className={`content-wrap ${tab === 'nodes' || tab === 'rules' ? 'no-scroll' : ''}`}>
           {tab === 'overview' && (
-            <div>
-              <div className="kpi-grid">
-                <div className="kpi-card">
-                  <div className="kpi-label">服务状态</div>
-                  <div className="kpi-value">{formatPhase(snap?.service.phase || '')}</div>
-                  <div className="kpi-hint">
-                    {snap?.service.corePid ? `Core PID ${snap.service.corePid}` : '内核未运行'}
+            <div className="overview-stack">
+              {/* Hero Status & Primary Service Controls */}
+              <section className="hero-card">
+                <div className="hero-left">
+                  <div className={`hero-orb ${heroOrbClass}`}>
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                      <path
+                        d="M12 3v9M18.36 6.64a9 9 0 1 1-12.73 0"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                  </div>
+                  <div style={{ minWidth: 0 }}>
+                    <div className="hero-title-row">
+                      <span className="hero-status">
+                        {isServiceRunning ? '服务运行中' : formatPhase(snap?.service.phase || '')}
+                      </span>
+                      <span className={`pill ${isServiceRunning ? 'ok' : 'accent'}`}>
+                        {formatProxyMode(currentProxyMode)}
+                      </span>
+                    </div>
+                    <div className="hero-meta">
+                      <span>{intakeSummary}</span>
+                      {snap?.service.corePid && <span>· Core PID {snap.service.corePid}</span>}
+                    </div>
                   </div>
                 </div>
 
-                <div className="kpi-card">
-                  <div className="kpi-label">入口与接管</div>
-                  <div className="kpi-value">
-                    {snap ? `${snap.ports.publicPort} / ${snap.ports.mixedPort}` : '8799 / 12550'}
-                  </div>
-                  <div className="kpi-hint" title={portsHint}>
-                    {portsHint || '—'}
-                  </div>
-                </div>
-
-                <div className="kpi-card">
-                  <div className="kpi-label">代理模式</div>
-                  <div className="kpi-value">{formatProxyMode(snap?.mode.proxy || '')}</div>
-                  <div className="kpi-hint">
-                    {snap?.http.reachable ? '本地网关可达' : '本地网关未响应'}
-                  </div>
-                </div>
-
-                <div className="kpi-card">
-                  <div className="kpi-label">当前节点</div>
-                  <div className="kpi-value" title={activeNodeName}>
-                    {activeNodeName}
-                  </div>
-                  <div className="kpi-hint" title={snap?.node.reasons || activeNodeDetail}>
-                    {activeNodeDetail || '—'}
-                  </div>
-                </div>
-              </div>
-
-              <div className="overview-split">
-                <section className="panel">
-                  <div className="panel-title">服务控制</div>
-                  <div className="panel-hint">
-                    重启网关仅替换本地代理与选路工作进程；完整重启会重建 TUN 并中断长连接。
-                  </div>
-                  <div className="ctrl-grid">
+                <div className="hero-actions">
+                  {!isServiceRunning ? (
                     <button
                       className="btn btn-primary"
-                      disabled={!canOperateAdmin}
-                      title={adminTooltip}
+                      disabled={!canOperate}
                       onClick={() => void runAction('启动服务', () => window.kiri.startService())}
                     >
                       启动服务
                     </button>
+                  ) : (
                     <button
                       className="btn btn-danger"
-                      disabled={!canOperateAdmin}
-                      title={adminTooltip}
+                      disabled={!canOperate}
                       onClick={() =>
                         askConfirm(
-                          '停止服务会断开网关 TUN 接管，并中断所有经网关的连接。继续？',
+                          '停止服务会中断所有经 Kiri 网关的连接（并自动清理 Kiri 开启的系统代理）。继续？',
                           () => void runAction('停止服务', () => window.kiri.stopService()),
                           true,
                         )
@@ -626,138 +626,130 @@ export function App() {
                     >
                       停止服务
                     </button>
-                    <button
-                      className="btn btn-secondary"
-                      disabled={!canOperate}
-                      onClick={() =>
-                        askConfirm(
-                          '重启网关只替换本地代理与选路进程，不会改动 TUN 和 sing-box，但进行中的代理连接会中断。继续？',
-                          () => void runAction('重启网关', () => window.kiri.restartGateway()),
-                        )
-                      }
-                    >
-                      重启网关
-                    </button>
-                    <button
-                      className="btn btn-secondary"
-                      disabled={!canOperateAdmin}
-                      title={adminTooltip}
-                      onClick={() =>
-                        askConfirm(
-                          '完整重启会中断 TUN 和所有进行中的长连接，通常需要 30–90 秒。请确认没有必须保留的长流。继续？',
-                          () => void runAction('完整重启服务', () => window.kiri.restartService()),
-                          true,
-                        )
-                      }
-                    >
-                      {tunEnabled ? '重启服务（含 TUN）' : '重启服务'}
-                    </button>
-                  </div>
-                  <div className="panel-hint" style={{ marginTop: 14, marginBottom: 0 }}>
-                    {lastRestartText}
-                  </div>
-                </section>
+                  )}
+                  <button
+                    className="btn btn-secondary"
+                    disabled={!canOperate}
+                    onClick={() =>
+                      askConfirm(
+                        '重启网关仅替换本地代理与选路进程，不影响 TUN 与核心。继续？',
+                        () => void runAction('重启网关', () => window.kiri.restartGateway()),
+                      )
+                    }
+                  >
+                    重启网关
+                  </button>
+                  <button
+                    className="btn btn-secondary"
+                    disabled={!canOperate}
+                    onClick={() =>
+                      askConfirm(
+                        tunEnabled
+                          ? '完整重启会重建 TUN 并短暂中断长连接，通常需要 30–90 秒。继续？'
+                          : '重启服务会重新加载配置并短暂中断当前连接。继续？',
+                        () => void runAction('重启服务', () => window.kiri.restartService()),
+                        true,
+                      )
+                    }
+                  >
+                    {tunEnabled ? '完整重启' : '重启服务'}
+                  </button>
+                </div>
+              </section>
 
-                <section className="panel">
-                  <div className="panel-title">代理模式与接管</div>
-                  <div className="panel-hint">四模式毫秒热切换；按需开关 TUN 全机接管或 Windows 系统代理。</div>
+              {/* 4-Mode Selector Card */}
+              <section className="card">
+                <div className="card-head">
+                  <div>
+                    <div className="card-title">代理路由模式</div>
+                    <div className="card-hint">毫秒级热切换，私有与局域网地址始终直连。</div>
+                  </div>
+                  {snap?.node.name && (
+                    <button
+                      type="button"
+                      className="pill accent clickable"
+                      onClick={() => setTab('nodes')}
+                      title="点击前往节点页切换"
+                    >
+                      国外节点：{activeNodeName}
+                    </button>
+                  )}
+                </div>
 
-                  <div className="mode-segment" role="radiogroup" aria-label="代理模式">
-                    {(
+                <div className="mode-grid" role="radiogroup" aria-label="代理路由模式">
+                  {(
+                    [
+                      ['Rule', '规则', '直连/国外/国内三路分流', false, undefined],
+                      ['Direct', '直连', '全部公网走物理网卡直连', false, undefined],
                       [
-                        ['Rule', '规则', false, undefined],
-                        ['Direct', '直连', false, undefined],
-                        [
-                          'Domestic',
-                          '国内代理',
-                          !snap?.mode.domesticConfigured,
-                          !snap?.mode.domesticConfigured ? '请先在「规则」页配置国内代理出站（DomesticUpstream）' : undefined,
-                        ],
-                        [
-                          'Foreign',
-                          '国外代理',
-                          (snap?.subscription.count ?? 0) === 0,
-                          (snap?.subscription.count ?? 0) === 0 ? '请先在「订阅」页导入可用节点' : undefined,
-                        ],
-                      ] as Array<[ProxyMode, string, boolean, string | undefined]>
-                    ).map(([modeKey, label, missingPrereq, tip]) => (
-                      <button
-                        key={modeKey}
-                        type="button"
-                        className={`mode-seg-btn ${currentProxyMode === modeKey ? 'active' : ''}`}
-                        disabled={!canOperate || missingPrereq}
-                        title={tip}
-                        onClick={() => void runAction(`切换${label}`, () => window.kiri.setProxyMode(modeKey))}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="routing-badges">
-                    <span className="badge">直连名单 {snap?.mode.directDomains ?? 0} 条</span>
-                    <span className="badge">国外名单 {snap?.mode.foreignDomains ?? 0} 条</span>
+                        'Domestic',
+                        '国内代理',
+                        snap?.mode.domesticConfigured ? '全部公网走国内 VPS 出站' : '需先在「线路配置」填写',
+                        !snap?.mode.domesticConfigured,
+                        !snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内代理出站' : undefined,
+                      ],
+                      [
+                        'Foreign',
+                        '国外代理',
+                        (snap?.subscription.count ?? 0) > 0 ? '全部公网走国外订阅节点' : '需先在「线路配置」导入',
+                        (snap?.subscription.count ?? 0) === 0,
+                        (snap?.subscription.count ?? 0) === 0 ? '请先在「线路配置」中导入可用节点' : undefined,
+                      ],
+                    ] as Array<[ProxyMode, string, string, boolean, string | undefined]>
+                  ).map(([modeKey, label, desc, disabled, tip]) => (
                     <button
+                      key={modeKey}
                       type="button"
-                      className={`badge ${snap?.mode.domesticConfigured ? 'ok' : 'warn'}`}
-                      style={{ border: 'none', cursor: 'pointer', font: 'inherit' }}
-                      title="点击前往「规则」页配置国内代理出站"
-                      onClick={() => {
-                        setShowDomesticEditor(true);
-                        setTab('rules');
-                      }}
+                      className={`mode-card-btn ${currentProxyMode === modeKey ? 'active' : ''}`}
+                      disabled={!canOperate || disabled}
+                      title={tip}
+                      onClick={() => void runAction(`切换${label}`, () => window.kiri.setProxyMode(modeKey))}
                     >
-                      国内代理：{snap?.mode.domesticConfigured ? '已配置' : '未配置（点此配置）'}
-                    </button>
-                  </div>
-
-                  <div className="divider" />
-
-                  <div className="toggle-row">
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 13 }}>TUN 模式</div>
-                      <div className="kpi-hint" style={{ marginTop: 2 }}>
-                        {tunEnabled
-                          ? snap?.network.tunUp
-                            ? `已接管全机流量（${snap.network.tunName}），无需再开系统代理`
-                            : '已开启（启动服务后接管全机流量）'
-                          : '已关闭（免管理员本地 8799 代理，首次开启 TUN 自动授权一次）'}
+                      <div className="mode-card-top">
+                        <span>{label}</span>
+                        {currentProxyMode === modeKey && (
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+                            <path
+                              d="M5 13l4 4L19 7"
+                              stroke="currentColor"
+                              strokeWidth="2.5"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        )}
                       </div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={tunEnabled}
-                      className={`toggle-switch ${tunEnabled ? 'on' : ''}`}
-                      disabled={!canOperate}
-                      onClick={() => {
-                        const next = !tunEnabled;
-                        if (isServiceRunning) {
-                          askConfirm(
-                            next
-                              ? '开启 TUN 模式将重启服务并接管全机流量（会短暂中断连接）。继续？'
-                              : '关闭 TUN 模式将重启为纯本地代理模式（仅 127.0.0.1:8799）。继续？',
-                            () => void runAction(next ? '开启 TUN 模式' : '关闭 TUN 模式', () => window.kiri.setTunEnabled(next)),
-                            true,
-                          );
-                        } else {
-                          void runAction(next ? '开启 TUN 模式' : '关闭 TUN 模式', () => window.kiri.setTunEnabled(next));
-                        }
-                      }}
-                    >
-                      <span className="toggle-knob" />
+                      <span className="mode-card-desc">{desc}</span>
                     </button>
+                  ))}
+                </div>
+              </section>
+
+              {/* Lower 2-Column Controls */}
+              <div className="overview-grid">
+                <section className="card">
+                  <div className="card-head">
+                    <div>
+                      <div className="card-title">流量接管方式</div>
+                      <div className="card-hint">日常轻量开系统代理（免管理员）；全机接管开 TUN。</div>
+                    </div>
                   </div>
 
-                  <div className="toggle-row">
+                  <div className="switch-item">
                     <div>
-                      <div style={{ fontWeight: 600, fontSize: 13 }}>系统代理</div>
-                      <div className="kpi-hint" style={{ marginTop: 2 }}>
+                      <div className="switch-title">
+                        <span>系统代理</span>
+                        {snap?.systemProxy.ownedByKiri && <span className="pill ok">已接管</span>}
+                        {snap?.systemProxy.enabled && !snap.systemProxy.ownedByKiri && (
+                          <span className="pill warn">外部占用</span>
+                        )}
+                      </div>
+                      <div className="switch-desc">
                         {snap?.systemProxy.ownedByKiri
-                          ? `已开启（127.0.0.1:${snap.ports.publicPort}，接管浏览器等，免管理员）`
+                          ? `浏览器等应用正经 127.0.0.1:${snap.ports.publicPort} 访问`
                           : snap?.systemProxy.enabled
-                            ? `当前由其他软件占用（${snap.systemProxy.server || '已开启'}）`
-                            : '已关闭（日常轻量用可关闭 TUN 并开启此项）'}
+                            ? `当前为 ${snap.systemProxy.server || '其他代理'}，开启将切换为 Kiri`
+                            : '免管理员权限，接管浏览器等支持系统代理的应用'}
                       </div>
                     </div>
                     <button
@@ -774,11 +766,93 @@ export function App() {
                             () => void runAction('开启系统代理', () => window.kiri.setSystemProxy(true)),
                           );
                         } else {
-                          void runAction(next ? '开启系统代理' : '关闭系统代理', () => window.kiri.setSystemProxy(next));
+                          void runAction(next ? '开启系统代理' : '关闭系统代理', () =>
+                            window.kiri.setSystemProxy(next),
+                          );
                         }
                       }}
                     >
                       <span className="toggle-knob" />
+                    </button>
+                  </div>
+
+                  <div className="switch-item">
+                    <div>
+                      <div className="switch-title">
+                        <span>TUN 模式</span>
+                        {tunEnabled && snap?.network.tunUp && <span className="pill ok">运行中</span>}
+                        {tunEnabled && snap?.network.otherTun && (
+                          <span className="pill warn">冲突：{snap.network.otherTun}</span>
+                        )}
+                      </div>
+                      <div className="switch-desc">
+                        {tunEnabled
+                          ? '全机透明接管（浏览器、终端、AI 工具与游戏）；首次开启自动提权一次'
+                          : '已关闭（可与其他 TUN 共存，且普通权限直接启停服务）'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={tunEnabled}
+                      className={`toggle-switch ${tunEnabled ? 'on' : ''}`}
+                      disabled={!canOperate}
+                      onClick={() => {
+                        const next = !tunEnabled;
+                        if (isServiceRunning) {
+                          askConfirm(
+                            next
+                              ? '开启 TUN 模式将重启服务并接管全机流量（首次需授权一次）。继续？'
+                              : '关闭 TUN 模式将切换为纯本地代理模式（仅 127.0.0.1:8799）。继续？',
+                            () =>
+                              void runAction(next ? '开启 TUN 模式' : '关闭 TUN 模式', () =>
+                                window.kiri.setTunEnabled(next),
+                              ),
+                            true,
+                          );
+                        } else {
+                          void runAction(next ? '开启 TUN 模式' : '关闭 TUN 模式', () =>
+                            window.kiri.setTunEnabled(next),
+                          );
+                        }
+                      }}
+                    >
+                      <span className="toggle-knob" />
+                    </button>
+                  </div>
+                </section>
+
+                <section className="card">
+                  <div className="card-head">
+                    <div>
+                      <div className="card-title">线路与规则概览</div>
+                      <div className="card-hint">点击任意卡片快速跳转到对应配置页。</div>
+                    </div>
+                  </div>
+
+                  <div className="stat-tiles">
+                    <button type="button" className="stat-tile" onClick={() => setTab('upstreams')}>
+                      <div className="stat-tile-label">国外订阅节点</div>
+                      <div className="stat-tile-value">
+                        {snap?.subscription.count ? `${snap.subscription.count} 个可用` : '尚未导入'}
+                      </div>
+                    </button>
+                    <button type="button" className="stat-tile" onClick={() => setTab('upstreams')}>
+                      <div className="stat-tile-label">国内代理（VPS）</div>
+                      <div
+                        className="stat-tile-value"
+                        style={{ color: snap?.mode.domesticConfigured ? 'var(--emerald)' : 'var(--amber)' }}
+                      >
+                        {snap?.mode.domesticConfigured ? '已配置' : '去配置 →'}
+                      </div>
+                    </button>
+                    <button type="button" className="stat-tile" onClick={() => setTab('rules')}>
+                      <div className="stat-tile-label">直连域名名单</div>
+                      <div className="stat-tile-value">{snap?.mode.directDomains ?? 0} 条</div>
+                    </button>
+                    <button type="button" className="stat-tile" onClick={() => setTab('rules')}>
+                      <div className="stat-tile-label">国外分流名单</div>
+                      <div className="stat-tile-value">{snap?.mode.foreignDomains ?? 0} 条</div>
                     </button>
                   </div>
 
@@ -787,10 +861,8 @@ export function App() {
                   <div className="row-gap" style={{ justifyContent: 'space-between' }}>
                     <div>
                       <div style={{ fontWeight: 600, fontSize: 13 }}>开机自启</div>
-                      <div className="kpi-hint" style={{ marginTop: 2 }}>
-                        {snap?.autostart.installed
-                          ? `计划任务状态：${snap.autostart.state || '已注册'}`
-                          : '计划任务 KiriService（未注册）'}
+                      <div className="card-hint">
+                        {snap?.autostart.installed ? `状态：${snap.autostart.state || '已注册'}` : '未注册'}
                       </div>
                     </div>
                     <div className="row-gap">
@@ -816,7 +888,7 @@ export function App() {
                       </button>
                       {snap?.helper.installed && (
                         <button
-                          className="btn btn-secondary sm"
+                          className="btn btn-ghost sm"
                           disabled={!canOperate}
                           title="移除后台提权计划任务 KiriHelper"
                           onClick={() =>
@@ -839,47 +911,39 @@ export function App() {
 
           {tab === 'nodes' && (
             <div className="nodes-page">
-              <div className="toolbar-row">
-                <div className="radio-group">
-                  <label className="radio-label">
-                    <input
-                      type="radio"
-                      checked={nodeMode === 'auto'}
-                      onChange={() => setNodeMode('auto')}
-                    />
-                    <span>自动选择</span>
-                  </label>
-                  <label className="radio-label">
-                    <input
-                      type="radio"
-                      checked={nodeMode === 'manual'}
-                      onChange={() => setNodeMode('manual')}
-                    />
-                    <span>手动固定</span>
-                  </label>
+              <div className="pinned-node-card">
+                <div className="row-gap" style={{ minWidth: 0 }}>
+                  <span className="dot ok" />
+                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>当前国外节点</span>
+                  <strong style={{ fontSize: 14, color: 'var(--text-primary)' }}>{activeNodeName}</strong>
+                </div>
+                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }} title={snap?.node.reasons}>
+                  {activeNodeDetail}
+                </span>
+              </div>
 
-                  {nodeMode === 'auto' && (
-                    <>
-                      <span className="v-sep" />
-                      <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>自动范围</span>
-                      <label className="radio-label">
-                        <input
-                          type="radio"
-                          checked={autoScope === 'regions'}
-                          onChange={() => setAutoScope('regions')}
-                        />
-                        <span>地区池</span>
-                      </label>
-                      <label className="radio-label">
-                        <input
-                          type="radio"
-                          checked={autoScope === 'all'}
-                          onChange={() => setAutoScope('all')}
-                        />
-                        <span>全部节点</span>
-                      </label>
-                    </>
-                  )}
+              <div className="toolbar-row">
+                <div className="row-gap" style={{ flex: 1, minWidth: 260 }}>
+                  <select
+                    className="select"
+                    style={{ width: 180 }}
+                    value={regionFilter}
+                    onChange={(e) => setRegionFilter(e.target.value)}
+                  >
+                    <option value="__ALL__">全部地区 ({snap?.catalog.nodes.length ?? 0})</option>
+                    {(snap?.catalog.regions ?? []).map((r) => (
+                      <option key={r.name} value={r.name}>
+                        {r.name} ({r.count})
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    className="input"
+                    style={{ flex: 1 }}
+                    placeholder="搜索节点名称、标签或地区…"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                  />
                 </div>
 
                 <div className="row-gap">
@@ -888,7 +952,7 @@ export function App() {
                     disabled={!canOperate || visibleNodes.length === 0}
                     onClick={() => void runDelayTests(visibleNodes)}
                   >
-                    测试
+                    测试延迟 ({visibleNodes.length})
                   </button>
                   {testingNodes && (
                     <button
@@ -897,62 +961,28 @@ export function App() {
                         cancelTestRef.current = true;
                       }}
                     >
-                      停止
+                      停止测试
                     </button>
                   )}
                 </div>
-              </div>
-
-              <div className="toolbar-row">
-                <select
-                  className="select"
-                  style={{ width: 195 }}
-                  value={regionFilter}
-                  onChange={(e) => setRegionFilter(e.target.value)}
-                >
-                  <option value="__ALL__">全部地区 ({snap?.catalog.nodes.length ?? 0})</option>
-                  {(snap?.catalog.regions ?? []).map((r) => (
-                    <option key={r.name} value={r.name}>
-                      {r.name} ({r.count})
-                    </option>
-                  ))}
-                </select>
-                <input
-                  className="input"
-                  style={{ flex: 1, minWidth: 220 }}
-                  placeholder="搜索节点、标签或地区"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                />
-              </div>
-
-              <div className="pinned-banner">
-                <div className="row-gap" style={{ minWidth: 0 }}>
-                  <span className="dot ok" />
-                  <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>当前节点</span>
-                  <strong style={{ fontSize: 13 }}>{activeNodeName}</strong>
-                </div>
-                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }} title={snap?.node.reasons}>
-                  {activeNodeDetail}
-                </span>
               </div>
 
               <div className="table-wrap">
                 <table className="node-table">
                   <thead>
                     <tr>
-                      <th style={{ width: 54, textAlign: 'center' }}>当前</th>
-                      <th>节点</th>
+                      <th style={{ width: 52, textAlign: 'center' }}>状态</th>
+                      <th>节点名称</th>
                       <th style={{ width: 120 }}>地区</th>
-                      <th style={{ width: 110 }}>标签</th>
+                      <th style={{ width: 120 }}>标签</th>
                       <th style={{ width: 100 }}>延迟</th>
                     </tr>
                   </thead>
                   <tbody>
                     {visibleNodes.length === 0 ? (
                       <tr>
-                        <td colSpan={5} style={{ textAlign: 'center', padding: 28, color: 'var(--text-muted)' }}>
-                          暂无可展示节点（请先在「订阅」页导入订阅）
+                        <td colSpan={5} style={{ textAlign: 'center', padding: 36, color: 'var(--text-muted)' }}>
+                          暂无可展示节点，请先前往「线路配置」导入订阅
                         </td>
                       </tr>
                     ) : (
@@ -966,7 +996,7 @@ export function App() {
                           delayClass = 'delay-testing';
                         } else if (d?.status === 'ok' && d.delayMs !== null) {
                           delayText = `${d.delayMs} ms`;
-                          delayClass = 'delay-ok';
+                          delayClass = d.delayMs <= 160 ? 'delay-fast' : d.delayMs <= 360 ? 'delay-mid' : 'delay-err';
                         } else if (d?.status === 'timeout') {
                           delayText = '超时';
                           delayClass = 'delay-err';
@@ -981,9 +1011,7 @@ export function App() {
                             className={isCurr ? 'selected' : ''}
                             onClick={() => void handleRowSwitch(n.tag)}
                           >
-                            <td style={{ textAlign: 'center' }}>
-                              {isCurr && <span className="dot accent" />}
-                            </td>
+                            <td style={{ textAlign: 'center' }}>{isCurr && <span className="dot accent" />}</td>
                             <td title={n.name}>{n.name}</td>
                             <td>{n.region}</td>
                             <td style={{ fontFamily: 'Consolas, monospace', fontSize: 12 }}>{n.tag}</td>
@@ -998,56 +1026,81 @@ export function App() {
                 </table>
               </div>
 
-              {nodeMode === 'auto' && (
-                <div className="auto-bar">
-                  <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    自动选择会按测速结果维护当前节点；勾选「应用前扫描」会在应用前重新扫描候选节点。
-                  </span>
+              <div className="bottom-bar-card">
+                <div className="radio-group">
+                  <label className="radio-label">
+                    <input type="radio" checked={nodeMode === 'auto'} onChange={() => setNodeMode('auto')} />
+                    <span>自动选线</span>
+                  </label>
+                  <label className="radio-label">
+                    <input type="radio" checked={nodeMode === 'manual'} onChange={() => setNodeMode('manual')} />
+                    <span>手动固定</span>
+                  </label>
+                  {nodeMode === 'auto' && (
+                    <>
+                      <span className="v-sep" />
+                      <label className="radio-label">
+                        <input type="radio" checked={autoScope === 'regions'} onChange={() => setAutoScope('regions')} />
+                        <span>地区池</span>
+                      </label>
+                      <label className="radio-label">
+                        <input type="radio" checked={autoScope === 'all'} onChange={() => setAutoScope('all')} />
+                        <span>全部节点</span>
+                      </label>
+                    </>
+                  )}
+                </div>
+
+                {nodeMode === 'auto' ? (
                   <div className="row-gap">
                     <label className="radio-label">
-                      <input
-                        type="checkbox"
-                        checked={scanNow}
-                        onChange={(e) => setScanNow(e.target.checked)}
-                      />
-                      <span>应用前扫描</span>
+                      <input type="checkbox" checked={scanNow} onChange={(e) => setScanNow(e.target.checked)} />
+                      <span>立即扫描测速</span>
                     </label>
                     <button
-                      className="btn btn-primary"
+                      className="btn btn-primary sm"
                       disabled={!canOperate}
                       onClick={() => {
-                        const run = () =>
-                          void runAction('应用自动选择', () =>
-                            window.kiri.applyAutoSelection(autoScope, scanNow),
-                          );
+                        const exec = () =>
+                          void runAction('应用自动选择', () => window.kiri.applyAutoSelection(autoScope, scanNow));
                         if (scanNow) {
-                          askConfirm(
-                            '应用前扫描会重新扫描候选节点，可能持续数分钟，并会短暂影响当前选路。继续？',
-                            run,
-                          );
+                          askConfirm('应用前扫描会逐个探测候选节点，可能需要数十秒。继续？', exec);
                         } else {
-                          run();
+                          exec();
                         }
                       }}
                     >
-                      应用自动选择
+                      应用自动策略
                     </button>
                   </div>
-                </div>
-              )}
+                ) : (
+                  <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    直接点击上方表格中的任意节点行即可立即切换并固定
+                  </span>
+                )}
+              </div>
             </div>
           )}
 
-          {tab === 'subscription' && (
-            <div>
-              <div className="panel">
-                <div className="panel-title">导入订阅地址</div>
-                <div className="row-gap" style={{ marginTop: 10 }}>
+          {tab === 'upstreams' && (
+            <div className="upstreams-stack">
+              {/* Card 1: Foreign Subscription */}
+              <section className="card">
+                <div className="card-head">
+                  <div>
+                    <div className="card-title">国外代理（订阅节点）</div>
+                    <div className="card-hint">导入兼容的 Trojan 订阅地址；地址仅保存在本机，界面与日志不展示原文。</div>
+                  </div>
+                  <span className={`pill ${(snap?.subscription.count ?? 0) > 0 ? 'ok' : 'warn'}`}>
+                    {(snap?.subscription.count ?? 0) > 0 ? `${snap!.subscription.count} 个节点` : '未导入'}
+                  </span>
+                </div>
+
+                <div className="row-gap">
                   <input
                     className="input"
                     style={{ flex: 1 }}
-                    type="url"
-                    placeholder="粘贴 Trojan 订阅地址（https://...）"
+                    placeholder="粘贴订阅地址（https://…）"
                     value={importUrl}
                     onChange={(e) => setImportUrl(e.target.value)}
                   />
@@ -1056,35 +1109,26 @@ export function App() {
                     disabled={!canOperate || !importUrl.trim()}
                     onClick={handleImportSubscription}
                   >
-                    导入
+                    导入订阅
                   </button>
                 </div>
-                <div className="kpi-hint" style={{ marginTop: 8 }}>
-                  订阅地址只用于导入，不会显示在界面或日志中。
-                </div>
-              </div>
 
-              <div style={{ marginTop: 20 }}>
-                <div className="panel-title">已导入订阅</div>
-                {snap?.subscription.urlConfigured ? (
-                  <div className="sub-card">
-                    <div className="sub-header">
+                {snap?.subscription.urlConfigured && (
+                  <div className="sub-summary">
+                    <div className="row-gap" style={{ justifyContent: 'space-between' }}>
                       <div>
-                        <div style={{ fontSize: 15, fontWeight: 600 }}>{snap.subscription.name}</div>
-                        <div className="kpi-hint" style={{ marginTop: 4 }}>
+                        <div style={{ fontSize: 14, fontWeight: 600 }}>{snap.subscription.name}</div>
+                        <div className="card-hint" style={{ marginTop: 3 }}>
                           可用节点：{snap.subscription.count} 个
-                          {snap.subscription.updatedAt
-                            ? ` · 更新于 ${formatTimeShort(snap.subscription.updatedAt)}`
-                            : ''}
+                          {snap.subscription.updatedAt ? ` · 更新于 ${formatTimeShort(snap.subscription.updatedAt)}` : ''}
                         </div>
                       </div>
                       <button
                         className="btn btn-secondary sm"
                         disabled={!canOperate}
                         onClick={() =>
-                          askConfirm(
-                            '强制刷新订阅会重新下载节点配置，可能替换当前选中的节点。继续？',
-                            () => void runAction('强制刷新订阅', () => window.kiri.refreshSubscription()),
+                          askConfirm('强制刷新订阅会重新拉取最新节点列表。继续？', () =>
+                            void runAction('强制刷新订阅', () => window.kiri.refreshSubscription()),
                           )
                         }
                       >
@@ -1092,86 +1136,52 @@ export function App() {
                       </button>
                     </div>
 
-                    <div className="sub-metrics">
-                      <div>
-                        <div className="kpi-label">已用</div>
-                        <div style={{ fontSize: 15, fontWeight: 600 }}>
-                          {formatBytes(snap.subscription.usedBytes)}
+                    {snap.subscription.totalBytes !== null && (
+                      <div style={{ marginTop: 12 }}>
+                        <div className="row-gap" style={{ justifyContent: 'space-between', fontSize: 12 }}>
+                          <span style={{ color: 'var(--text-secondary)' }}>
+                            已用 {formatBytes(snap.subscription.usedBytes)} / 总量 {formatBytes(snap.subscription.totalBytes)}
+                          </span>
+                          <span style={{ fontWeight: 600, color: 'var(--accent)' }}>{trafficPercent ?? 0}%</span>
                         </div>
-                      </div>
-                      <div>
-                        <div className="kpi-label">总量</div>
-                        <div style={{ fontSize: 15, fontWeight: 600 }}>
-                          {formatBytes(snap.subscription.totalBytes)}
+                        <div className="traffic-bar-track">
+                          <div className="traffic-bar-fill" style={{ width: `${trafficPercent ?? 0}%` }} />
                         </div>
-                      </div>
-                    </div>
-
-                    {snap.subscription.totalBytes === null && (
-                      <div className="kpi-hint" style={{ marginTop: 10 }}>
-                        点「强制刷新」获取订阅流量；仍为空表示服务商没有提供该数据。
                       </div>
                     )}
 
                     {snap.subscription.ok === false && (
-                      <div style={{ marginTop: 10, color: 'var(--danger)', fontSize: 12 }}>
+                      <div style={{ marginTop: 10, color: 'var(--rose)', fontSize: 12 }}>
                         上次刷新失败：{snap.subscription.error || '请点击「强制刷新」重试'}
                       </div>
                     )}
                   </div>
-                ) : (
-                  <div className="panel-hint" style={{ marginTop: 8 }}>
-                    尚未导入订阅。在上方粘贴订阅地址后，这里会出现订阅块。
-                  </div>
                 )}
-              </div>
-            </div>
-          )}
+              </section>
 
-          {tab === 'rules' && (
-            <div>
-              <div className="panel-hint">
-                每行填写一个域名后缀（如 <code>example.com</code>），空行和 <code>#</code> 注释会被忽略；未命中两份名单的公网流量走国内兜底出站。
-              </div>
-
-              <div className="rule-block">
-                <div className="rule-head">
-                  <span style={{ fontWeight: 600 }}>直连域名（DirectDomains）</span>
-                  <span className="kpi-hint">共 {countActiveLines(directText)} 条</span>
-                </div>
-                <textarea
-                  className="textarea"
-                  rows={7}
-                  spellCheck={false}
-                  value={directText}
-                  onChange={(e) => setDirectText(e.target.value)}
-                  placeholder="每行一个域名，例如：&#10;qq.com&#10;bilibili.com"
-                />
-              </div>
-
-              <div className="rule-block">
-                <div className="rule-head">
-                  <span style={{ fontWeight: 600 }}>国外分流域名（ForeignDomains）</span>
-                  <span className="kpi-hint">共 {countActiveLines(foreignText)} 条</span>
-                </div>
-                <textarea
-                  className="textarea"
-                  rows={8}
-                  spellCheck={false}
-                  value={foreignText}
-                  onChange={(e) => setForeignText(e.target.value)}
-                />
-              </div>
-
-              <div className="rule-block">
-                <div className="rule-head">
-                  <div className="row-gap">
-                    <span style={{ fontWeight: 600 }}>国内代理出站（DomesticUpstream JSON）</span>
-                    <span className={`badge ${snap?.mode.domesticConfigured ? 'ok' : 'warn'}`}>
-                      {snap?.mode.domesticConfigured ? '已配置' : '未配置（可选，国内代理用）'}
-                    </span>
+              {/* Card 2: Domestic VPS Upstream */}
+              <section className="card">
+                <div className="card-head">
+                  <div>
+                    <div className="card-title">国内代理（DomesticUpstream）</div>
+                    <div className="card-hint">
+                      配置单条 sing-box 出站对象（支持直接粘贴 <code>{`"DomesticUpstream": { ... }`}</code>，自动识别去壳）。
+                    </div>
                   </div>
                   <div className="row-gap">
+                    {domesticSummary ? (
+                      <span className="pill ok">{domesticSummary}</span>
+                    ) : (
+                      <span className="pill warn">未配置</span>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-secondary sm"
+                      disabled={!canOperate}
+                      onClick={handleFormatDomestic}
+                    >
+                      格式化
+                    </button>
                     <button
                       type="button"
                       className="btn btn-secondary sm"
@@ -1180,30 +1190,115 @@ export function App() {
                     >
                       测试连通性
                     </button>
+                  </div>
+                </div>
+
+                <textarea
+                  className="textarea"
+                  rows={11}
+                  spellCheck={false}
+                  value={domesticText}
+                  onChange={(e) => setDomesticText(e.target.value)}
+                  placeholder={'粘贴 VLESS / Trojan / Shadowsocks 单条出站 JSON，例如：\n{\n  "type": "vless",\n  "server": "1.2.3.4",\n  "server_port": 443,\n  "uuid": "..."\n}'}
+                />
+
+                <div className="row-gap" style={{ justifyContent: 'space-between', marginTop: 14 }}>
+                  <span style={{ fontSize: 12, color: isDomesticDirty ? 'var(--amber)' : 'var(--text-muted)' }}>
+                    {isDomesticDirty ? '国内代理配置有未保存的修改' : '已与本地配置同步'}
+                  </span>
+                  <div className="row-gap">
                     <button
-                      type="button"
-                      className="btn btn-secondary sm"
-                      onClick={() => setShowDomesticEditor((v) => !v)}
+                      className="btn btn-ghost sm"
+                      disabled={!canOperate || !domesticText.trim()}
+                      onClick={() => setDomesticText('')}
                     >
-                      {showDomesticEditor ? '收起' : '展开'}
+                      清空
+                    </button>
+                    <button
+                      className="btn btn-secondary sm"
+                      disabled={!canOperate || !isDomesticDirty}
+                      onClick={() => setDomesticText(savedDomesticText)}
+                    >
+                      撤销
+                    </button>
+                    <button
+                      className="btn btn-secondary"
+                      disabled={!canOperate || !isDomesticDirty}
+                      onClick={() => void handleSaveDomestic(false)}
+                    >
+                      保存配置
+                    </button>
+                    <button
+                      className="btn btn-primary"
+                      disabled={!canOperate}
+                      onClick={() => void handleSaveDomestic(true)}
+                    >
+                      保存并应用
                     </button>
                   </div>
                 </div>
-                {showDomesticEditor && (
-                  <textarea
-                    className="textarea"
-                    rows={8}
-                    spellCheck={false}
-                    value={domesticText}
-                    onChange={(e) => setDomesticText(e.target.value)}
-                    placeholder='直接粘贴单条出站对象，支持 { "type": "vless", ... } 或 "DomesticUpstream": { ... }'
-                  />
-                )}
+              </section>
+            </div>
+          )}
+
+          {tab === 'rules' && (
+            <div className="rules-page">
+              <div className="flow-strip">
+                <strong style={{ color: 'var(--text-primary)' }}>三路分流顺序：</strong>
+                <span className="pill ok">直连域名 / 内网 → 物理网卡直连</span>
+                <span>→</span>
+                <span className="pill accent">国外分流域名 → 国外订阅节点</span>
+                <span>→</span>
+                <span className="pill">{snap?.mode.domesticConfigured ? '其余域名 → 国内代理兜底' : '其余域名 → 默认直连'}</span>
               </div>
 
-              <div className="rules-footer">
-                <span className={isRulesDirty ? 'dirty-warn' : 'dirty-clean'}>
-                  {isRulesDirty ? '有未保存的修改' : '已与配置文件同步'}
+              <div className="rules-columns">
+                <div className="rule-pane">
+                  <div className="row-gap" style={{ justifyContent: 'space-between' }}>
+                    <div className="row-gap">
+                      <span className="dot ok" />
+                      <strong style={{ fontSize: 13.5 }}>直连域名</strong>
+                      <span className="pill ok">DirectDomains</span>
+                    </div>
+                    <span className="card-hint">共 {countActiveLines(directText)} 条</span>
+                  </div>
+                  <div className="card-hint" style={{ marginTop: 4 }}>
+                    每行一个域名后缀（如 <code>qq.com</code>），空行与 <code>#</code> 注释自动忽略。
+                  </div>
+                  <textarea
+                    className="textarea"
+                    spellCheck={false}
+                    value={directText}
+                    onChange={(e) => setDirectText(e.target.value)}
+                    placeholder={'每行一个域名后缀，例如：\nqq.com\nbilibili.com\nbaidu.com'}
+                  />
+                </div>
+
+                <div className="rule-pane">
+                  <div className="row-gap" style={{ justifyContent: 'space-between' }}>
+                    <div className="row-gap">
+                      <span className="dot accent" />
+                      <strong style={{ fontSize: 13.5 }}>国外分流域名</strong>
+                      <span className="pill accent">ForeignDomains</span>
+                    </div>
+                    <span className="card-hint">共 {countActiveLines(foreignText)} 条</span>
+                  </div>
+                  <div className="card-hint" style={{ marginTop: 4 }}>
+                    命中后缀将走国外订阅节点并使用远程 DNS 防污染。
+                  </div>
+                  <textarea
+                    className="textarea"
+                    spellCheck={false}
+                    value={foreignText}
+                    onChange={(e) => setForeignText(e.target.value)}
+                    placeholder={'每行一个域名后缀，例如：\ngoogle.com\ngithub.com\nchatgpt.com'}
+                  />
+                </div>
+              </div>
+
+              <div className="bottom-bar-card">
+                <span style={{ fontSize: 12, color: isRulesDirty ? 'var(--amber)' : 'var(--text-muted)' }}>
+                  {isRulesDirty ? '分流名单有未保存的修改' : '已与本地配置同步'}
                 </span>
                 <div className="row-gap">
                   <button
@@ -1212,7 +1307,6 @@ export function App() {
                     onClick={() => {
                       setDirectText(savedDirectText);
                       setForeignText(savedForeignText);
-                      setDomesticText(savedDomesticText);
                     }}
                   >
                     撤销修改
@@ -1226,8 +1320,7 @@ export function App() {
                   </button>
                   <button
                     className="btn btn-primary"
-                    disabled={!canOperateAdmin}
-                    title={adminTooltip}
+                    disabled={!canOperate}
                     onClick={() => void handleSaveRules(true)}
                   >
                     保存并应用
@@ -1238,20 +1331,15 @@ export function App() {
           )}
         </div>
 
-        {showStatusBar && (
-          <footer className={`status-bar ${statusIsError ? 'error' : 'normal'}`}>
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {statusMessage}
-            </span>
+        {showToast && statusMessage && (
+          <div className={`toast-bar ${statusIsError ? 'error' : ''}`}>
+            <span>{statusMessage}</span>
             {isBusy && (
-              <div className="row-gap" style={{ flexShrink: 0 }}>
-                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{busyAction}</span>
-                <div className="progress-track">
-                  <div className="progress-fill" />
-                </div>
+              <div className="progress-track">
+                <div className="progress-fill" />
               </div>
             )}
-          </footer>
+          </div>
         )}
       </main>
 
@@ -1283,46 +1371,46 @@ export function App() {
 }
 
 function NavIcon({ tab }: { tab: TabKey }) {
-  switch (tab) {
-    case 'overview':
-      return (
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-          <path
-            d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1v-9.5Z"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinejoin="round"
-          />
-        </svg>
-      );
-    case 'nodes':
-      return (
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-          <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.8" />
-          <path
-            d="M3.6 9h16.8M3.6 15h16.8M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"
-            stroke="currentColor"
-            strokeWidth="1.5"
-          />
-        </svg>
-      );
-    case 'subscription':
-      return (
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-          <rect x="4" y="4" width="16" height="16" rx="2.5" stroke="currentColor" strokeWidth="1.8" />
-          <path d="M8 9h8M8 13h8M8 17h5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-        </svg>
-      );
-    case 'rules':
-      return (
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-          <path
-            d="M4 6h16l-6.2 7.2V19l-3.6-1.8v-4L4 6Z"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinejoin="round"
-          />
-        </svg>
-      );
+  if (tab === 'overview') {
+    return (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+        <rect x="3.5" y="3.5" width="7" height="7" rx="2" stroke="currentColor" strokeWidth="1.8" />
+        <rect x="13.5" y="3.5" width="7" height="7" rx="2" stroke="currentColor" strokeWidth="1.8" />
+        <rect x="3.5" y="13.5" width="7" height="7" rx="2" stroke="currentColor" strokeWidth="1.8" />
+        <rect x="13.5" y="13.5" width="7" height="7" rx="2" stroke="currentColor" strokeWidth="1.8" />
+      </svg>
+    );
   }
+  if (tab === 'nodes') {
+    return (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+        <circle cx="12" cy="12" r="8.5" stroke="currentColor" strokeWidth="1.8" />
+        <path
+          d="M3.8 12h16.4M12 3.5c2.6 2.5 2.6 14.5 0 17M12 3.5c-2.6 2.5-2.6 14.5 0 17"
+          stroke="currentColor"
+          strokeWidth="1.6"
+        />
+      </svg>
+    );
+  }
+  if (tab === 'upstreams') {
+    return (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+        <path
+          d="M4 7h10M18 7h2M4 12h4M12 12h8M4 17h12M20 17h0"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+        />
+        <circle cx="16" cy="7" r="2" stroke="currentColor" strokeWidth="1.8" />
+        <circle cx="10" cy="12" r="2" stroke="currentColor" strokeWidth="1.8" />
+        <circle cx="18" cy="17" r="2" stroke="currentColor" strokeWidth="1.8" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+      <path d="M4 6h16l-6 7v5l-4 2v-7L4 6z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+    </svg>
+  );
 }

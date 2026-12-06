@@ -23,4 +23,5 @@ node_modules/
 /dist/
 /assets/kiri.ico
 /assets/kiri.png
+/src/renderer/kiri-icon.png
 .env
