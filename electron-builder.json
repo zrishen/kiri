@@ -1,6 +1,7 @@
 {
   "appId": "app.kiri.desktop",
   "productName": "Kiri",
+  "afterPack": "tools/after-pack.cjs",
   "directories": {
     "output": "work/release"
   },

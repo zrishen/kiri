@@ -213,7 +213,13 @@ if (cli.helper) {
       minHeight: 680,
       title: 'Kiri',
       show: false,
-      backgroundColor: '#FFFFFF',
+      backgroundColor: '#FAF8F5',
+      titleBarStyle: 'hidden',
+      titleBarOverlay: {
+        color: '#FAF8F5',
+        symbolColor: '#685E57',
+        height: 34,
+      },
       icon: iconImg,
       autoHideMenuBar: true,
       webPreferences: {

@@ -511,6 +511,7 @@ export function App() {
   return (
     <div className="app-shell">
       <aside className="sidebar">
+        <div className="window-drag-strip" aria-hidden="true" />
         <div className="brand">
           <div className="brand-mark" aria-hidden="true">
             <img src={kiriIconUrl} alt="Kiri" className="brand-icon-img" />
@@ -558,6 +559,7 @@ export function App() {
       </aside>
 
       <main className="main-col">
+        <div className="window-drag-strip" aria-hidden="true" />
         <header className="top-bar">
           <div>
             <div className="page-title">{PAGE_META[tab].title}</div>
