@@ -1,5 +1,6 @@
 'use strict';
 
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const ResEdit = require('resedit');
@@ -80,6 +81,13 @@ exports.default = async function afterPack(context) {
   const tmpPath = `${exePath}.patched`;
   fs.writeFileSync(tmpPath, outBuffer);
   fs.renameSync(tmpPath, exePath);
+
+  // Notify Windows Explorer to invalidate cached icon for the updated exe path
+  try {
+    execFileSync('ie4uinit.exe', ['-show'], { windowsHide: true, stdio: 'ignore', timeout: 5000 });
+  } catch {
+    // Best-effort shell cache refresh only
+  }
 
   console.log(
     `[afterPack] Embedded ${path.basename(icoPath)} (${iconDataList.length} sizes) into ${path.basename(exePath)}`,

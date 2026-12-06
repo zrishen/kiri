@@ -123,7 +123,7 @@ function decodeRgbaPng(buf) {
   return { width, height, rgba };
 }
 
-function resizeRgbaArea(src, dstSize) {
+function resizeRgbaBuffer(src, dstSize) {
   const { width: sw, height: sh, rgba } = src;
   const out = Buffer.alloc(dstSize * dstSize * 4);
   const scaleX = sw / dstSize;
@@ -173,11 +173,57 @@ function resizeRgbaArea(src, dstSize) {
       }
     }
   }
-  return encodePng(dstSize, dstSize, out);
+  return out;
 }
 
-function buildIco(pngBuffers) {
-  const count = pngBuffers.length;
+function encodeBmpDib32(size, rgba) {
+  const headerSize = 40;
+  const xorSize = size * size * 4;
+  const andRowStride = Math.ceil(size / 32) * 4;
+  const andSize = andRowStride * size;
+  const buf = Buffer.alloc(headerSize + xorSize + andSize);
+
+  // BITMAPINFOHEADER
+  buf.writeUInt32LE(headerSize, 0);
+  buf.writeInt32LE(size, 4);
+  buf.writeInt32LE(size * 2, 8); // height * 2 (XOR + AND masks)
+  buf.writeUInt16LE(1, 12); // planes
+  buf.writeUInt16LE(32, 14); // 32-bit BGRA
+  buf.writeUInt32LE(0, 16); // BI_RGB
+  buf.writeUInt32LE(xorSize + andSize, 20);
+
+  // Pixel data bottom-up in BGRA order
+  for (let y = 0; y < size; y += 1) {
+    const srcRow = (size - 1 - y) * size * 4;
+    const dstRow = headerSize + y * size * 4;
+    for (let x = 0; x < size; x += 1) {
+      const s = srcRow + x * 4;
+      const d = dstRow + x * 4;
+      buf[d] = rgba[s + 2]; // B
+      buf[d + 1] = rgba[s + 1]; // G
+      buf[d + 2] = rgba[s]; // R
+      buf[d + 3] = rgba[s + 3]; // A
+    }
+  }
+
+  // AND mask (1 bit per pixel, bottom-up; 1 = transparent when alpha == 0)
+  const andOffset = headerSize + xorSize;
+  for (let y = 0; y < size; y += 1) {
+    const srcRow = (size - 1 - y) * size * 4;
+    const dstRow = andOffset + y * andRowStride;
+    for (let x = 0; x < size; x += 1) {
+      const a = rgba[srcRow + x * 4 + 3];
+      if (a === 0) {
+        buf[dstRow + (x >> 3)] |= 0x80 >> (x & 7);
+      }
+    }
+  }
+
+  return buf;
+}
+
+function buildIco(entriesData) {
+  const count = entriesData.length;
   const header = Buffer.alloc(6);
   header.writeUInt16LE(0, 0);
   header.writeUInt16LE(1, 2);
@@ -185,7 +231,7 @@ function buildIco(pngBuffers) {
 
   let offset = 6 + count * 16;
   const entries = [];
-  for (const { size, data } of pngBuffers) {
+  for (const { size, data } of entriesData) {
     const entry = Buffer.alloc(16);
     entry[0] = size >= 256 ? 0 : size;
     entry[1] = size >= 256 ? 0 : size;
@@ -198,7 +244,7 @@ function buildIco(pngBuffers) {
     offset += data.length;
     entries.push(entry);
   }
-  return Buffer.concat([header, ...entries, ...pngBuffers.map((p) => p.data)]);
+  return Buffer.concat([header, ...entries, ...entriesData.map((p) => p.data)]);
 }
 
 fs.mkdirSync(ASSETS_DIR, { recursive: true });
@@ -207,21 +253,28 @@ if (!fs.existsSync(MASTER_PNG)) {
 }
 
 const master = decodeRgbaPng(fs.readFileSync(MASTER_PNG));
-const png16 = resizeRgbaArea(master, 16);
-const png32 = resizeRgbaArea(master, 32);
-const png48 = resizeRgbaArea(master, 48);
-const png128 = resizeRgbaArea(master, 128);
-const png256 = resizeRgbaArea(master, 256);
+const rgba16 = resizeRgbaBuffer(master, 16);
+const rgba24 = resizeRgbaBuffer(master, 24);
+const rgba32 = resizeRgbaBuffer(master, 32);
+const rgba48 = resizeRgbaBuffer(master, 48);
+const rgba64 = resizeRgbaBuffer(master, 64);
+const rgba128 = resizeRgbaBuffer(master, 128);
+const rgba256 = resizeRgbaBuffer(master, 256);
+
+const png128 = encodePng(128, 128, rgba128);
+const png256 = encodePng(256, 256, rgba256);
 
 fs.writeFileSync(path.join(ASSETS_DIR, 'kiri.png'), png256);
 fs.writeFileSync(RENDERER_ICON, png128);
 fs.writeFileSync(
   path.join(ASSETS_DIR, 'kiri.ico'),
   buildIco([
-    { size: 16, data: png16 },
-    { size: 32, data: png32 },
-    { size: 48, data: png48 },
+    { size: 16, data: encodeBmpDib32(16, rgba16) },
+    { size: 24, data: encodeBmpDib32(24, rgba24) },
+    { size: 32, data: encodeBmpDib32(32, rgba32) },
+    { size: 48, data: encodeBmpDib32(48, rgba48) },
+    { size: 64, data: encodeBmpDib32(64, rgba64) },
     { size: 256, data: png256 },
   ]),
 );
-console.log('Generated assets/kiri.png, assets/kiri.ico, and src/renderer/kiri-icon.png from kiri-master.png');
+console.log('Generated assets/kiri.png, assets/kiri.ico (DIB 16-64 + PNG 256), and src/renderer/kiri-icon.png from kiri-master.png');
