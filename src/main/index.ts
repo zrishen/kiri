@@ -101,6 +101,7 @@ const dataRoot = resolveDataRoot(cli.root);
 
 // Handle headless --helper privileged IPC service mode
 if (cli.helper) {
+  app.setPath('userData', path.join(app.getPath('appData'), 'kiri-helper'));
   app.disableHardwareAcceleration();
   app.on('window-all-closed', () => {
     // Stay resident without creating any GUI window
@@ -126,6 +127,8 @@ if (cli.helper) {
     });
 } else if (cli.snapshot) {
   // Handle read-only headless --snapshot BEFORE mutex or GUI creation
+  app.setPath('userData', path.join(app.getPath('appData'), 'kiri-snapshot'));
+  app.disableHardwareAcceleration();
   app.whenReady().then(async () => {
     try {
       await writeDiagnosticSnapshot(dataRoot, path.resolve(cli.snapshot!));
