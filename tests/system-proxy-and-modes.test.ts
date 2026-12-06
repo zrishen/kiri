@@ -3,9 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { writeJsonAtomic } from '../src/core/atomic-fs';
-import { generateSingBoxConfig, normalizeProxyMode } from '../src/core/config-generator';
+import { generateSingBoxConfig, normalizeDefaultRoute, normalizeProxyMode } from '../src/core/config-generator';
 import {
   collectDashboardSnapshot,
+  saveKiriRules,
   setKiriProxyMode,
   setKiriTunEnabled,
 } from '../src/core/service-control';
@@ -179,5 +180,95 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     expect(parseDomesticUpstreamJson('{}').value).toEqual({});
     expect(parseDomesticUpstreamJson('{"type":"selector"}').ok).toBe(false);
     expect(parseDomesticUpstreamJson('not json').ok).toBe(false);
+  });
+
+  it('supports 3 domain whitelists, selectable DefaultRoute fallback, and china-dns Trojan resolver', async () => {
+    expect(normalizeDefaultRoute('direct', true)).toBe('direct');
+    expect(normalizeDefaultRoute('foreign', false)).toBe('foreign');
+    expect(normalizeDefaultRoute('domestic', true)).toBe('domestic');
+    expect(normalizeDefaultRoute('domestic', false)).toBe('direct');
+
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-3whitelist-test-'));
+    try {
+      writeJsonAtomic(path.join(tempRoot, 'config', 'settings.json'), {
+        PublicPort: 58794,
+        MixedPort: 52554,
+        ControllerPort: 52544,
+        DnsPort: 52555,
+        TunEnabled: false,
+        PhysicalInterface: '',
+        DirectDomains: ['qq.com'],
+        DomesticDomains: ['corp.cn'],
+        ForeignDomains: ['google.com'],
+        DefaultRoute: 'foreign',
+        DomesticUpstream: {
+          type: 'vless',
+          server: '203.0.113.10',
+          server_port: 443,
+          uuid: '00000000-0000-0000-0000-000000000000',
+        },
+      });
+      writeJsonAtomic(path.join(tempRoot, 'state', 'sakura-outbounds.json'), {
+        version: 2,
+        updated_at: new Date().toISOString(),
+        count: 1,
+        entries: 1,
+        outbounds: [
+          {
+            type: 'trojan',
+            tag: 'sakura-000',
+            server: 'node.example.net',
+            server_port: 443,
+            password: 'test',
+            tls: { enabled: true, server_name: 'node.example.net', insecure: false },
+          },
+          { type: 'selector', tag: 'sakura', outbounds: ['sakura-000'], default: 'sakura-000', interrupt_exist_connections: false },
+        ],
+        names: { 'sakura-000': 'Test Node' },
+        regions: [],
+        region_groups: {},
+        active_region: '美国',
+      });
+
+      const gen = await generateSingBoxConfig(tempRoot, {
+        skipSingBoxCheck: true,
+        skipAdapterCheck: true,
+        skipEndpointRefresh: true,
+        directDnsOverride: '192.168.1.1',
+      });
+      const cfg = JSON.parse(fs.readFileSync(gen.configPath, 'utf-8'));
+
+      // Selectable fallback to foreign proxy + remote-dns
+      expect(cfg.route.final).toBe('sakura');
+      expect(cfg.dns.final).toBe('remote-dns');
+      expect(cfg.route.default_domain_resolver).toEqual({ server: 'china-dns' });
+
+      // Trojan outbound must resolve its server hostname via china-dns (no circular remote-dns)
+      const trojan = cfg.outbounds.find((o: { tag?: string }) => o.tag === 'sakura-000');
+      expect(trojan.domain_resolver).toEqual({ server: 'china-dns' });
+
+      // All 3 domain whitelists present in route rules & DNS rules
+      const routeRules = cfg.route.rules as Array<{ domain_suffix?: string[]; outbound?: string }>;
+      expect(routeRules.some((r) => r.domain_suffix?.includes('qq.com') && r.outbound === 'direct')).toBe(true);
+      expect(routeRules.some((r) => r.domain_suffix?.includes('corp.cn') && r.outbound === 'domestic')).toBe(true);
+      expect(routeRules.some((r) => r.domain_suffix?.includes('google.com') && r.outbound === 'sakura')).toBe(true);
+
+      const dnsRules = cfg.dns.rules as Array<{ domain_suffix?: string[]; server?: string }>;
+      expect(dnsRules.some((r) => r.domain_suffix?.includes('corp.cn') && r.server === 'china-dns')).toBe(true);
+      expect(dnsRules.some((r) => r.domain_suffix?.includes('google.com') && r.server === 'remote-dns')).toBe(true);
+
+      // saveKiriRules persists all 3 lists + DefaultRoute and dashboard snapshot reflects them
+      const saved = saveKiriRules(tempRoot, ['bilibili.com'], ['openai.com'], undefined, ['internal.cn'], 'direct');
+      expect(saved.ok).toBe(true);
+      const snap = await collectDashboardSnapshot(tempRoot, false);
+      expect(snap.rules.directDomains).toEqual(['bilibili.com']);
+      expect(snap.rules.domesticDomains).toEqual(['internal.cn']);
+      expect(snap.rules.foreignDomains).toEqual(['openai.com']);
+      expect(snap.rules.defaultRoute).toBe('direct');
+      expect(snap.mode.domesticDomains).toBe(1);
+      expect(snap.mode.defaultRoute).toBe('direct');
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });

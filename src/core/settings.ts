@@ -13,6 +13,7 @@ export const DEFAULT_SETTINGS: GatewaySettings = {
   TunName: 'tun',
   TunEnabled: false,
   DirectDomains: [],
+  DomesticDomains: [],
   ForeignDomains: [
     'chatgpt.com',
     'openai.com',

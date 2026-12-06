@@ -7,7 +7,20 @@ import { refreshAndRenderEndpoints } from './endpoint-catalog';
 import { getAdapterDnsServers, isPhysicalAdapterUp } from './network';
 import { loadSettings, resolveSingBoxBinary } from './settings';
 import { OutboundsPayload } from './subscription';
-import { ProxyMode } from '../shared/types';
+import { DefaultRoute, ProxyMode } from '../shared/types';
+
+export function normalizeDefaultRoute(raw: unknown, hasDomestic: boolean): DefaultRoute {
+  switch (String(raw ?? '').trim().toLowerCase()) {
+    case 'direct':
+      return 'direct';
+    case 'domestic':
+      return hasDomestic ? 'domestic' : 'direct';
+    case 'foreign':
+      return 'foreign';
+    default:
+      return hasDomestic ? 'domestic' : 'direct';
+  }
+}
 
 export function normalizeProxyMode(raw?: string | null): ProxyMode {
   switch (String(raw || '').trim().toLowerCase()) {
@@ -60,7 +73,16 @@ export async function generateSingBoxConfig(
   const bindIface = settings.PhysicalInterface || '';
   const secret = ensureControllerSecret(root);
   const directDomains = (settings.DirectDomains || []).map((d) => String(d).trim()).filter(Boolean);
+  const domesticDomains = (settings.DomesticDomains || []).map((d) => String(d).trim()).filter(Boolean);
   const foreignDomains = (settings.ForeignDomains || []).map((d) => String(d).trim()).filter(Boolean);
+
+  const domesticRaw = settings.DomesticUpstream || {};
+  const domesticType = String(domesticRaw.type || '').trim();
+  if (domesticType === 'selector' || domesticType === 'urltest') {
+    throw new Error('DomesticUpstream 必须是单条出站对象，不能为 selector 或 urltest。');
+  }
+  const hasDomestic = Boolean(domesticType);
+  const effectiveDefaultRoute = normalizeDefaultRoute(settings.DefaultRoute, hasDomestic);
 
   const adapterDns =
     options.directDnsOverride !== undefined
@@ -110,6 +132,9 @@ export async function generateSingBoxConfig(
   if (directDomains.length > 0) {
     dnsRules.push({ domain_suffix: directDomains, action: 'route', server: directDnsServer });
   }
+  if (domesticDomains.length > 0 && hasDomestic) {
+    dnsRules.push({ domain_suffix: domesticDomains, action: 'route', server: 'china-dns' });
+  }
   if (foreignDomains.length > 0) {
     dnsRules.push({ domain_suffix: foreignDomains, action: 'route', server: 'remote-dns' });
   }
@@ -124,13 +149,6 @@ export async function generateSingBoxConfig(
   }
   const outbounds: Array<Record<string, unknown>> = [directOutbound];
 
-  const domesticRaw = settings.DomesticUpstream || {};
-  const domesticType = String(domesticRaw.type || '').trim();
-  if (domesticType === 'selector' || domesticType === 'urltest') {
-    throw new Error('DomesticUpstream 必须是单条出站对象，不能为 selector 或 urltest。');
-  }
-  const hasDomestic = Boolean(domesticType);
-
   const routeRules: Array<Record<string, unknown>> = [
     { inbound: ['dns-in'], action: 'hijack-dns' },
     { port: 53, action: 'hijack-dns' },
@@ -143,6 +161,9 @@ export async function generateSingBoxConfig(
   ];
   if (directDomains.length > 0) {
     routeRules.push({ domain_suffix: directDomains, action: 'route', outbound: 'direct' });
+  }
+  if (domesticDomains.length > 0 && hasDomestic) {
+    routeRules.push({ domain_suffix: domesticDomains, action: 'route', outbound: 'domestic' });
   }
   if (foreignDomains.length > 0) {
     routeRules.push({ domain_suffix: foreignDomains, action: 'route', outbound: 'sakura' });
@@ -188,8 +209,11 @@ export async function generateSingBoxConfig(
 
   for (const rawOutbound of renderedUpstream.outbounds) {
     const copy = structuredClone(rawOutbound) as Record<string, unknown>;
-    if (copy.type !== 'selector' && copy.type !== 'urltest' && bindIface) {
-      copy.bind_interface = bindIface;
+    if (copy.type !== 'selector' && copy.type !== 'urltest') {
+      copy.domain_resolver = { server: 'china-dns' };
+      if (bindIface) {
+        copy.bind_interface = bindIface;
+      }
     }
     outbounds.push(copy);
   }
@@ -209,7 +233,18 @@ export async function generateSingBoxConfig(
     outbounds.push(domestic);
   }
 
-  const defaultResolver = 'remote-dns';
+  const finalOutbound =
+    effectiveDefaultRoute === 'foreign'
+      ? 'sakura'
+      : effectiveDefaultRoute === 'domestic' && hasDomestic
+        ? 'domestic'
+        : 'direct';
+  const finalDns =
+    effectiveDefaultRoute === 'foreign'
+      ? 'remote-dns'
+      : effectiveDefaultRoute === 'domestic'
+        ? 'china-dns'
+        : directDnsServer;
   const savedProxyMode = readTextSafe(path.join(root, 'state', 'proxy-mode.txt'), '').trim();
   const defaultMode = normalizeProxyMode(savedProxyMode);
 
@@ -245,7 +280,7 @@ export async function generateSingBoxConfig(
     dns: {
       servers: dnsServers,
       rules: dnsRules,
-      final: 'china-dns',
+      final: finalDns,
       reverse_mapping: true,
       strategy: 'ipv4_only',
     },
@@ -254,8 +289,8 @@ export async function generateSingBoxConfig(
     route: {
       auto_detect_interface: true,
       rules: routeRules,
-      final: hasDomestic ? 'domestic' : 'direct',
-      default_domain_resolver: { server: defaultResolver },
+      final: finalOutbound,
+      default_domain_resolver: { server: 'china-dns' },
     },
     experimental: {
       clash_api: {
@@ -318,8 +353,10 @@ export async function generateSingBoxConfig(
     Mode: 'split',
     NodeCount: nodeCount,
     DirectDomains: directDomains.length,
+    DomesticDomains: domesticDomains.length,
     ForeignDomains: foreignDomains.length,
-    DomesticConfigured: true,
+    DefaultRoute: effectiveDefaultRoute,
+    DomesticConfigured: hasDomestic,
     UpdatedAt: new Date().toISOString(),
   });
 

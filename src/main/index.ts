@@ -29,7 +29,7 @@ import {
 } from '../core/service-control';
 import { resolveDataRoot, saveRememberedRoot } from '../core/settings';
 import { runSupervisor } from '../core/supervisor';
-import { ActionResponse, ProxyMode } from '../shared/types';
+import { ActionResponse, DefaultRoute, ProxyMode } from '../shared/types';
 
 interface CliOptions {
   root: string | null;
@@ -424,13 +424,38 @@ if (cli.helper) {
     ipcMain.handle('kiri:probe-node-delay', (_e, tag: string) => probeSingleNodeDelay(dataRoot, tag));
     ipcMain.handle(
       'kiri:save-rules',
-      (_e, directDomains: string[], foreignDomains: string[], domesticUpstream?: Record<string, unknown>) =>
-        runSerialized(async () => saveKiriRules(dataRoot, directDomains, foreignDomains, domesticUpstream)),
+      (
+        _e,
+        directDomains: string[],
+        foreignDomains: string[],
+        domesticUpstream?: Record<string, unknown>,
+        domesticDomains?: string[],
+        defaultRoute?: DefaultRoute,
+      ) =>
+        runSerialized(async () =>
+          saveKiriRules(dataRoot, directDomains, foreignDomains, domesticUpstream, domesticDomains, defaultRoute),
+        ),
     );
     ipcMain.handle(
       'kiri:save-and-apply-rules',
-      (_e, directDomains: string[], foreignDomains: string[], domesticUpstream?: Record<string, unknown>) =>
-        runSerialized(() => saveAndApplyKiriRules(dataRoot, directDomains, foreignDomains, domesticUpstream)),
+      (
+        _e,
+        directDomains: string[],
+        foreignDomains: string[],
+        domesticUpstream?: Record<string, unknown>,
+        domesticDomains?: string[],
+        defaultRoute?: DefaultRoute,
+      ) =>
+        runSerialized(() =>
+          saveAndApplyKiriRules(
+            dataRoot,
+            directDomains,
+            foreignDomains,
+            domesticUpstream,
+            domesticDomains,
+            defaultRoute,
+          ),
+        ),
     );
     ipcMain.handle('kiri:test-domestic-upstream', (_e, outbound: Record<string, unknown>) =>
       testDomesticUpstreamConnectivity(dataRoot, outbound),

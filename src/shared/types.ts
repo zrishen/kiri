@@ -1,4 +1,5 @@
 export type ProxyMode = 'Rule' | 'Direct' | 'Domestic' | 'Foreign';
+export type DefaultRoute = 'direct' | 'domestic' | 'foreign';
 
 export interface GatewaySettings {
   PublicPort: number;
@@ -8,7 +9,9 @@ export interface GatewaySettings {
   TunName: string;
   TunEnabled?: boolean;
   DirectDomains: string[];
+  DomesticDomains?: string[];
   ForeignDomains: string[];
+  DefaultRoute?: DefaultRoute;
   DomesticUpstream: Record<string, unknown>;
   PhysicalInterface: string;
   PythonPath?: string;
@@ -124,7 +127,9 @@ export interface DashboardSnapshot {
     nodeName: string | null;
     nodeTag: string | null;
     directDomains: number;
+    domesticDomains: number;
     foreignDomains: number;
+    defaultRoute: DefaultRoute;
     domesticConfigured: boolean;
   };
   node: {
@@ -156,7 +161,9 @@ export interface DashboardSnapshot {
   };
   rules: {
     directDomains: string[];
+    domesticDomains: string[];
     foreignDomains: string[];
+    defaultRoute: DefaultRoute;
     domesticUpstream: Record<string, unknown>;
   };
   lastRestart: {
@@ -188,8 +195,20 @@ export interface KiriApi {
   selectNode(tag: string): Promise<ActionResponse>;
   applyAutoSelection(scope: 'regions' | 'all', scanNow: boolean): Promise<ActionResponse>;
   probeNodeDelay(tag: string): Promise<NodeDelayResult>;
-  saveRules(directDomains: string[], foreignDomains: string[], domesticUpstream?: Record<string, unknown>): Promise<ActionResponse>;
-  saveAndApplyRules(directDomains: string[], foreignDomains: string[], domesticUpstream?: Record<string, unknown>): Promise<ActionResponse>;
+  saveRules(
+    directDomains: string[],
+    foreignDomains: string[],
+    domesticUpstream?: Record<string, unknown>,
+    domesticDomains?: string[],
+    defaultRoute?: DefaultRoute,
+  ): Promise<ActionResponse>;
+  saveAndApplyRules(
+    directDomains: string[],
+    foreignDomains: string[],
+    domesticUpstream?: Record<string, unknown>,
+    domesticDomains?: string[],
+    defaultRoute?: DefaultRoute,
+  ): Promise<ActionResponse>;
   testDomesticUpstream(outbound: Record<string, unknown>): Promise<ActionResponse>;
   installHelperService(): Promise<ActionResponse>;
   uninstallHelperService(): Promise<ActionResponse>;

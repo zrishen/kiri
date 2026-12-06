@@ -11,6 +11,7 @@ import {
   writeJsonAtomic,
   writeTextAtomic,
 } from './atomic-fs';
+import { normalizeDefaultRoute } from './config-generator';
 import { ControllerClient } from './controller-client';
 import { LatencySelector, loadSelectionState, saveSelectionState } from './latency-selector';
 import {
@@ -41,6 +42,7 @@ import { validateDomainList } from '../shared/domains';
 import {
   ActionResponse,
   DashboardSnapshot,
+  DefaultRoute,
   NodeCatalogEntry,
   NodeDelayResult,
   ProxyMode,
@@ -259,6 +261,8 @@ export async function collectDashboardSnapshot(
   const domesticConfigured = Boolean(
     settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim(),
   );
+  const domesticDomainsList = Array.isArray(settings.DomesticDomains) ? settings.DomesticDomains : [];
+  const effectiveDefaultRoute = normalizeDefaultRoute(settings.DefaultRoute, domesticConfigured);
 
   const elevated = isProcessElevated();
   const helperRunning = helperPing.running;
@@ -311,7 +315,9 @@ export async function collectDashboardSnapshot(
       nodeName: typeof modeJson.node_name === 'string' ? modeJson.node_name : null,
       nodeTag: typeof modeJson.node === 'string' ? modeJson.node : null,
       directDomains: settings.DirectDomains.length,
+      domesticDomains: domesticDomainsList.length,
       foreignDomains: settings.ForeignDomains.length,
+      defaultRoute: effectiveDefaultRoute,
       domesticConfigured,
     },
     node: {
@@ -361,7 +367,9 @@ export async function collectDashboardSnapshot(
     },
     rules: {
       directDomains: settings.DirectDomains,
+      domesticDomains: domesticDomainsList,
       foreignDomains: settings.ForeignDomains,
+      defaultRoute: effectiveDefaultRoute,
       domesticUpstream: settings.DomesticUpstream,
     },
     lastRestart: {
@@ -663,8 +671,8 @@ export async function runKiriHelperDaemon(
       restart: () => restartKiriService(root),
       enableAutostart: () => enableKiriAutostart(root),
       disableAutostart: () => disableKiriAutostart(root),
-      saveAndApplyRules: (direct, foreign, domestic) =>
-        saveAndApplyKiriRules(root, direct, foreign, domestic),
+      saveAndApplyRules: (direct, foreign, domestic, domesticDomains, defaultRoute) =>
+        saveAndApplyKiriRules(root, direct, foreign, domestic, domesticDomains, defaultRoute),
       setTunEnabled: (enabled) => setKiriTunEnabled(root, enabled),
       uninstall: async () => unregisterHelperTaskElevated(root),
     },
@@ -919,6 +927,8 @@ export async function setKiriProxyMode(root: string, mode: ProxyMode): Promise<A
   const domesticConfigured = Boolean(
     settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim(),
   );
+  const domesticDomainsList = Array.isArray(settings.DomesticDomains) ? settings.DomesticDomains : [];
+  const effectiveDefaultRoute = normalizeDefaultRoute(settings.DefaultRoute, domesticConfigured);
   if (mode === 'Domestic' && !domesticConfigured) {
     return { ok: false, message: '尚未配置国内代理出站（DomesticUpstream），请先在「规则」页填写。' };
   }
@@ -1202,6 +1212,8 @@ export function saveKiriRules(
   directDomains: string[],
   foreignDomains: string[],
   domesticUpstream?: Record<string, unknown>,
+  domesticDomains?: string[],
+  defaultRoute?: DefaultRoute,
 ): ActionResponse {
   try {
     const cleanDirect = validateDomainList(directDomains, '直连域名');
@@ -1210,6 +1222,18 @@ export function saveKiriRules(
       DirectDomains: cleanDirect,
       ForeignDomains: cleanForeign,
     };
+    let cleanDomesticCount = 0;
+    if (domesticDomains !== undefined) {
+      const cleanDomestic = validateDomainList(domesticDomains, '国内代理域名');
+      patch.DomesticDomains = cleanDomestic;
+      cleanDomesticCount = cleanDomestic.length;
+    }
+    if (defaultRoute !== undefined) {
+      if (defaultRoute !== 'direct' && defaultRoute !== 'domestic' && defaultRoute !== 'foreign') {
+        throw new Error(`无效的兜底路由策略：${String(defaultRoute)}`);
+      }
+      patch.DefaultRoute = defaultRoute;
+    }
     if (domesticUpstream !== undefined) {
       if (typeof domesticUpstream !== 'object' || domesticUpstream === null || Array.isArray(domesticUpstream)) {
         throw new Error('DomesticUpstream 必须是 JSON 对象。');
@@ -1223,7 +1247,7 @@ export function saveKiriRules(
     updateLocalSettings(root, patch);
     appendRotatingLog(
       path.join(root, 'logs', 'gui.log'),
-      `Rules saved: direct=${cleanDirect.length}, foreign=${cleanForeign.length}`,
+      `Rules saved: direct=${cleanDirect.length}, domestic=${cleanDomesticCount}, foreign=${cleanForeign.length}, default=${defaultRoute ?? '(unchanged)'}`,
     );
     return { ok: true, message: '规则已保存。' };
   } catch (err) {
@@ -1236,6 +1260,8 @@ export async function saveAndApplyKiriRules(
   directDomains: string[],
   foreignDomains: string[],
   domesticUpstream?: Record<string, unknown>,
+  domesticDomains?: string[],
+  defaultRoute?: DefaultRoute,
 ): Promise<ActionResponse> {
   const settings = loadSettings(root, false);
   const tunEnabled = settings.TunEnabled !== false;
@@ -1247,10 +1273,12 @@ export async function saveAndApplyKiriRules(
         directDomains,
         foreignDomains,
         domesticUpstream,
+        domesticDomains,
+        defaultRoute,
       });
     }
   }
-  const saved = saveKiriRules(root, directDomains, foreignDomains, domesticUpstream);
+  const saved = saveKiriRules(root, directDomains, foreignDomains, domesticUpstream, domesticDomains, defaultRoute);
   if (!saved.ok) return saved;
   return restartKiriService(root);
 }

@@ -17,10 +17,17 @@ const api: KiriApi = {
   selectNode: (tag) => ipcRenderer.invoke('kiri:select-node', tag),
   applyAutoSelection: (scope, scanNow) => ipcRenderer.invoke('kiri:apply-auto-selection', scope, scanNow),
   probeNodeDelay: (tag) => ipcRenderer.invoke('kiri:probe-node-delay', tag),
-  saveRules: (directDomains, foreignDomains, domesticUpstream) =>
-    ipcRenderer.invoke('kiri:save-rules', directDomains, foreignDomains, domesticUpstream),
-  saveAndApplyRules: (directDomains, foreignDomains, domesticUpstream) =>
-    ipcRenderer.invoke('kiri:save-and-apply-rules', directDomains, foreignDomains, domesticUpstream),
+  saveRules: (directDomains, foreignDomains, domesticUpstream, domesticDomains, defaultRoute) =>
+    ipcRenderer.invoke('kiri:save-rules', directDomains, foreignDomains, domesticUpstream, domesticDomains, defaultRoute),
+  saveAndApplyRules: (directDomains, foreignDomains, domesticUpstream, domesticDomains, defaultRoute) =>
+    ipcRenderer.invoke(
+      'kiri:save-and-apply-rules',
+      directDomains,
+      foreignDomains,
+      domesticUpstream,
+      domesticDomains,
+      defaultRoute,
+    ),
   testDomesticUpstream: (outbound) => ipcRenderer.invoke('kiri:test-domestic-upstream', outbound),
   installHelperService: () => ipcRenderer.invoke('kiri:install-helper'),
   uninstallHelperService: () => ipcRenderer.invoke('kiri:uninstall-helper'),

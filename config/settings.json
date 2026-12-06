@@ -6,6 +6,7 @@
   "TunName": "tun",
   "TunEnabled": false,
   "DirectDomains": [],
+  "DomesticDomains": [],
   "ForeignDomains": [
     "chatgpt.com",
     "openai.com",
@@ -20,6 +21,7 @@
     "x.com",
     "twitter.com"
   ],
+  "DefaultRoute": "direct",
   "DomesticUpstream": {},
   "PhysicalInterface": "",
   "PythonPath": "",

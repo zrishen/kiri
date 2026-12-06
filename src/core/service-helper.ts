@@ -13,7 +13,7 @@ import {
 } from './atomic-fs';
 import { isProcessElevated } from './network';
 import { ensureRootInitialized } from './settings';
-import { ActionResponse } from '../shared/types';
+import { ActionResponse, DefaultRoute } from '../shared/types';
 
 export const HELPER_TASK_NAME = 'KiriHelper';
 const MAX_IPC_BODY_BYTES = 512 * 1024;
@@ -36,6 +36,8 @@ export interface HelperActionHandlers {
     directDomains: string[],
     foreignDomains: string[],
     domesticUpstream?: Record<string, unknown>,
+    domesticDomains?: string[],
+    defaultRoute?: DefaultRoute,
   ): Promise<ActionResponse>;
   setTunEnabled(enabled: boolean): Promise<ActionResponse>;
   uninstall(): Promise<ActionResponse>;
@@ -226,7 +228,14 @@ export async function startHelperServer(options: {
           body.domesticUpstream && typeof body.domesticUpstream === 'object' && !Array.isArray(body.domesticUpstream)
             ? (body.domesticUpstream as Record<string, unknown>)
             : undefined;
-        const result = await serialize(() => options.handlers.saveAndApplyRules(direct, foreign, domestic));
+        const domDomains = Array.isArray(body.domesticDomains) ? body.domesticDomains.map(String) : undefined;
+        const defRoute =
+          body.defaultRoute === 'direct' || body.defaultRoute === 'domestic' || body.defaultRoute === 'foreign'
+            ? (body.defaultRoute as DefaultRoute)
+            : undefined;
+        const result = await serialize(() =>
+          options.handlers.saveAndApplyRules(direct, foreign, domestic, domDomains, defRoute),
+        );
         writeJson(res, 200, result);
         return;
       }

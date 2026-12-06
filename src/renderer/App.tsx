@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import kiriIconUrl from './kiri-icon.png';
 import { countActiveLines, parseDomesticUpstreamJson, parseDomainLines } from '../shared/domains';
-import { ActionResponse, DashboardSnapshot, KiriApi, NodeDelayResult, ProxyMode } from '../shared/types';
+import { ActionResponse, DashboardSnapshot, DefaultRoute, KiriApi, NodeDelayResult, ProxyMode } from '../shared/types';
 
 declare global {
   interface Window {
@@ -38,6 +38,17 @@ function formatPhase(phase: string): string {
       return '未启动';
     default:
       return phase;
+  }
+}
+
+function formatDefaultRoute(route: DefaultRoute | string | undefined): string {
+  switch (String(route || '').toLowerCase()) {
+    case 'domestic':
+      return '国内代理';
+    case 'foreign':
+      return '国外代理';
+    default:
+      return '直连';
   }
 }
 
@@ -152,11 +163,15 @@ export function App() {
   const [domesticText, setDomesticText] = useState('{}');
   const [savedDomesticText, setSavedDomesticText] = useState('{}');
 
-  // Rules page state (Domain lists ONLY)
+  // Rules page state (3 whitelists + selectable fallback route)
   const [directText, setDirectText] = useState('');
+  const [domesticDomainsText, setDomesticDomainsText] = useState('');
   const [foreignText, setForeignText] = useState('');
+  const [defaultRoute, setDefaultRoute] = useState<DefaultRoute>('direct');
   const [savedDirectText, setSavedDirectText] = useState('');
+  const [savedDomesticDomainsText, setSavedDomesticDomainsText] = useState('');
   const [savedForeignText, setSavedForeignText] = useState('');
+  const [savedDefaultRoute, setSavedDefaultRoute] = useState<DefaultRoute>('direct');
   const editorsInitializedRef = useRef(false);
 
   const isBusy = busyAction !== null;
@@ -165,7 +180,11 @@ export function App() {
   const isServiceRunning = Boolean(snap?.service.phase === 'running' && snap?.ports.publicOpen);
   const currentProxyMode = optimisticProxyMode ?? normalizeUiProxyMode(snap?.mode.proxy);
 
-  const isRulesDirty = directText !== savedDirectText || foreignText !== savedForeignText;
+  const isRuleTextsDirty =
+    directText !== savedDirectText ||
+    domesticDomainsText !== savedDomesticDomainsText ||
+    foreignText !== savedForeignText;
+  const isRulesDirty = isRuleTextsDirty || defaultRoute !== savedDefaultRoute;
   const isDomesticDirty = domesticText !== savedDomesticText;
 
   const showTransientStatus = useCallback((message: string, isError: boolean) => {
@@ -204,13 +223,19 @@ export function App() {
 
       if (!editorsInitializedRef.current) {
         const dText = next.rules.directDomains.join('\n');
+        const dmText = (next.rules.domesticDomains ?? []).join('\n');
         const fText = next.rules.foreignDomains.join('\n');
+        const defRoute: DefaultRoute = next.rules.defaultRoute || 'direct';
         const domObj = next.rules.domesticUpstream || {};
         const domText = Object.keys(domObj).length > 0 ? JSON.stringify(domObj, null, 2) : '';
         setDirectText(dText);
+        setDomesticDomainsText(dmText);
         setForeignText(fText);
+        setDefaultRoute(defRoute);
         setSavedDirectText(dText);
+        setSavedDomesticDomainsText(dmText);
         setSavedForeignText(fText);
+        setSavedDefaultRoute(defRoute);
         setDomesticText(domText);
         setSavedDomesticText(domText);
         editorsInitializedRef.current = true;
@@ -426,30 +451,62 @@ export function App() {
     }
   };
 
-  const handleSaveRules = async (applyAfter: boolean) => {
-    const directRes = parseDomainLines(directText, '直连域名');
+  const handleSaveRules = async (applyAfter: boolean, overrideDefaultRoute?: DefaultRoute) => {
+    const directRes = parseDomainLines(directText, '直连白名单');
     if (!directRes.ok) {
-      showTransientStatus(directRes.error || '直连域名格式无效', true);
+      showTransientStatus(directRes.error || '直连白名单格式无效', true);
       return;
     }
-    const foreignRes = parseDomainLines(foreignText, '国外分流域名');
+    const domesticRes = parseDomainLines(domesticDomainsText, '国内代理白名单');
+    if (!domesticRes.ok) {
+      showTransientStatus(domesticRes.error || '国内代理白名单格式无效', true);
+      return;
+    }
+    const foreignRes = parseDomainLines(foreignText, '国外代理白名单');
     if (!foreignRes.ok) {
-      showTransientStatus(foreignRes.error || '国外分流域名格式无效', true);
+      showTransientStatus(foreignRes.error || '国外代理白名单格式无效', true);
       return;
     }
 
+    const nextDefault = overrideDefaultRoute ?? defaultRoute;
     const res = await runAction(applyAfter ? '保存并应用分流规则' : '保存分流规则', () =>
       applyAfter
-        ? window.kiri.saveAndApplyRules(directRes.domains, foreignRes.domains)
-        : window.kiri.saveRules(directRes.domains, foreignRes.domains),
+        ? window.kiri.saveAndApplyRules(
+            directRes.domains,
+            foreignRes.domains,
+            undefined,
+            domesticRes.domains,
+            nextDefault,
+          )
+        : window.kiri.saveRules(
+            directRes.domains,
+            foreignRes.domains,
+            undefined,
+            domesticRes.domains,
+            nextDefault,
+          ),
     );
     if (res.ok) {
       const normD = directRes.domains.join('\n');
+      const normDm = domesticRes.domains.join('\n');
       const normF = foreignRes.domains.join('\n');
       setDirectText(normD);
+      setDomesticDomainsText(normDm);
       setForeignText(normF);
+      setDefaultRoute(nextDefault);
       setSavedDirectText(normD);
+      setSavedDomesticDomainsText(normDm);
       setSavedForeignText(normF);
+      setSavedDefaultRoute(nextDefault);
+    }
+  };
+
+  const handleSelectDefaultRoute = (nextRoute: DefaultRoute) => {
+    if (!canOperate || nextRoute === defaultRoute) return;
+    if (nextRoute === 'domestic' && !snap?.mode.domesticConfigured) return;
+    setDefaultRoute(nextRoute);
+    if (!isRuleTextsDirty) {
+      void handleSaveRules(isServiceRunning, nextRoute);
     }
   };
 
@@ -460,14 +517,28 @@ export function App() {
       return;
     }
     const currentDirect = snap?.rules.directDomains ?? [];
+    const currentDomesticDomains = snap?.rules.domesticDomains ?? [];
     const currentForeign = snap?.rules.foreignDomains ?? [];
+    const currentDefault = snap?.rules.defaultRoute ?? 'direct';
     const cleanObj = domRes.value ?? {};
     const prettyText = Object.keys(cleanObj).length > 0 ? JSON.stringify(cleanObj, null, 2) : '';
 
     const res = await runAction(applyAfter ? '保存并应用国内代理' : '保存国内代理配置', () =>
       applyAfter
-        ? window.kiri.saveAndApplyRules(currentDirect, currentForeign, cleanObj)
-        : window.kiri.saveRules(currentDirect, currentForeign, cleanObj),
+        ? window.kiri.saveAndApplyRules(
+            currentDirect,
+            currentForeign,
+            cleanObj,
+            currentDomesticDomains,
+            currentDefault,
+          )
+        : window.kiri.saveRules(
+            currentDirect,
+            currentForeign,
+            cleanObj,
+            currentDomesticDomains,
+            currentDefault,
+          ),
     );
     if (res.ok) {
       setDomesticText(prettyText);
@@ -826,12 +897,15 @@ export function App() {
                       </div>
                     </button>
                     <button type="button" className="stat-tile" onClick={() => setTab('rules')}>
-                      <div className="stat-tile-label">直连域名</div>
-                      <div className="stat-tile-value">{snap?.mode.directDomains ?? 0} 条</div>
+                      <div className="stat-tile-label">分流白名单</div>
+                      <div className="stat-tile-value">
+                        直 {snap?.mode.directDomains ?? 0} · 内 {snap?.mode.domesticDomains ?? 0} · 外{' '}
+                        {snap?.mode.foreignDomains ?? 0}
+                      </div>
                     </button>
                     <button type="button" className="stat-tile" onClick={() => setTab('rules')}>
-                      <div className="stat-tile-label">国外分流</div>
-                      <div className="stat-tile-value">{snap?.mode.foreignDomains ?? 0} 条</div>
+                      <div className="stat-tile-label">默认兜底</div>
+                      <div className="stat-tile-value">{formatDefaultRoute(snap?.mode.defaultRoute)}</div>
                     </button>
                   </div>
 
@@ -1209,12 +1283,37 @@ export function App() {
           {tab === 'rules' && (
             <div className="rules-page">
               <div className="flow-strip">
-                <strong style={{ color: 'var(--text-primary)' }}>分流顺序：</strong>
-                <span className="pill ok">直连域名</span>
-                <span>→</span>
-                <span className="pill accent">国外分流</span>
-                <span>→</span>
-                <span className="pill">{snap?.mode.domesticConfigured ? '国内代理兜底' : '默认直连'}</span>
+                <div className="row-gap">
+                  <strong style={{ color: 'var(--text-primary)' }}>未命中兜底</strong>
+                  <div className="seg-group" role="tablist" aria-label="默认兜底路由">
+                    {(
+                      [
+                        ['direct', '直连', false, undefined],
+                        [
+                          'domestic',
+                          '国内代理',
+                          !snap?.mode.domesticConfigured,
+                          !snap?.mode.domesticConfigured ? '请先在「线路配置」填写国内代理' : undefined,
+                        ],
+                        ['foreign', '国外代理', false, undefined],
+                      ] as Array<[DefaultRoute, string, boolean, string | undefined]>
+                    ).map(([routeKey, label, disabled, tip]) => (
+                      <button
+                        key={routeKey}
+                        type="button"
+                        className={`seg-btn ${defaultRoute === routeKey ? 'active' : ''}`}
+                        disabled={!canOperate || disabled}
+                        title={tip}
+                        onClick={() => handleSelectDefaultRoute(routeKey)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 'auto' }}>
+                  优先匹配下方三份白名单，其余走「{formatDefaultRoute(defaultRoute)}」
+                </span>
               </div>
 
               <div className="rules-columns">
@@ -1222,9 +1321,9 @@ export function App() {
                   <div className="row-gap" style={{ justifyContent: 'space-between' }}>
                     <div className="row-gap">
                       <span className="dot ok" />
-                      <strong style={{ fontSize: 13.5 }}>直连域名</strong>
+                      <strong style={{ fontSize: 13.5 }}>直连白名单</strong>
                     </div>
-                    <span className="card-hint">共 {countActiveLines(directText)} 条</span>
+                    <span className="card-hint">{countActiveLines(directText)} 条</span>
                   </div>
                   <textarea
                     className="textarea"
@@ -1238,10 +1337,28 @@ export function App() {
                 <div className="rule-pane">
                   <div className="row-gap" style={{ justifyContent: 'space-between' }}>
                     <div className="row-gap">
-                      <span className="dot accent" />
-                      <strong style={{ fontSize: 13.5 }}>国外分流域名</strong>
+                      <span className="dot warn" />
+                      <strong style={{ fontSize: 13.5 }}>国内代理白名单</strong>
+                      {!snap?.mode.domesticConfigured && <span className="pill warn">未配置出站</span>}
                     </div>
-                    <span className="card-hint">共 {countActiveLines(foreignText)} 条</span>
+                    <span className="card-hint">{countActiveLines(domesticDomainsText)} 条</span>
+                  </div>
+                  <textarea
+                    className="textarea"
+                    spellCheck={false}
+                    value={domesticDomainsText}
+                    onChange={(e) => setDomesticDomainsText(e.target.value)}
+                    placeholder={'每行一个域名，例如：\nexample.cn\ninternal.corp'}
+                  />
+                </div>
+
+                <div className="rule-pane">
+                  <div className="row-gap" style={{ justifyContent: 'space-between' }}>
+                    <div className="row-gap">
+                      <span className="dot accent" />
+                      <strong style={{ fontSize: 13.5 }}>国外代理白名单</strong>
+                    </div>
+                    <span className="card-hint">{countActiveLines(foreignText)} 条</span>
                   </div>
                   <textarea
                     className="textarea"
@@ -1263,7 +1380,9 @@ export function App() {
                     disabled={!canOperate || !isRulesDirty}
                     onClick={() => {
                       setDirectText(savedDirectText);
+                      setDomesticDomainsText(savedDomesticDomainsText);
                       setForeignText(savedForeignText);
+                      setDefaultRoute(savedDefaultRoute);
                     }}
                   >
                     撤销修改
