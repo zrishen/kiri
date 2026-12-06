@@ -136,14 +136,16 @@ export function App() {
   // Nodes page state
   const [nodeMode, setNodeMode] = useState<'auto' | 'manual'>('auto');
   const [autoScope, setAutoScope] = useState<'regions' | 'all'>('regions');
-  const [scanNow, setScanNow] = useState(false);
   const [regionFilter, setRegionFilter] = useState('__ALL__');
   const [searchQuery, setSearchQuery] = useState('');
   const [pendingTag, setPendingTag] = useState<string | null>(null);
+  const [optimisticProxyMode, setOptimisticProxyMode] = useState<ProxyMode | null>(null);
   const [delays, setDelays] = useState<Record<string, NodeDelayResult>>({});
   const [testingNodes, setTestingNodes] = useState(false);
   const cancelTestRef = useRef(false);
   const startupTestedRef = useRef(false);
+  const actionEpochRef = useRef(0);
+  const activeActionRef = useRef(false);
 
   // Upstreams page state (Subscription + Domestic VPS)
   const [importUrl, setImportUrl] = useState('');
@@ -161,7 +163,7 @@ export function App() {
   const tunEnabled = Boolean(snap?.network.tunEnabled);
   const canOperate = !isBusy;
   const isServiceRunning = Boolean(snap?.service.phase === 'running' && snap?.ports.publicOpen);
-  const currentProxyMode = normalizeUiProxyMode(snap?.mode.proxy);
+  const currentProxyMode = optimisticProxyMode ?? normalizeUiProxyMode(snap?.mode.proxy);
 
   const isRulesDirty = directText !== savedDirectText || foreignText !== savedForeignText;
   const isDomesticDirty = domesticText !== savedDomesticText;
@@ -184,9 +186,15 @@ export function App() {
   }, []);
 
   const refresh = useCallback(async (forceFull = false) => {
+    const startEpoch = actionEpochRef.current;
     try {
       const next = await window.kiri.getDashboard(forceFull);
+      // Drop stale background poll if a user action started or finished mid-flight
+      if (startEpoch !== actionEpochRef.current || activeActionRef.current) {
+        return;
+      }
       setSnap(next);
+      setOptimisticProxyMode(null);
       const now = new Date();
       const pad = (n: number) => String(n).padStart(2, '0');
       setLastUpdated(`更新于 ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`);
@@ -216,6 +224,7 @@ export function App() {
     void refresh(true);
     let tickCount = 0;
     const id = window.setInterval(() => {
+      if (activeActionRef.current) return;
       tickCount += 1;
       void refresh(tickCount % 6 === 0);
     }, 5000);
@@ -224,6 +233,8 @@ export function App() {
 
   const runAction = useCallback(
     async (label: string, fn: () => Promise<ActionResponse>) => {
+      actionEpochRef.current += 1;
+      activeActionRef.current = true;
       setBusyAction(label);
       setStatusIsError(false);
       setStatusMessage(`${label}…`);
@@ -237,6 +248,7 @@ export function App() {
         showTransientStatus(`${label}失败：${msg}`, true);
         return { ok: false, message: msg };
       } finally {
+        activeActionRef.current = false;
         setBusyAction(null);
         await refresh(true);
       }
@@ -365,13 +377,34 @@ export function App() {
   }, [snap?.subscription.usedBytes, snap?.subscription.totalBytes]);
 
   const handleRowSwitch = async (tag: string) => {
-    if (!canOperate || tag === activeNodeTag) return;
+    if (!canOperate || (tag === activeNodeTag && nodeMode === 'manual')) return;
     setPendingTag(tag);
+    setNodeMode('manual');
     try {
-      const res = await runAction('切换节点', () => window.kiri.selectNode(tag));
-      if (res.ok) setNodeMode('manual');
+      await runAction('切换节点', () => window.kiri.selectNode(tag));
     } finally {
       setPendingTag(null);
+    }
+  };
+
+  const handleSwitchToAuto = (scope: 'regions' | 'all' = autoScope, scanNow = false) => {
+    if (!canOperate) return;
+    setNodeMode('auto');
+    setAutoScope(scope);
+    void runAction(scanNow ? '优选节点' : '切换自动选线', () =>
+      window.kiri.applyAutoSelection(scope, scanNow),
+    );
+  };
+
+  const handleSwitchToManual = () => {
+    if (!canOperate) return;
+    setNodeMode('manual');
+    const target = activeNodeTag || snap?.catalog.nodes[0]?.tag;
+    if (target) {
+      setPendingTag(target);
+      void runAction('固定当前节点', () => window.kiri.selectNode(target)).finally(() => {
+        setPendingTag(null);
+      });
     }
   };
 
@@ -381,11 +414,16 @@ export function App() {
       showTransientStatus('请输入以 http:// 或 https:// 开头的订阅地址。', true);
       return;
     }
-    askConfirm('导入订阅会覆盖当前订阅和节点列表。继续？', () => {
+    const exec = () => {
       void runAction('导入订阅', () => window.kiri.importSubscription(trimmed)).then((res) => {
         if (res.ok) setImportUrl('');
       });
-    });
+    };
+    if (snap?.subscription.urlConfigured) {
+      askConfirm('导入新订阅会覆盖当前订阅和节点列表，确认继续？', exec);
+    } else {
+      exec();
+    }
   };
 
   const handleSaveRules = async (applyAfter: boolean) => {
@@ -400,30 +438,18 @@ export function App() {
       return;
     }
 
-    const doExec = async () => {
-      const res = await runAction(applyAfter ? '保存并应用分流规则' : '保存分流规则', () =>
-        applyAfter
-          ? window.kiri.saveAndApplyRules(directRes.domains, foreignRes.domains)
-          : window.kiri.saveRules(directRes.domains, foreignRes.domains),
-      );
-      if (res.ok) {
-        const normD = directRes.domains.join('\n');
-        const normF = foreignRes.domains.join('\n');
-        setDirectText(normD);
-        setForeignText(normF);
-        setSavedDirectText(normD);
-        setSavedForeignText(normF);
-      }
-    };
-
-    if (applyAfter && isServiceRunning) {
-      askConfirm(
-        '保存并应用会重新生成配置并重启服务，会短暂中断现有连接。继续？',
-        () => void doExec(),
-        true,
-      );
-    } else {
-      await doExec();
+    const res = await runAction(applyAfter ? '保存并应用分流规则' : '保存分流规则', () =>
+      applyAfter
+        ? window.kiri.saveAndApplyRules(directRes.domains, foreignRes.domains)
+        : window.kiri.saveRules(directRes.domains, foreignRes.domains),
+    );
+    if (res.ok) {
+      const normD = directRes.domains.join('\n');
+      const normF = foreignRes.domains.join('\n');
+      setDirectText(normD);
+      setForeignText(normF);
+      setSavedDirectText(normD);
+      setSavedForeignText(normF);
     }
   };
 
@@ -438,22 +464,14 @@ export function App() {
     const cleanObj = domRes.value ?? {};
     const prettyText = Object.keys(cleanObj).length > 0 ? JSON.stringify(cleanObj, null, 2) : '';
 
-    const doExec = async () => {
-      const res = await runAction(applyAfter ? '保存并应用国内代理' : '保存国内代理配置', () =>
-        applyAfter
-          ? window.kiri.saveAndApplyRules(currentDirect, currentForeign, cleanObj)
-          : window.kiri.saveRules(currentDirect, currentForeign, cleanObj),
-      );
-      if (res.ok) {
-        setDomesticText(prettyText);
-        setSavedDomesticText(prettyText);
-      }
-    };
-
-    if (applyAfter && isServiceRunning) {
-      askConfirm('应用国内代理配置将重启服务以重新加载出站。继续？', () => void doExec(), true);
-    } else {
-      await doExec();
+    const res = await runAction(applyAfter ? '保存并应用国内代理' : '保存国内代理配置', () =>
+      applyAfter
+        ? window.kiri.saveAndApplyRules(currentDirect, currentForeign, cleanObj)
+        : window.kiri.saveRules(currentDirect, currentForeign, cleanObj),
+    );
+    if (res.ok) {
+      setDomesticText(prettyText);
+      setSavedDomesticText(prettyText);
     }
   };
 
@@ -617,13 +635,7 @@ export function App() {
                     <button
                       className="btn btn-danger"
                       disabled={!canOperate}
-                      onClick={() =>
-                        askConfirm(
-                          '停止服务会中断所有经 Kiri 网关的连接（并自动清理 Kiri 开启的系统代理）。继续？',
-                          () => void runAction('停止服务', () => window.kiri.stopService()),
-                          true,
-                        )
-                      }
+                      onClick={() => void runAction('停止服务', () => window.kiri.stopService())}
                     >
                       停止服务
                     </button>
@@ -631,27 +643,14 @@ export function App() {
                   <button
                     className="btn btn-secondary"
                     disabled={!canOperate}
-                    onClick={() =>
-                      askConfirm(
-                        '重启网关仅替换本地代理与选路进程，不影响 TUN 与核心。继续？',
-                        () => void runAction('重启网关', () => window.kiri.restartGateway()),
-                      )
-                    }
+                    onClick={() => void runAction('重启网关', () => window.kiri.restartGateway())}
                   >
                     重启网关
                   </button>
                   <button
                     className="btn btn-secondary"
                     disabled={!canOperate}
-                    onClick={() =>
-                      askConfirm(
-                        tunEnabled
-                          ? '完整重启会重建 TUN 并短暂中断长连接，通常需要 30–90 秒。继续？'
-                          : '重启服务会重新加载配置并短暂中断当前连接。继续？',
-                        () => void runAction('重启服务', () => window.kiri.restartService()),
-                        true,
-                      )
-                    }
+                    onClick={() => void runAction('重启服务', () => window.kiri.restartService())}
                   >
                     {tunEnabled ? '完整重启' : '重启服务'}
                   </button>
@@ -701,7 +700,10 @@ export function App() {
                       className={`mode-card-btn ${currentProxyMode === modeKey ? 'active' : ''}`}
                       disabled={!canOperate || disabled}
                       title={tip}
-                      onClick={() => void runAction(`切换${label}`, () => window.kiri.setProxyMode(modeKey))}
+                      onClick={() => {
+                        setOptimisticProxyMode(modeKey);
+                        void runAction(`切换${label}`, () => window.kiri.setProxyMode(modeKey));
+                      }}
                     >
                       <div className="mode-card-top">
                         <span>{label}</span>
@@ -792,22 +794,9 @@ export function App() {
                       disabled={!canOperate}
                       onClick={() => {
                         const next = !tunEnabled;
-                        if (isServiceRunning) {
-                          askConfirm(
-                            next
-                              ? '开启 TUN 模式将重启服务并接管全机流量（首次需授权一次）。继续？'
-                              : '关闭 TUN 模式将切换为纯本地代理模式（仅 127.0.0.1:8799）。继续？',
-                            () =>
-                              void runAction(next ? '开启 TUN 模式' : '关闭 TUN 模式', () =>
-                                window.kiri.setTunEnabled(next),
-                              ),
-                            true,
-                          );
-                        } else {
-                          void runAction(next ? '开启 TUN 模式' : '关闭 TUN 模式', () =>
-                            window.kiri.setTunEnabled(next),
-                          );
-                        }
+                        void runAction(next ? '开启 TUN 模式' : '关闭 TUN 模式', () =>
+                          window.kiri.setTunEnabled(next),
+                        );
                       }}
                     >
                       <span className="toggle-knob" />
@@ -866,13 +855,7 @@ export function App() {
                       <button
                         className="btn btn-danger sm"
                         disabled={!canOperate}
-                        onClick={() =>
-                          askConfirm(
-                            '关闭自启会禁用计划任务并请求停止当前服务。继续？',
-                            () => void runAction('关闭开机自启', () => window.kiri.disableAutostart()),
-                            true,
-                          )
-                        }
+                        onClick={() => void runAction('关闭开机自启', () => window.kiri.disableAutostart())}
                       >
                         关闭
                       </button>
@@ -906,6 +889,9 @@ export function App() {
                   <span className="dot ok" />
                   <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>当前国外节点</span>
                   <strong style={{ fontSize: 14, color: 'var(--text-primary)' }}>{activeNodeName}</strong>
+                  <span className={`pill ${nodeMode === 'manual' ? 'accent' : ''}`}>
+                    {nodeMode === 'manual' ? '手动固定' : '自动选线'}
+                  </span>
                 </div>
                 <span style={{ fontSize: 12, color: 'var(--text-secondary)' }} title={snap?.node.reasons}>
                   {activeNodeDetail}
@@ -1017,55 +1003,60 @@ export function App() {
               </div>
 
               <div className="bottom-bar-card">
-                <div className="radio-group">
-                  <label className="radio-label">
-                    <input type="radio" checked={nodeMode === 'auto'} onChange={() => setNodeMode('auto')} />
-                    <span>自动选线</span>
-                  </label>
-                  <label className="radio-label">
-                    <input type="radio" checked={nodeMode === 'manual'} onChange={() => setNodeMode('manual')} />
-                    <span>手动固定</span>
-                  </label>
+                <div className="row-gap">
+                  <div className="seg-group" role="tablist" aria-label="选线方式">
+                    <button
+                      type="button"
+                      className={`seg-btn ${nodeMode === 'auto' ? 'active' : ''}`}
+                      disabled={!canOperate}
+                      onClick={() => handleSwitchToAuto(autoScope, false)}
+                    >
+                      自动选线
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${nodeMode === 'manual' ? 'active' : ''}`}
+                      disabled={!canOperate}
+                      onClick={handleSwitchToManual}
+                    >
+                      手动固定
+                    </button>
+                  </div>
+
                   {nodeMode === 'auto' && (
-                    <>
-                      <span className="v-sep" />
-                      <label className="radio-label">
-                        <input type="radio" checked={autoScope === 'regions'} onChange={() => setAutoScope('regions')} />
-                        <span>地区池</span>
-                      </label>
-                      <label className="radio-label">
-                        <input type="radio" checked={autoScope === 'all'} onChange={() => setAutoScope('all')} />
-                        <span>全部节点</span>
-                      </label>
-                    </>
+                    <div className="seg-group" role="tablist" aria-label="自动范围">
+                      <button
+                        type="button"
+                        className={`seg-btn ${autoScope === 'regions' ? 'active' : ''}`}
+                        disabled={!canOperate}
+                        onClick={() => handleSwitchToAuto('regions', false)}
+                      >
+                        地区池
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn ${autoScope === 'all' ? 'active' : ''}`}
+                        disabled={!canOperate}
+                        onClick={() => handleSwitchToAuto('all', false)}
+                      >
+                        全部节点
+                      </button>
+                    </div>
                   )}
                 </div>
 
                 {nodeMode === 'auto' ? (
-                  <div className="row-gap">
-                    <label className="radio-label">
-                      <input type="checkbox" checked={scanNow} onChange={(e) => setScanNow(e.target.checked)} />
-                      <span>立即扫描测速</span>
-                    </label>
-                    <button
-                      className="btn btn-primary sm"
-                      disabled={!canOperate}
-                      onClick={() => {
-                        const exec = () =>
-                          void runAction('应用自动选择', () => window.kiri.applyAutoSelection(autoScope, scanNow));
-                        if (scanNow) {
-                          askConfirm('应用前扫描会逐个探测候选节点，可能需要数十秒。继续？', exec);
-                        } else {
-                          exec();
-                        }
-                      }}
-                    >
-                      应用自动策略
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary sm"
+                    disabled={!canOperate}
+                    onClick={() => handleSwitchToAuto(autoScope, true)}
+                  >
+                    立即优选
+                  </button>
                 ) : (
                   <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    点击上方节点即可切换
+                    点击列表任意节点即切换并固定
                   </span>
                 )}
               </div>
@@ -1113,11 +1104,7 @@ export function App() {
                       <button
                         className="btn btn-secondary sm"
                         disabled={!canOperate}
-                        onClick={() =>
-                          askConfirm('强制刷新订阅会重新拉取最新节点列表。继续？', () =>
-                            void runAction('强制刷新订阅', () => window.kiri.refreshSubscription()),
-                          )
-                        }
+                        onClick={() => void runAction('刷新订阅', () => window.kiri.refreshSubscription())}
                       >
                         强制刷新
                       </button>

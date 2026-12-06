@@ -789,34 +789,43 @@ body,
   flex-shrink: 0;
 }
 
-.radio-group {
+.seg-group {
   display: inline-flex;
   align-items: center;
-  gap: 12px;
-  background: var(--bg-card);
-  border: 1px solid var(--border);
+  gap: 2px;
+  padding: 3px;
   border-radius: 10px;
-  padding: 6px 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
 }
 
-.radio-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
+.seg-btn {
+  height: 28px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
   color: var(--text-secondary);
   font-size: 12.5px;
-}
-
-.radio-label input {
-  accent-color: var(--brand-start);
+  font-weight: 500;
   cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
-.v-sep {
-  width: 1px;
-  height: 14px;
-  background: var(--border-strong);
+.seg-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.seg-btn.active {
+  background: #ffffff;
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(68, 55, 45, 0.08);
+}
+
+.seg-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .table-wrap {
@@ -993,18 +1002,20 @@ body,
 /* Floating Toast Notification */
 .toast-bar {
   position: fixed;
-  right: 26px;
-  bottom: 20px;
-  max-width: 520px;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 480px;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 16px;
-  border-radius: 12px;
+  padding: 8px 16px;
+  border-radius: 999px;
   background: #2b2420;
   color: #fffbf8;
   font-size: 12.5px;
   box-shadow: var(--shadow-float);
+  pointer-events: none;
   z-index: 900;
 }
 
