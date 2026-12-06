@@ -1,0 +1,37 @@
+{
+  "appId": "app.kiri.desktop",
+  "productName": "Kiri",
+  "directories": {
+    "output": "work/release"
+  },
+  "files": [
+    "dist/**/*",
+    "assets/**/*",
+    "package.json"
+  ],
+  "extraResources": [
+    {
+      "from": "bin/sing-box.exe",
+      "to": "bin/sing-box.exe"
+    },
+    {
+      "from": "config/settings.json",
+      "to": "config/settings.json"
+    }
+  ],
+  "win": {
+    "target": [
+      {
+        "target": "portable",
+        "arch": ["x64"]
+      }
+    ],
+    "icon": "assets/kiri.ico",
+    "requestedExecutionLevel": "asInvoker",
+    "signAndEditExecutable": false,
+    "artifactName": "Kiri.exe"
+  },
+  "portable": {
+    "artifactName": "Kiri.exe"
+  }
+}

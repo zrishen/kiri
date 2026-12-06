@@ -8,20 +8,19 @@
 !/config/README.md
 /tools/network/
 
-# Runtime state and secrets; third-party model configuration lives in gateway/
+# Runtime state and secrets
 /state/*
 
 # Bundled binary is installed from bin/source.json
 /bin/*
 !/bin/source.json
 
-# Desktop console build output and IDE state
-/gui/bin/
-/gui/obj/
+# Local agent/IDE directories
+/.claude/
 /.vs/
 
-__pycache__/
-*.pyc
+node_modules/
+/dist/
+/assets/kiri.ico
+/assets/kiri.png
 .env
-.venv/
-.pytest_cache/

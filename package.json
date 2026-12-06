@@ -1,0 +1,36 @@
+{
+  "name": "kiri",
+  "productName": "Kiri",
+  "version": "1.0.0",
+  "description": "Kiri (雾径) — 智能三路分流与透明 TUN 桌面代理网关",
+  "author": "Kiri Contributors",
+  "license": "GPL-3.0-or-later",
+  "main": "dist/main/index.js",
+  "scripts": {
+    "dev:renderer": "vite",
+    "build:icon": "node tools/build-icon.mjs",
+    "build:main": "tsc -p tsconfig.main.json",
+    "build:renderer": "vite build",
+    "build": "npm run build:icon && npm run build:main && npm run build:renderer",
+    "install:core": "node tools/install-core.mjs",
+    "start": "electron .",
+    "test": "vitest run",
+    "pack:dir": "npm run build && electron-builder --dir --config electron-builder.json",
+    "pack:exe": "npm run build && electron-builder --win portable --config electron-builder.json"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.8"
+  }
+}

@@ -1,0 +1,327 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { readJsonSafe, readTextSafe, stableStringify, writeJsonAtomic, writeTextAtomic } from './atomic-fs';
+import { refreshAndRenderEndpoints } from './endpoint-catalog';
+import { getAdapterDnsServers, isPhysicalAdapterUp } from './network';
+import { loadSettings, resolveSingBoxBinary } from './settings';
+import { OutboundsPayload } from './subscription';
+import { ProxyMode } from '../shared/types';
+
+export function normalizeProxyMode(raw?: string | null): ProxyMode {
+  switch (String(raw || '').trim().toLowerCase()) {
+    case 'direct':
+      return 'Direct';
+    case 'domestic':
+      return 'Domestic';
+    case 'foreign':
+    case 'global':
+      return 'Foreign';
+    default:
+      return 'Rule';
+  }
+}
+
+export function ensureControllerSecret(root: string): string {
+  const secretPath = path.join(root, 'state', 'controller-secret.txt');
+  const existing = readTextSafe(secretPath, '').trim();
+  if (existing.length >= 16) {
+    return existing;
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  writeTextAtomic(secretPath, generated);
+  return generated;
+}
+
+export interface GenerateConfigOptions {
+  proxyOnly?: boolean;
+  outputName?: string;
+  skipSingBoxCheck?: boolean;
+  skipAdapterCheck?: boolean;
+  skipEndpointRefresh?: boolean;
+  directDnsOverride?: string;
+}
+
+export async function generateSingBoxConfig(
+  root: string,
+  options: GenerateConfigOptions = {},
+): Promise<{ configPath: string; configHash: string; nodeCount: number }> {
+  const settings = loadSettings(root, !options.skipAdapterCheck);
+  const enableTun = !options.proxyOnly && settings.TunEnabled !== false;
+
+  if (enableTun && !settings.PhysicalInterface) {
+    throw new Error('未检测到可用物理网卡，请在 config/settings.local.json 中配置 PhysicalInterface。');
+  }
+  if (enableTun && !options.skipAdapterCheck && !isPhysicalAdapterUp(settings.PhysicalInterface)) {
+    throw new Error(`物理网卡不可用或未连接：${settings.PhysicalInterface}`);
+  }
+
+  const bindIface = settings.PhysicalInterface || '';
+  const secret = ensureControllerSecret(root);
+  const directDomains = (settings.DirectDomains || []).map((d) => String(d).trim()).filter(Boolean);
+  const foreignDomains = (settings.ForeignDomains || []).map((d) => String(d).trim()).filter(Boolean);
+
+  const adapterDns =
+    options.directDnsOverride !== undefined
+      ? options.directDnsOverride
+        ? [options.directDnsOverride]
+        : []
+      : bindIface
+        ? getAdapterDnsServers(bindIface)
+        : [];
+  const directDnsIp = adapterDns[0] || '';
+  const directDnsServer = directDnsIp ? 'direct-dns' : 'china-dns';
+
+  const dnsServers: Array<Record<string, unknown>> = [];
+  if (directDnsIp) {
+    dnsServers.push({
+      type: 'udp',
+      tag: 'direct-dns',
+      server: directDnsIp,
+      server_port: 53,
+      detour: 'direct',
+    });
+  }
+  dnsServers.push({
+    type: 'udp',
+    tag: 'china-dns',
+    server: '223.5.5.5',
+    server_port: 53,
+    detour: 'direct',
+  });
+  dnsServers.push({
+    type: 'https',
+    tag: 'remote-dns',
+    server: '1.1.1.1',
+    server_port: 443,
+    path: '/dns-query',
+    tls: { enabled: true, server_name: 'cloudflare-dns.com' },
+    detour: 'sakura',
+  });
+
+  const dnsRules: Array<Record<string, unknown>> = [
+    { query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
+    { domain_suffix: ['lan', 'local', 'arpa'], action: 'route', server: directDnsServer },
+    { clash_mode: 'Direct', action: 'route', server: directDnsServer },
+    { clash_mode: 'Domestic', action: 'route', server: 'china-dns' },
+    { clash_mode: 'Foreign', action: 'route', server: 'remote-dns' },
+  ];
+  if (directDomains.length > 0) {
+    dnsRules.push({ domain_suffix: directDomains, action: 'route', server: directDnsServer });
+  }
+  if (foreignDomains.length > 0) {
+    dnsRules.push({ domain_suffix: foreignDomains, action: 'route', server: 'remote-dns' });
+  }
+
+  const directOutbound: Record<string, unknown> = {
+    type: 'direct',
+    tag: 'direct',
+    domain_resolver: { server: directDnsServer },
+  };
+  if (bindIface) {
+    directOutbound.bind_interface = bindIface;
+  }
+  const outbounds: Array<Record<string, unknown>> = [directOutbound];
+
+  const domesticRaw = settings.DomesticUpstream || {};
+  const domesticType = String(domesticRaw.type || '').trim();
+  if (domesticType === 'selector' || domesticType === 'urltest') {
+    throw new Error('DomesticUpstream 必须是单条出站对象，不能为 selector 或 urltest。');
+  }
+  const hasDomestic = Boolean(domesticType);
+
+  const routeRules: Array<Record<string, unknown>> = [
+    { inbound: ['dns-in'], action: 'hijack-dns' },
+    { port: 53, action: 'hijack-dns' },
+    { action: 'sniff', timeout: '300ms' },
+    { ip_is_private: true, action: 'route', outbound: 'direct' },
+    { domain_suffix: ['lan', 'local'], action: 'route', outbound: 'direct' },
+    { clash_mode: 'Direct', action: 'route', outbound: 'direct' },
+    { clash_mode: 'Domestic', action: 'route', outbound: hasDomestic ? 'domestic' : 'direct' },
+    { clash_mode: 'Foreign', action: 'route', outbound: 'sakura' },
+  ];
+  if (directDomains.length > 0) {
+    routeRules.push({ domain_suffix: directDomains, action: 'route', outbound: 'direct' });
+  }
+  if (foreignDomains.length > 0) {
+    routeRules.push({ domain_suffix: foreignDomains, action: 'route', outbound: 'sakura' });
+  }
+
+  const upstreamFile = path.join(root, 'state', 'sakura-outbounds.json');
+  const sourceUpstream = readJsonSafe<OutboundsPayload | null>(upstreamFile, null);
+  const hasSakuraGroup = Boolean(
+    sourceUpstream?.outbounds?.some((o) => (o as { tag?: string }).tag === 'sakura'),
+  );
+  if (!sourceUpstream || !Array.isArray(sourceUpstream.outbounds) || sourceUpstream.outbounds.length < 2 || !hasSakuraGroup) {
+    throw new Error('尚未导入可用的节点订阅，请先在「订阅」页导入订阅地址。');
+  }
+
+  const runtimeFile = path.join(root, 'state', 'sakura-outbounds.runtime.json');
+  let renderedUpstream: OutboundsPayload | null = null;
+
+  if (!options.skipEndpointRefresh) {
+    try {
+      renderedUpstream = await refreshAndRenderEndpoints(root, settings);
+    } catch {
+      renderedUpstream = null;
+    }
+  }
+
+  if (!renderedUpstream) {
+    const cachedRuntime = readJsonSafe<OutboundsPayload | null>(runtimeFile, null);
+    if (
+      cachedRuntime &&
+      Array.isArray(cachedRuntime.outbounds) &&
+      cachedRuntime.outbounds.length >= 2 &&
+      cachedRuntime.outbounds.some((o) => (o as { tag?: string }).tag === 'sakura')
+    ) {
+      renderedUpstream = cachedRuntime;
+    } else if (options.skipEndpointRefresh) {
+      renderedUpstream = sourceUpstream;
+    }
+  }
+
+  if (!renderedUpstream) {
+    throw new Error('节点入口探测失败且无可用缓存运行时配置。');
+  }
+
+  for (const rawOutbound of renderedUpstream.outbounds) {
+    const copy = structuredClone(rawOutbound) as Record<string, unknown>;
+    if (copy.type !== 'selector' && copy.type !== 'urltest' && bindIface) {
+      copy.bind_interface = bindIface;
+    }
+    outbounds.push(copy);
+  }
+
+  if (hasDomestic) {
+    if (outbounds.some((o) => String(o.tag || '') === 'domestic')) {
+      throw new Error('DomesticUpstream tag 与现有出站冲突：domestic');
+    }
+    const domestic: Record<string, unknown> = {
+      ...structuredClone(domesticRaw),
+      tag: 'domestic',
+      domain_resolver: { server: 'china-dns' },
+    };
+    if (bindIface) {
+      domestic.bind_interface = bindIface;
+    }
+    outbounds.push(domestic);
+  }
+
+  const defaultResolver = 'remote-dns';
+  const savedProxyMode = readTextSafe(path.join(root, 'state', 'proxy-mode.txt'), '').trim();
+  const defaultMode = normalizeProxyMode(savedProxyMode);
+
+  const inbounds: Array<Record<string, unknown>> = [
+    { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: Number(settings.MixedPort) },
+    { type: 'direct', tag: 'dns-in', listen: '127.0.0.1', listen_port: Number(settings.DnsPort) },
+  ];
+
+  if (enableTun) {
+    if (!String(settings.TunName || '').trim()) {
+      throw new Error('TunName 不能为空。');
+    }
+    inbounds.unshift({
+      type: 'tun',
+      tag: 'tun-in',
+      interface_name: settings.TunName,
+      address: ['172.31.255.1/30', 'fdfe:dcba:9876::1/120'],
+      mtu: 1500,
+      auto_route: true,
+      strict_route: false,
+      dns_mode: 'native',
+      stack: 'mixed',
+      route_exclude_address: ['127.0.0.0/8', '::1/128'],
+    });
+  }
+
+  const configObject = {
+    log: {
+      level: 'warn',
+      timestamp: true,
+      output: path.join(root, 'logs', 'sing-box.log'),
+    },
+    dns: {
+      servers: dnsServers,
+      rules: dnsRules,
+      final: 'china-dns',
+      reverse_mapping: true,
+      strategy: 'ipv4_only',
+    },
+    inbounds,
+    outbounds,
+    route: {
+      auto_detect_interface: true,
+      rules: routeRules,
+      final: hasDomestic ? 'domestic' : 'direct',
+      default_domain_resolver: { server: defaultResolver },
+    },
+    experimental: {
+      clash_api: {
+        external_controller: `127.0.0.1:${settings.ControllerPort}`,
+        secret,
+        default_mode: defaultMode,
+      },
+    },
+  };
+
+  let fileName = options.proxyOnly ? 'config.proxy.json' : 'config.json';
+  if (options.outputName) {
+    if (path.basename(options.outputName) !== options.outputName) {
+      throw new Error('outputName must be a file name only.');
+    }
+    fileName = options.outputName;
+  }
+
+  const targetPath = path.join(root, 'config', fileName);
+  const stagingPath = `${targetPath}.stage`;
+  const rollbackDir = path.join(root, 'work', 'rollback');
+  const backupPath = path.join(rollbackDir, `${fileName}.previous`);
+
+  const canonicalJson = stableStringify(configObject);
+  const configHash = crypto.createHash('sha256').update(canonicalJson, 'utf-8').digest('hex');
+
+  fs.mkdirSync(rollbackDir, { recursive: true });
+  fs.mkdirSync(path.join(root, 'logs'), { recursive: true });
+  fs.writeFileSync(stagingPath, canonicalJson, 'utf-8');
+
+  try {
+    if (!options.skipSingBoxCheck) {
+      const singBox = resolveSingBoxBinary(root);
+      if (!fs.existsSync(singBox)) {
+        throw new Error(`未找到内核可执行文件：${singBox}`);
+      }
+      execFileSync(singBox, ['check', '-D', root, '-c', stagingPath], {
+        stdio: 'pipe',
+        windowsHide: true,
+        timeout: 15_000,
+      });
+    }
+
+    if (fs.existsSync(targetPath)) {
+      fs.copyFileSync(targetPath, backupPath);
+    }
+    fs.renameSync(stagingPath, targetPath);
+  } finally {
+    if (fs.existsSync(stagingPath)) {
+      try {
+        fs.unlinkSync(stagingPath);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  const nodeCount = Number(renderedUpstream.count ?? 0);
+  writeJsonAtomic(path.join(root, 'state', 'upstream.json'), {
+    Mode: 'split',
+    NodeCount: nodeCount,
+    DirectDomains: directDomains.length,
+    ForeignDomains: foreignDomains.length,
+    DomesticConfigured: true,
+    UpdatedAt: new Date().toISOString(),
+  });
+
+  return { configPath: targetPath, configHash, nodeCount };
+}

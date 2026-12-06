@@ -1,0 +1,287 @@
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import net from 'node:net';
+import os from 'node:os';
+
+let cachedElevation: boolean | null = null;
+
+export function isProcessElevated(): boolean {
+  if (cachedElevation !== null) {
+    return cachedElevation;
+  }
+  if (process.platform !== 'win32') {
+    cachedElevation = process.getuid ? process.getuid() === 0 : false;
+    return cachedElevation;
+  }
+  try {
+    const res = spawnSync('net.exe', ['session'], { stdio: 'ignore', windowsHide: true, timeout: 3000 });
+    cachedElevation = res.status === 0;
+  } catch {
+    cachedElevation = false;
+  }
+  return cachedElevation;
+}
+
+function runPowerShellJson<T>(script: string, fallback: T, timeoutMs = 6000): T {
+  if (process.platform !== 'win32') {
+    return fallback;
+  }
+  try {
+    const full = `$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ${script}`;
+    const encoded = Buffer.from(full, 'utf16le').toString('base64');
+    const stdout = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: timeoutMs },
+    ).trim();
+    if (!stdout) return fallback;
+    return JSON.parse(stdout) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function runPowerShellJsonAsync<T>(script: string, fallback: T, timeoutMs = 6000): Promise<T> {
+  if (process.platform !== 'win32') {
+    return Promise.resolve(fallback);
+  }
+  const full = `$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ${script}`;
+  const encoded = Buffer.from(full, 'utf16le').toString('base64');
+  return new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      { encoding: 'utf-8', windowsHide: true, timeout: timeoutMs },
+      (err, stdout) => {
+        if (err) {
+          resolve(fallback);
+          return;
+        }
+        const trimmed = String(stdout || '').trim();
+        if (!trimmed) {
+          resolve(fallback);
+          return;
+        }
+        try {
+          resolve(JSON.parse(trimmed) as T);
+        } catch {
+          resolve(fallback);
+        }
+      },
+    );
+  });
+}
+
+export interface AdapterInfo {
+  Name: string;
+  InterfaceDescription: string;
+  Status: string;
+  ifIndex: number;
+}
+
+const OTHER_TUN_DESC_REGEX = /sing-tun|Meta Tunnel|Mihomo|Clash/i;
+const OTHER_TUN_NAMES = new Set(['tun0', 'meta']);
+const OTHER_TUN_NAME_REGEX = /^(tun0|meta|sing-tun|mihomo|clash)$/i;
+
+export function listUpAdapters(): AdapterInfo[] {
+  const raw = runPowerShellJson<AdapterInfo | AdapterInfo[]>(
+    "Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | Select-Object Name, InterfaceDescription, Status, ifIndex | ConvertTo-Json -Compress",
+    [],
+  );
+  return Array.isArray(raw) ? raw : raw ? [raw] : [];
+}
+
+export async function listUpAdaptersAsync(): Promise<AdapterInfo[]> {
+  const raw = await runPowerShellJsonAsync<AdapterInfo | AdapterInfo[]>(
+    "Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | Select-Object Name, InterfaceDescription, Status, ifIndex | ConvertTo-Json -Compress",
+    [],
+  );
+  return Array.isArray(raw) ? raw : raw ? [raw] : [];
+}
+
+export function detectConflictingTunsFast(ownTunName: string): string[] {
+  const ownLower = String(ownTunName || 'tun').toLowerCase();
+  const conflicts: string[] = [];
+  const interfaces = os.networkInterfaces();
+  for (const [name, addrs] of Object.entries(interfaces)) {
+    if (!addrs || addrs.length === 0) continue;
+    const lower = name.toLowerCase();
+    if (lower === ownLower) continue;
+    if (OTHER_TUN_NAMES.has(lower) || OTHER_TUN_NAME_REGEX.test(name)) {
+      conflicts.push(name);
+    }
+  }
+  return conflicts;
+}
+
+let cachedAdapterConflicts: string[] = [];
+let adapterCacheAt = 0;
+let adapterProbeInFlight: Promise<string[]> | null = null;
+
+async function refreshAdapterConflictsAsync(ownTunName: string): Promise<string[]> {
+  if (adapterProbeInFlight) return adapterProbeInFlight;
+  const ownLower = String(ownTunName || 'tun').toLowerCase();
+  adapterProbeInFlight = listUpAdaptersAsync()
+    .then((adapters) => {
+      const found: string[] = [];
+      for (const adapter of adapters) {
+        const name = String(adapter.Name || '');
+        const desc = String(adapter.InterfaceDescription || '');
+        if (name.toLowerCase() === ownLower) continue;
+        if (OTHER_TUN_NAMES.has(name.toLowerCase()) || OTHER_TUN_DESC_REGEX.test(desc)) {
+          found.push(name);
+        }
+      }
+      cachedAdapterConflicts = found;
+      adapterCacheAt = Date.now();
+      return found;
+    })
+    .finally(() => {
+      adapterProbeInFlight = null;
+    });
+  return adapterProbeInFlight;
+}
+
+export async function detectConflictingTunsAsync(
+  ownTunName: string,
+  options: { waitForDeepProbe?: boolean } = {},
+): Promise<string[]> {
+  const fast = detectConflictingTunsFast(ownTunName);
+  const now = Date.now();
+  const stale = now - adapterCacheAt > 30_000;
+
+  if (options.waitForDeepProbe) {
+    const deep = await refreshAdapterConflictsAsync(ownTunName);
+    return Array.from(new Set([...fast, ...deep]));
+  }
+
+  if (stale && !adapterProbeInFlight) {
+    void refreshAdapterConflictsAsync(ownTunName);
+  }
+  return Array.from(new Set([...fast, ...cachedAdapterConflicts]));
+}
+
+export function detectConflictingTuns(ownTunName: string): string[] {
+  const adapters = listUpAdapters();
+  const ownLower = String(ownTunName || 'tun').toLowerCase();
+  const conflicts: string[] = [];
+
+  for (const adapter of adapters) {
+    const name = String(adapter.Name || '');
+    const desc = String(adapter.InterfaceDescription || '');
+    if (name.toLowerCase() === ownLower) continue;
+    if (OTHER_TUN_NAMES.has(name.toLowerCase()) || OTHER_TUN_DESC_REGEX.test(desc)) {
+      conflicts.push(name);
+    }
+  }
+  return conflicts;
+}
+
+export function isOwnTunUp(ownTunName: string): boolean {
+  const ownLower = String(ownTunName || 'tun').toLowerCase();
+  // Fast check via os.networkInterfaces() first
+  const interfaces = os.networkInterfaces();
+  for (const [name, addrs] of Object.entries(interfaces)) {
+    if (name.toLowerCase() === ownLower && addrs && addrs.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isPhysicalAdapterUp(adapterName: string): boolean {
+  if (!adapterName) return false;
+  const interfaces = os.networkInterfaces();
+  for (const [name, addrs] of Object.entries(interfaces)) {
+    if (name.toLowerCase() === adapterName.toLowerCase() && addrs && addrs.some((a) => !a.internal)) {
+      return true;
+    }
+  }
+  const up = listUpAdapters();
+  return up.some((a) => String(a.Name).toLowerCase() === adapterName.toLowerCase());
+}
+
+export function detectDefaultPhysicalInterface(ownTunName = 'tun'): string {
+  const ownLower = ownTunName.toLowerCase();
+  const result = runPowerShellJson<{ Name?: string } | null>(
+    `$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric
+     foreach ($r in $routes) {
+       $a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue
+       if ($a -and $a.Status -eq 'Up' -and $a.Name -notin @('${ownTunName}', 'tun0', 'Meta') -and $a.InterfaceDescription -notmatch '(?i)sing-tun|Meta Tunnel|Mihomo|Clash|TAP-Windows|ZeroTier') {
+         @{ Name = $a.Name } | ConvertTo-Json -Compress
+         break
+       }
+     }`,
+    null,
+  );
+  if (result?.Name && result.Name.toLowerCase() !== ownLower) {
+    return result.Name;
+  }
+  // Fallback to os.networkInterfaces
+  for (const [name, addrs] of Object.entries(os.networkInterfaces())) {
+    if (
+      name.toLowerCase() !== ownLower &&
+      !OTHER_TUN_NAMES.has(name.toLowerCase()) &&
+      !/zerotier|vethernet|loopback|vmware|virtualbox/i.test(name) &&
+      addrs?.some((a) => a.family === 'IPv4' && !a.internal && !a.address.startsWith('169.254.'))
+    ) {
+      return name;
+    }
+  }
+  return '';
+}
+
+export function getPhysicalIpv4Address(interfaceName: string): string {
+  if (!interfaceName) {
+    throw new Error('PhysicalInterface is not configured.');
+  }
+  const interfaces = os.networkInterfaces();
+  for (const [name, addrs] of Object.entries(interfaces)) {
+    if (name.toLowerCase() === interfaceName.toLowerCase() && addrs) {
+      const ipv4 = addrs.find((a) => a.family === 'IPv4' && !a.internal && !a.address.startsWith('169.254.'));
+      if (ipv4) return ipv4.address;
+    }
+  }
+  const res = runPowerShellJson<{ IPAddress?: string } | null>(
+    `$ip = Get-NetIPAddress -InterfaceAlias '${interfaceName.replace(/'/g, "''")}' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.AddressState -eq 'Preferred' } | Select-Object -First 1; if ($ip) { @{ IPAddress = $ip.IPAddress } | ConvertTo-Json -Compress }`,
+    null,
+  );
+  if (res?.IPAddress) return res.IPAddress;
+  throw new Error(`Could not resolve IPv4 address for physical interface: ${interfaceName}`);
+}
+
+export function getAdapterDnsServers(interfaceName: string): string[] {
+  if (!interfaceName || process.platform !== 'win32') return [];
+  const raw = runPowerShellJson<string | string[]>(
+    `@(Get-DnsClientServerAddress -InterfaceAlias '${interfaceName.replace(/'/g, "''")}' -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { @($_.ServerAddresses) } | Where-Object { $_ -and $_ -notmatch '^127\\.' } | Select-Object -Unique) | ConvertTo-Json -Compress`,
+    [],
+  );
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  return list.map((s) => String(s).trim()).filter(Boolean);
+}
+
+export function flushSystemDnsCache(): void {
+  if (process.platform !== 'win32') return;
+  try {
+    spawnSync('ipconfig.exe', ['/flushdns'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
+  } catch {
+    // Non-fatal
+  }
+}
+
+export function probeTcpPort(host: string, port: number, timeoutMs = 1000): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+    socket.connect(port, host);
+  });
+}

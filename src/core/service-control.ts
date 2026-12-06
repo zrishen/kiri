@@ -1,0 +1,1221 @@
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import {
+  appendRotatingLog,
+  readJsonSafe,
+  readTextSafe,
+  writeJsonAtomic,
+  writeTextAtomic,
+} from './atomic-fs';
+import { ControllerClient } from './controller-client';
+import { LatencySelector, loadSelectionState, saveSelectionState } from './latency-selector';
+import {
+  detectConflictingTuns,
+  detectConflictingTunsAsync,
+  isOwnTunUp,
+  isProcessElevated,
+  probeTcpPort,
+} from './network';
+import {
+  callHelperAction,
+  ensureHelperSecret,
+  getHelperSecretPath,
+  HELPER_TASK_NAME,
+  HelperServerHandle,
+  pingHelper,
+  startHelperServer,
+} from './service-helper';
+import { loadSettings, updateLocalSettings } from './settings';
+import { importSubscriptionUrl, OutboundsPayload, updateSubscription } from './subscription';
+import {
+  disableWindowsSystemProxy,
+  enableWindowsSystemProxy,
+  getWindowsSystemProxyAsync,
+} from './system-proxy';
+import { validateDomainList } from '../shared/domains';
+import {
+  ActionResponse,
+  DashboardSnapshot,
+  NodeCatalogEntry,
+  NodeDelayResult,
+  ProxyMode,
+} from '../shared/types';
+
+export const AUTOSTART_TASK_NAME = 'KiriService';
+const LEGACY_TASK_NAME = 'UnifiedSingBox';
+
+function queryScheduledTask(taskName: string): { exists: boolean; enabled: boolean; state: string | null } {
+  if (process.platform !== 'win32') {
+    return { exists: false, enabled: false, state: null };
+  }
+  try {
+    const script = `$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $t = Get-ScheduledTask -TaskName '${taskName}' -ErrorAction SilentlyContinue; if ($t) { @{ Exists=$true; Enabled=($t.Settings.Enabled -and $t.State -ne 'Disabled'); State=[string]$t.State } | ConvertTo-Json -Compress } else { @{ Exists=$false } | ConvertTo-Json -Compress }`;
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    const out = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 6000 },
+    ).trim();
+    const parsed = JSON.parse(out) as { Exists?: boolean; Enabled?: boolean; State?: string };
+    return {
+      exists: Boolean(parsed.Exists),
+      enabled: Boolean(parsed.Enabled),
+      state: parsed.State ?? null,
+    };
+  } catch {
+    return { exists: false, enabled: false, state: null };
+  }
+}
+
+export function getAutostartInfo(): { installed: boolean; enabled: boolean; state: string | null; taskName: string } {
+  const primary = queryScheduledTask(AUTOSTART_TASK_NAME);
+  if (primary.exists) {
+    return { installed: true, enabled: primary.enabled, state: primary.state, taskName: AUTOSTART_TASK_NAME };
+  }
+  const legacy = queryScheduledTask(LEGACY_TASK_NAME);
+  if (legacy.exists) {
+    return { installed: true, enabled: legacy.enabled, state: legacy.state, taskName: LEGACY_TASK_NAME };
+  }
+  return { installed: false, enabled: false, state: null, taskName: AUTOSTART_TASK_NAME };
+}
+
+function probeGatewayHttp(port: number, timeoutMs = 2000): Promise<{ reachable: boolean; mode: string | null }> {
+  return new Promise((resolve) => {
+    const req = http.get(
+      { host: '127.0.0.1', port, path: '/__status', agent: false, timeout: timeoutMs },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          if (res.statusCode !== 200) {
+            resolve({ reachable: false, mode: null });
+            return;
+          }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as { mode?: string };
+            resolve({ reachable: true, mode: parsed.mode ?? null });
+          } catch {
+            resolve({ reachable: true, mode: null });
+          }
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ reachable: false, mode: null });
+    });
+    req.on('error', () => resolve({ reachable: false, mode: null }));
+  });
+}
+
+let cachedAutostart: { installed: boolean; enabled: boolean; state: string | null } = {
+  installed: false,
+  enabled: false,
+  state: null,
+};
+
+let cachedHelperInstalled = false;
+
+export function getHelperTaskInfo(): { installed: boolean; enabled: boolean; state: string | null } {
+  const res = queryScheduledTask(HELPER_TASK_NAME);
+  return { installed: res.exists, enabled: res.enabled, state: res.state };
+}
+
+function queryScheduledTaskAsync(
+  taskName: string,
+): Promise<{ exists: boolean; enabled: boolean; state: string | null }> {
+  if (process.platform !== 'win32') {
+    return Promise.resolve({ exists: false, enabled: false, state: null });
+  }
+  return new Promise((resolve) => {
+    execFile(
+      'schtasks.exe',
+      ['/Query', '/TN', taskName, '/XML'],
+      { encoding: 'utf-8', windowsHide: true, timeout: 4000 },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve({ exists: false, enabled: false, state: null });
+          return;
+        }
+        const disabledMatch = /<Enabled>\s*false\s*<\/Enabled>/i.test(stdout);
+        const enabled = !disabledMatch;
+        resolve({
+          exists: true,
+          enabled,
+          state: enabled ? 'Ready' : 'Disabled',
+        });
+      },
+    );
+  });
+}
+
+export async function getAutostartInfoAsync(): Promise<{
+  installed: boolean;
+  enabled: boolean;
+  state: string | null;
+  taskName: string;
+}> {
+  const [primary, legacy] = await Promise.all([
+    queryScheduledTaskAsync(AUTOSTART_TASK_NAME),
+    queryScheduledTaskAsync(LEGACY_TASK_NAME),
+  ]);
+  if (primary.exists) {
+    return { installed: true, enabled: primary.enabled, state: primary.state, taskName: AUTOSTART_TASK_NAME };
+  }
+  if (legacy.exists) {
+    return { installed: true, enabled: legacy.enabled, state: legacy.state, taskName: LEGACY_TASK_NAME };
+  }
+  return { installed: false, enabled: false, state: null, taskName: AUTOSTART_TASK_NAME };
+}
+
+export async function getHelperTaskInfoAsync(): Promise<{
+  installed: boolean;
+  enabled: boolean;
+  state: string | null;
+}> {
+  const res = await queryScheduledTaskAsync(HELPER_TASK_NAME);
+  return { installed: res.exists, enabled: res.enabled, state: res.state };
+}
+
+export async function collectDashboardSnapshot(
+  root: string,
+  forceFull = true,
+  options: { deepAdapterProbe?: boolean } = {},
+): Promise<DashboardSnapshot> {
+  const settings = loadSettings(root, false);
+  const stateDir = path.join(root, 'state');
+
+  const statusJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'status.json'), {});
+  const modeJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'mode.json'), {});
+  const selectionJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'sakura-selection.json'), {});
+  const healthJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'sakura-health.json'), {});
+  const subJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'sakura-subscription.json'), {});
+  const restartJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'service-restart.json'), {});
+  const outboundsJson = readJsonSafe<OutboundsPayload | null>(path.join(stateDir, 'sakura-outbounds.json'), null);
+  const nodeSel = loadSelectionState(root, settings);
+
+  const [publicOpen, mixedOpen, controllerOpen, httpProbe, helperPing, otherTuns, systemProxy, taskInfo] =
+    await Promise.all([
+      probeTcpPort('127.0.0.1', settings.PublicPort, 350),
+      probeTcpPort('127.0.0.1', settings.MixedPort, 350),
+      probeTcpPort('127.0.0.1', settings.ControllerPort, 350),
+      probeGatewayHttp(settings.PublicPort, 500),
+      pingHelper(root, 350),
+      detectConflictingTunsAsync(settings.TunName, { waitForDeepProbe: options.deepAdapterProbe }),
+      getWindowsSystemProxyAsync(settings.PublicPort),
+      forceFull
+        ? Promise.all([getAutostartInfoAsync(), getHelperTaskInfoAsync()])
+        : Promise.resolve(null),
+    ]);
+
+  if (taskInfo) {
+    const [autoInfo, helperTask] = taskInfo;
+    cachedAutostart = { installed: autoInfo.installed, enabled: autoInfo.enabled, state: autoInfo.state };
+    cachedHelperInstalled = helperTask.installed;
+  }
+
+  const tunUp = isOwnTunUp(settings.TunName);
+
+  const nodes: NodeCatalogEntry[] = [];
+  const regions = outboundsJson?.regions ?? [];
+  if (outboundsJson?.region_groups) {
+    for (const [regionName, info] of Object.entries(outboundsJson.region_groups)) {
+      for (const tag of info.nodes) {
+        nodes.push({
+          tag,
+          name: outboundsJson.names?.[tag] || tag,
+          region: regionName,
+          group: info.group,
+        });
+      }
+    }
+  }
+
+  const lastHealth = (healthJson.last_health as Record<string, unknown> | undefined) ?? {};
+  const reasonsRaw = lastHealth.health_reasons ?? selectionJson.health_reasons;
+  const reasons = Array.isArray(reasonsRaw) ? reasonsRaw.map(String).join('、') : '';
+
+  const traffic = subJson.traffic as
+    | { used?: number; upload?: number; download?: number; total?: number }
+    | null
+    | undefined;
+  let usedBytes: number | null = null;
+  let totalBytes: number | null = null;
+  if (traffic && typeof traffic.total === 'number' && traffic.total > 0) {
+    totalBytes = traffic.total;
+    if (typeof traffic.used === 'number' && traffic.used >= 0) {
+      usedBytes = traffic.used;
+    } else if (typeof traffic.upload === 'number' || typeof traffic.download === 'number') {
+      usedBytes = (traffic.upload ?? 0) + (traffic.download ?? 0);
+    }
+  }
+
+  const subNameRaw = typeof subJson.name === 'string' ? subJson.name.trim() : '';
+  const domesticConfigured = Boolean(
+    settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim(),
+  );
+
+  const elevated = isProcessElevated();
+  const helperRunning = helperPing.running;
+  const tunEnabled = settings.TunEnabled !== false;
+
+  return {
+    root,
+    elevated,
+    canControlService: !tunEnabled || elevated || helperRunning,
+    helper: {
+      installed: cachedHelperInstalled || helperRunning,
+      running: helperRunning,
+      pid: helperPing.pid,
+    },
+    collectedAt: new Date().toISOString(),
+    service: {
+      phase: typeof statusJson.Phase === 'string' ? statusJson.Phase : '',
+      supervisorPid: typeof statusJson.SupervisorPid === 'number' ? statusJson.SupervisorPid : null,
+      corePid: typeof statusJson.CorePid === 'number' ? statusJson.CorePid : null,
+      gatewayPid: typeof statusJson.GatewayPid === 'number' ? statusJson.GatewayPid : null,
+      updatedAt: typeof statusJson.UpdatedAt === 'string' ? statusJson.UpdatedAt : null,
+    },
+    ports: {
+      publicPort: settings.PublicPort,
+      mixedPort: settings.MixedPort,
+      controllerPort: settings.ControllerPort,
+      publicOpen,
+      mixedOpen,
+      controllerOpen,
+    },
+    network: {
+      tunName: settings.TunName,
+      tunEnabled,
+      tunUp,
+      otherTun: otherTuns.length > 0 ? otherTuns.join(', ') : null,
+      physicalInterface: settings.PhysicalInterface || '',
+    },
+    systemProxy,
+    http: httpProbe,
+    autostart: cachedAutostart,
+    mode: {
+      proxy: typeof modeJson.mode === 'string' ? modeJson.mode : '',
+      foreign: typeof modeJson.foreign === 'string' ? modeJson.foreign : null,
+      region: typeof modeJson.region === 'string' ? modeJson.region : null,
+      nodeName: typeof modeJson.node_name === 'string' ? modeJson.node_name : null,
+      nodeTag: typeof modeJson.node === 'string' ? modeJson.node : null,
+      directDomains: settings.DirectDomains.length,
+      foreignDomains: settings.ForeignDomains.length,
+      domesticConfigured,
+    },
+    node: {
+      name:
+        (typeof selectionJson.name === 'string' ? selectionJson.name : null) ??
+        (typeof modeJson.node_name === 'string' ? modeJson.node_name : null),
+      tag:
+        (typeof selectionJson.tag === 'string' ? selectionJson.tag : null) ??
+        (typeof modeJson.node === 'string' ? modeJson.node : null),
+      region:
+        (typeof selectionJson.region === 'string' ? selectionJson.region : null) ??
+        (typeof modeJson.region === 'string' ? modeJson.region : null),
+      health:
+        (typeof lastHealth.health === 'string' ? lastHealth.health : null) ??
+        (typeof selectionJson.health === 'string' ? selectionJson.health : null),
+      delayMs:
+        typeof selectionJson.delay === 'number'
+          ? selectionJson.delay
+          : typeof modeJson.delay === 'number'
+            ? modeJson.delay
+            : null,
+      throughputKbps:
+        typeof lastHealth.effective_throughput_kbps === 'number'
+          ? lastHealth.effective_throughput_kbps
+          : typeof selectionJson.effective_throughput_kbps === 'number'
+            ? selectionJson.effective_throughput_kbps
+            : null,
+      reasons,
+      selectionMode: nodeSel.mode,
+      selectionScope: nodeSel.scope,
+      selectionNode: nodeSel.node,
+    },
+    subscription: {
+      name: subNameRaw || '主订阅',
+      count: typeof subJson.count === 'number' ? subJson.count : outboundsJson?.count ?? 0,
+      updatedAt: typeof subJson.updated_at === 'string' ? subJson.updated_at : null,
+      ok: typeof subJson.ok === 'boolean' ? subJson.ok : null,
+      error: typeof subJson.error === 'string' ? subJson.error : null,
+      activeRegion: typeof subJson.active_region === 'string' ? subJson.active_region : null,
+      usedBytes,
+      totalBytes,
+      urlConfigured: Boolean(String(settings.SubscriptionUrl || '').trim()),
+    },
+    catalog: {
+      nodes,
+      regions,
+    },
+    rules: {
+      directDomains: settings.DirectDomains,
+      foreignDomains: settings.ForeignDomains,
+      domesticUpstream: settings.DomesticUpstream,
+    },
+    lastRestart: {
+      ok: typeof restartJson.Ok === 'boolean' ? restartJson.Ok : null,
+      phase: typeof restartJson.Phase === 'string' ? restartJson.Phase : null,
+      error: typeof restartJson.Error === 'string' ? restartJson.Error : null,
+      finishedAt: typeof restartJson.FinishedAt === 'string' ? restartJson.FinishedAt : null,
+    },
+  };
+}
+
+export async function writeDiagnosticSnapshot(root: string, outputPath: string): Promise<DashboardSnapshot> {
+  const snapshot = await collectDashboardSnapshot(root, true, { deepAdapterProbe: true });
+  const compact = {
+    root: snapshot.root,
+    elevated: snapshot.elevated,
+    canControlService: snapshot.canControlService,
+    helper: snapshot.helper,
+    collectedAt: snapshot.collectedAt,
+    service: snapshot.service,
+    ports: {
+      publicOpen: snapshot.ports.publicOpen,
+      mixedOpen: snapshot.ports.mixedOpen,
+      controllerOpen: snapshot.ports.controllerOpen,
+    },
+    network: {
+      tunEnabled: snapshot.network.tunEnabled,
+      tunUp: snapshot.network.tunUp,
+      otherTun: snapshot.network.otherTun,
+    },
+    systemProxy: snapshot.systemProxy,
+    http: snapshot.http,
+    mode: snapshot.mode,
+    node: snapshot.node,
+    subscription: snapshot.subscription,
+    catalog: {
+      nodes: snapshot.catalog.nodes.length,
+      regions: snapshot.catalog.regions.length,
+    },
+    lastRestart: snapshot.lastRestart,
+  };
+  writeJsonAtomic(outputPath, compact);
+  return snapshot;
+}
+
+export interface SupervisorLaunchSpec {
+  mode: 'portable' | 'node';
+  executable: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+}
+
+export function getSupervisorLaunchSpec(
+  root: string,
+  env: NodeJS.ProcessEnv = process.env,
+  execPath: string = process.execPath,
+  supervisorEntry: string = path.join(__dirname, 'supervisor.js'),
+): SupervisorLaunchSpec {
+  const portableExe = String(env.PORTABLE_EXECUTABLE_FILE || '').trim();
+  if (portableExe) {
+    const cleanEnv = { ...env };
+    delete cleanEnv.ELECTRON_RUN_AS_NODE;
+    return {
+      mode: 'portable',
+      executable: portableExe,
+      args: ['--supervisor', '--root', root],
+      env: cleanEnv,
+    };
+  }
+  return {
+    mode: 'node',
+    executable: execPath,
+    args: [supervisorEntry, '--root', root],
+    env: { ...env, ELECTRON_RUN_AS_NODE: '1' },
+  };
+}
+
+export interface HelperLaunchSpec {
+  executable: string;
+  args: string[];
+}
+
+export function getHelperLaunchSpec(
+  root: string,
+  env: NodeJS.ProcessEnv = process.env,
+  execPath: string = process.execPath,
+  appDir: string = path.resolve(__dirname, '..', '..'),
+): HelperLaunchSpec {
+  const portableExe = String(env.PORTABLE_EXECUTABLE_FILE || '').trim();
+  const executable = portableExe || execPath;
+  const isDevElectron = !portableExe && path.basename(execPath).toLowerCase() === 'electron.exe';
+  const args = isDevElectron
+    ? [appDir, '--helper', '--root', root]
+    : ['--helper', '--root', root];
+  return { executable, args };
+}
+
+function runElevatedPowerShellScript(script: string, timeoutMs = 30_000): Promise<{ ok: boolean; error?: string }> {
+  const innerEncoded = Buffer.from(script, 'utf16le').toString('base64');
+  if (isProcessElevated()) {
+    try {
+      execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', innerEncoded],
+        { stdio: 'pipe', windowsHide: true, timeout: timeoutMs },
+      );
+      return Promise.resolve({ ok: true });
+    } catch (err) {
+      return Promise.resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  return new Promise((resolve) => {
+    const outer = `$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-EncodedCommand','${innerEncoded}') -Verb RunAs -PassThru -Wait; if ($p.ExitCode -ne 0) { exit $p.ExitCode }`;
+    const outerEncoded = Buffer.from(outer, 'utf16le').toString('base64');
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', outerEncoded],
+      { windowsHide: true, timeout: timeoutMs },
+      (err) => {
+        if (err) {
+          resolve({ ok: false, error: err.message });
+          return;
+        }
+        resolve({ ok: true });
+      },
+    );
+  });
+}
+
+function formatPsQuotedArg(arg: string): string {
+  return `"${arg.replace(/"/g, '""')}"`;
+}
+
+export async function installKiriHelperService(root: string): Promise<ActionResponse> {
+  if (process.platform !== 'win32') {
+    return { ok: false, message: '后台服务模式仅支持 Windows。' };
+  }
+  ensureHelperSecret(root);
+  const spec = getHelperLaunchSpec(root);
+  const escapedExe = spec.executable.replace(/'/g, "''");
+  const escapedRoot = root.replace(/'/g, "''");
+  const argString = spec.args.map(formatPsQuotedArg).join(' ').replace(/'/g, "''");
+
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $action = New-ScheduledTaskAction -Execute '${escapedExe}' -Argument '${argString}' -WorkingDirectory '${escapedRoot}'
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    Start-ScheduledTask -TaskName '${HELPER_TASK_NAME}'
+  `;
+
+  appendRotatingLog(path.join(root, 'logs', 'gui.log'), 'Action: installHelperService');
+  const res = await runElevatedPowerShellScript(script, 45_000);
+  if (!res.ok) {
+    return { ok: false, message: '已取消管理员授权或安装后台服务失败。' };
+  }
+
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const ping = await pingHelper(root, 400);
+    if (ping.running) {
+      cachedHelperInstalled = true;
+      return { ok: true, message: '后台服务已安装并启动，现在普通权限即可直接操作全部功能。' };
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+
+  return { ok: false, message: '后台服务已注册但未能及时就绪，请检查 logs/helper.log。' };
+}
+
+function unregisterHelperTaskElevated(root: string): ActionResponse {
+  try {
+    const script = `
+      $ProgressPreference = 'SilentlyContinue'
+      if (Get-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -ErrorAction SilentlyContinue | Out-Null
+        Unregister-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -Confirm:$false -ErrorAction SilentlyContinue
+      }
+    `;
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 15_000 },
+    );
+    const secretPath = getHelperSecretPath(root);
+    if (fs.existsSync(secretPath)) {
+      fs.unlinkSync(secretPath);
+    }
+    cachedHelperInstalled = false;
+    return { ok: true, message: '后台服务已卸载。' };
+  } catch (err) {
+    return { ok: false, message: `卸载后台服务失败：${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+export async function uninstallKiriHelperService(root: string): Promise<ActionResponse> {
+  if (process.platform !== 'win32') {
+    return { ok: false, message: '后台服务模式仅支持 Windows。' };
+  }
+  appendRotatingLog(path.join(root, 'logs', 'gui.log'), 'Action: uninstallHelperService');
+
+  const ping = await pingHelper(root, 500);
+  if (ping.running) {
+    const res = await callHelperAction(root, '/action/uninstall', {}, 20_000);
+    if (res.ok) {
+      cachedHelperInstalled = false;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && (await pingHelper(root, 250)).running) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
+    return res;
+  }
+
+  if (isProcessElevated()) {
+    return unregisterHelperTaskElevated(root);
+  }
+
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    if (Get-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -ErrorAction SilentlyContinue) {
+      Stop-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -ErrorAction SilentlyContinue | Out-Null
+      Unregister-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -Confirm:$false -ErrorAction SilentlyContinue
+    }
+  `;
+  const res = await runElevatedPowerShellScript(script, 30_000);
+  if (!res.ok) {
+    return { ok: false, message: '已取消管理员授权或卸载后台服务失败。' };
+  }
+  try {
+    const secretPath = getHelperSecretPath(root);
+    if (fs.existsSync(secretPath)) fs.unlinkSync(secretPath);
+  } catch {
+    // Ignore
+  }
+  cachedHelperInstalled = false;
+  return { ok: true, message: '后台服务已卸载。' };
+}
+
+export async function runKiriHelperDaemon(
+  root: string,
+  options: { allowUnprivileged?: boolean; onExit?: (code: number) => void } = {},
+): Promise<HelperServerHandle | null> {
+  const existing = await pingHelper(root, 400);
+  if (existing.running) {
+    options.onExit?.(0);
+    return null;
+  }
+
+  const handle = await startHelperServer({
+    root,
+    allowUnprivileged: options.allowUnprivileged,
+    onUninstallComplete: () => {
+      options.onExit?.(0);
+    },
+    handlers: {
+      start: () => startKiriService(root),
+      stop: () => stopKiriService(root),
+      restart: () => restartKiriService(root),
+      enableAutostart: () => enableKiriAutostart(root),
+      disableAutostart: () => disableKiriAutostart(root),
+      saveAndApplyRules: (direct, foreign, domestic) =>
+        saveAndApplyKiriRules(root, direct, foreign, domestic),
+      setTunEnabled: (enabled) => setKiriTunEnabled(root, enabled),
+      uninstall: async () => unregisterHelperTaskElevated(root),
+    },
+  });
+
+  const shutdown = () => {
+    void handle.close().finally(() => {
+      options.onExit?.(0);
+    });
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+  return handle;
+}
+
+export async function canControlPrivilegedService(root: string): Promise<boolean> {
+  const settings = loadSettings(root, false);
+  if (settings.TunEnabled === false) return true;
+  if (isProcessElevated()) return true;
+  const ping = await pingHelper(root, 400);
+  return ping.running;
+}
+
+export async function startKiriService(root: string): Promise<ActionResponse> {
+  const settings = loadSettings(root, true);
+  const tunEnabled = settings.TunEnabled !== false;
+
+  if (tunEnabled && !isProcessElevated()) {
+    if ((await pingHelper(root, 500)).running) {
+      return callHelperAction(root, '/action/start');
+    }
+    return {
+      ok: false,
+      message: 'TUN 模式启动服务需要后台服务或管理员权限；也可关闭 TUN 模式后以普通权限直接启动本地代理。',
+    };
+  }
+
+  if (tunEnabled) {
+    const otherTuns = detectConflictingTuns(settings.TunName);
+    if (otherTuns.length > 0) {
+      return {
+        ok: false,
+        message: `检测到其他正在运行的 TUN（${otherTuns.join(', ')}），请先关闭其他代理软件的 TUN 模式，或先关闭 Kiri 的 TUN 开关仅使用本地代理。`,
+      };
+    }
+  }
+
+  const logPath = path.join(root, 'logs', 'gui.log');
+  appendRotatingLog(logPath, `Action: startService (tun=${tunEnabled})`);
+
+  if (tunEnabled) {
+    const task = queryScheduledTask(AUTOSTART_TASK_NAME);
+    if (task.exists && task.enabled) {
+      try {
+        execFileSync('schtasks.exe', ['/Run', '/TN', AUTOSTART_TASK_NAME], {
+          stdio: 'ignore',
+          windowsHide: true,
+          timeout: 10_000,
+        });
+        return { ok: true, message: '已请求启动服务，状态会自动刷新。' };
+      } catch {
+        // Fallback to direct spawn
+      }
+    }
+  }
+
+  const spec = getSupervisorLaunchSpec(root);
+  const child = spawn(spec.executable, spec.args, {
+    cwd: root,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: spec.env,
+  });
+  child.unref();
+
+  return {
+    ok: true,
+    message: tunEnabled ? '已请求启动服务（TUN 模式），状态会自动刷新。' : '已启动本地代理服务（无 TUN 模式），状态会自动刷新。',
+  };
+}
+
+export async function stopKiriService(root: string): Promise<ActionResponse> {
+  const settings = loadSettings(root, false);
+  const tunEnabled = settings.TunEnabled !== false;
+
+  if (tunEnabled && !isProcessElevated()) {
+    if ((await pingHelper(root, 500)).running) {
+      const res = await callHelperAction(root, '/action/stop');
+      if (res.ok) {
+        await disableWindowsSystemProxy(settings.PublicPort, true).catch(() => undefined);
+      }
+      return res;
+    }
+    return { ok: false, message: '停止 TUN 服务需要后台服务或管理员权限。' };
+  }
+
+  const stopPath = path.join(root, 'state', 'service.stop');
+  const statusPath = path.join(root, 'state', 'status.json');
+  appendRotatingLog(path.join(root, 'logs', 'gui.log'), 'Action: stopService');
+
+  writeTextAtomic(stopPath, 'stop\n');
+
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const status = readJsonSafe<{ Phase?: string }>(statusPath, {});
+    const portOpen = await probeTcpPort('127.0.0.1', settings.PublicPort, 300);
+    if ((status.Phase === 'stopped' || !status.Phase) && !portOpen) {
+      await disableWindowsSystemProxy(settings.PublicPort, true).catch(() => undefined);
+      return { ok: true, message: '服务已停止。' };
+    }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  return { ok: false, message: '等待服务停止超时，请检查 logs/service.log。' };
+}
+
+export async function restartKiriService(root: string): Promise<ActionResponse> {
+  const settingsCheck = loadSettings(root, false);
+  const tunEnabled = settingsCheck.TunEnabled !== false;
+  if (tunEnabled && !isProcessElevated()) {
+    if ((await pingHelper(root, 500)).running) {
+      return callHelperAction(root, '/action/restart');
+    }
+    return { ok: false, message: '完整重启 TUN 服务需要后台服务或管理员权限。' };
+  }
+  const startedAt = new Date().toISOString();
+  const restartFile = path.join(root, 'state', 'service-restart.json');
+  const statusFile = path.join(root, 'state', 'status.json');
+  const prevStatus = readJsonSafe<{ CorePid?: number; GatewayPid?: number }>(statusFile, {});
+
+  writeJsonAtomic(restartFile, { Ok: false, Phase: 'stopping', StartedAt: startedAt });
+  const stopRes = await stopKiriService(root);
+  if (!stopRes.ok) {
+    writeJsonAtomic(restartFile, {
+      Ok: false,
+      Phase: 'failed',
+      Error: stopRes.message,
+      StartedAt: startedAt,
+      FinishedAt: new Date().toISOString(),
+    });
+    return stopRes;
+  }
+
+  writeJsonAtomic(restartFile, { Ok: false, Phase: 'starting', StartedAt: startedAt });
+  const startRes = await startKiriService(root);
+  if (!startRes.ok) {
+    writeJsonAtomic(restartFile, {
+      Ok: false,
+      Phase: 'failed',
+      Error: startRes.message,
+      StartedAt: startedAt,
+      FinishedAt: new Date().toISOString(),
+    });
+    return startRes;
+  }
+
+  const settings = loadSettings(root, false);
+  const deadline = Date.now() + 90_000;
+  while (Date.now() < deadline) {
+    const st = readJsonSafe<{ Phase?: string; CorePid?: number; GatewayPid?: number }>(statusFile, {});
+    const [pubOk, ctrlOk] = await Promise.all([
+      probeTcpPort('127.0.0.1', settings.PublicPort, 400),
+      probeTcpPort('127.0.0.1', settings.ControllerPort, 400),
+    ]);
+    if (st.Phase === 'running' && pubOk && ctrlOk) {
+      writeJsonAtomic(restartFile, {
+        Ok: true,
+        Phase: 'running',
+        PreviousCorePid: prevStatus.CorePid ?? null,
+        CorePid: st.CorePid ?? null,
+        PreviousGatewayPid: prevStatus.GatewayPid ?? null,
+        GatewayPid: st.GatewayPid ?? null,
+        StartedAt: startedAt,
+        FinishedAt: new Date().toISOString(),
+      });
+      return { ok: true, message: '服务已完整重启。' };
+    }
+    if (st.Phase === 'blocked') {
+      const msg = '重启被其他正在运行的 TUN 阻塞。';
+      writeJsonAtomic(restartFile, {
+        Ok: false,
+        Phase: 'failed',
+        Error: msg,
+        StartedAt: startedAt,
+        FinishedAt: new Date().toISOString(),
+      });
+      return { ok: false, message: msg };
+    }
+    await new Promise((r) => setTimeout(r, 600));
+  }
+
+  const timeoutMsg = '等待服务恢复运行超时，请检查 logs/service.log。';
+  writeJsonAtomic(restartFile, {
+    Ok: false,
+    Phase: 'failed',
+    Error: timeoutMsg,
+    StartedAt: startedAt,
+    FinishedAt: new Date().toISOString(),
+  });
+  return { ok: false, message: timeoutMsg };
+}
+
+export async function restartGatewayWorkerOnly(root: string): Promise<ActionResponse> {
+  const settings = loadSettings(root, false);
+  const gatewayFile = path.join(root, 'state', 'gateway.json');
+  const reqFile = path.join(root, 'state', 'gateway-restart.request');
+  const resultFile = path.join(root, 'state', 'gateway-restart.json');
+
+  const before = readJsonSafe<{ Pid?: number; StartTicks?: string }>(gatewayFile, {});
+  if (!before.Pid) {
+    return { ok: false, message: '网关进程当前未运行，请先启动服务。' };
+  }
+
+  writeJsonAtomic(reqFile, {
+    Pid: before.Pid,
+    StartTicks: before.StartTicks ?? '',
+    RequestedAt: new Date().toISOString(),
+  });
+
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const after = readJsonSafe<{ Pid?: number }>(gatewayFile, {});
+    if (after.Pid && after.Pid !== before.Pid) {
+      const ready = await probeTcpPort('127.0.0.1', settings.PublicPort, 500);
+      if (ready) {
+        writeJsonAtomic(resultFile, {
+          Ok: true,
+          PreviousPid: before.Pid,
+          Pid: after.Pid,
+          At: new Date().toISOString(),
+        });
+        return { ok: true, message: '网关进程已重启，TUN 未受影响。' };
+      }
+    }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+
+  writeJsonAtomic(resultFile, {
+    Ok: false,
+    PreviousPid: before.Pid,
+    Error: 'timeout waiting for gateway worker restart',
+    At: new Date().toISOString(),
+  });
+  return { ok: false, message: '重启网关进程超时，请检查服务是否正在运行。' };
+}
+
+const PROXY_MODE_LABELS: Record<ProxyMode, string> = {
+  Rule: '规则分流',
+  Direct: '全部直连',
+  Domestic: '国内代理',
+  Foreign: '国外代理',
+};
+
+export async function setKiriProxyMode(root: string, mode: ProxyMode): Promise<ActionResponse> {
+  const settings = loadSettings(root, false);
+  const domesticConfigured = Boolean(
+    settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim(),
+  );
+  if (mode === 'Domestic' && !domesticConfigured) {
+    return { ok: false, message: '尚未配置国内代理出站（DomesticUpstream），请先在「规则」页填写。' };
+  }
+
+  writeTextAtomic(path.join(root, 'state', 'proxy-mode.txt'), `${mode}\n`);
+  const label = PROXY_MODE_LABELS[mode] || mode;
+
+  const secret = readTextSafe(path.join(root, 'state', 'controller-secret.txt'), '').trim();
+  if (secret) {
+    const ctrl = new ControllerClient(settings.ControllerPort, secret);
+    try {
+      const ok = await ctrl.setMode(mode, 3000);
+      if (ok) {
+        return { ok: true, message: `代理模式已切换为${label}。` };
+      }
+    } catch {
+      // Service may not be running yet; persisted for next startup
+    }
+  }
+  return { ok: true, message: `已保存为${label}（服务启动后自动生效）。` };
+}
+
+export async function setKiriTunEnabled(root: string, enabled: boolean): Promise<ActionResponse> {
+  const settings = loadSettings(root, false);
+  const statusPath = path.join(root, 'state', 'status.json');
+  const status = readJsonSafe<{ Phase?: string }>(statusPath, {});
+  const isRunning =
+    status.Phase === 'running' ||
+    status.Phase === 'blocked' ||
+    (await probeTcpPort('127.0.0.1', settings.PublicPort, 300));
+
+  const needsHelper = enabled || (isRunning && settings.TunEnabled !== false);
+  if (needsHelper && !isProcessElevated()) {
+    if ((await pingHelper(root, 500)).running) {
+      return callHelperAction(root, '/action/tun', { enabled });
+    }
+    return {
+      ok: false,
+      message: enabled
+        ? '开启 TUN 模式需要后台服务或管理员权限，请先点击顶部「安装后台服务」或「管理员重启」。'
+        : '关闭运行中的 TUN 服务需要后台服务或管理员权限。',
+    };
+  }
+
+  updateLocalSettings(root, { TunEnabled: enabled });
+  appendRotatingLog(path.join(root, 'logs', 'gui.log'), `Action: setTunEnabled(${enabled})`);
+
+  if (isRunning) {
+    const restartRes = await restartKiriService(root);
+    if (!restartRes.ok) {
+      return restartRes;
+    }
+    return {
+      ok: true,
+      message: enabled ? '已开启 TUN 模式并重启生效。' : '已关闭 TUN 模式，当前以本地代理模式运行。',
+    };
+  }
+
+  return {
+    ok: true,
+    message: enabled
+      ? '已开启 TUN 模式（启动服务后将接管全机流量）。'
+      : '已关闭 TUN 模式（现在普通权限即可直接启动本地 8799 代理）。',
+  };
+}
+
+export async function setKiriSystemProxy(root: string, enabled: boolean): Promise<ActionResponse> {
+  const settings = loadSettings(root, false);
+  appendRotatingLog(path.join(root, 'logs', 'gui.log'), `Action: setSystemProxy(${enabled})`);
+  try {
+    if (enabled) {
+      await enableWindowsSystemProxy(settings.PublicPort);
+      const portOpen = await probeTcpPort('127.0.0.1', settings.PublicPort, 300);
+      return {
+        ok: true,
+        message: portOpen
+          ? `Windows 系统代理已开启（127.0.0.1:${settings.PublicPort}）。`
+          : `Windows 系统代理已开启（127.0.0.1:${settings.PublicPort}），请确保 Kiri 服务已启动。`,
+      };
+    }
+    const res = await disableWindowsSystemProxy(settings.PublicPort, true);
+    if (res.skippedForeign) {
+      return {
+        ok: true,
+        message: '当前系统代理由其他软件管理，Kiri 未修改它。',
+      };
+    }
+    return { ok: true, message: 'Windows 系统代理已关闭。' };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `设置系统代理失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export async function enableKiriAutostart(root: string): Promise<ActionResponse> {
+  if (!isProcessElevated()) {
+    if ((await pingHelper(root, 500)).running) {
+      return callHelperAction(root, '/action/autostart/enable');
+    }
+    return { ok: false, message: '启用开机自启需要管理员权限，请先安装后台服务或提权。' };
+  }
+  const spec = getSupervisorLaunchSpec(root);
+  const escapedRoot = root.replace(/'/g, "''");
+  let actionLine: string;
+  if (spec.mode === 'portable') {
+    const escapedExe = spec.executable.replace(/'/g, "''");
+    actionLine = `$action = New-ScheduledTaskAction -Execute '${escapedExe}' -Argument '--supervisor --root "${escapedRoot}"' -WorkingDirectory '${escapedRoot}'`;
+  } else {
+    const escapedExe = spec.executable.replace(/"/g, '""');
+    const escapedEntry = spec.args[0].replace(/"/g, '""');
+    const escapedRootDq = root.replace(/"/g, '""');
+    actionLine = `$cmd = "set ELECTRON_RUN_AS_NODE=1 && \`"${escapedExe}\`" \`"${escapedEntry}\`" --root \`"${escapedRootDq}\`""\n    $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c $cmd" -WorkingDirectory '${escapedRoot}'`;
+  }
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    ${actionLine}
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName '${AUTOSTART_TASK_NAME}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    if (Get-ScheduledTask -TaskName '${LEGACY_TASK_NAME}' -ErrorAction SilentlyContinue) {
+      Disable-ScheduledTask -TaskName '${LEGACY_TASK_NAME}' -ErrorAction SilentlyContinue | Out-Null
+    }
+  `;
+  try {
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      { stdio: 'pipe', windowsHide: true, timeout: 15_000 },
+    );
+    return { ok: true, message: '开机自启已启用。' };
+  } catch (err) {
+    return { ok: false, message: `注册开机自启失败：${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+export async function disableKiriAutostart(root: string): Promise<ActionResponse> {
+  if (!isProcessElevated()) {
+    if ((await pingHelper(root, 500)).running) {
+      return callHelperAction(root, '/action/autostart/disable');
+    }
+    return { ok: false, message: '关闭开机自启需要管理员权限，请先安装后台服务或提权。' };
+  }
+  try {
+    const script = `
+      foreach ($name in @('${AUTOSTART_TASK_NAME}', '${LEGACY_TASK_NAME}')) {
+        if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
+          Disable-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue | Out-Null
+        }
+      }
+    `;
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      { stdio: 'pipe', windowsHide: true, timeout: 10_000 },
+    );
+    writeTextAtomic(path.join(root, 'state', 'service.stop'), 'stop\n');
+    return { ok: true, message: '开机自启已关闭，服务已请求停止。' };
+  } catch (err) {
+    return { ok: false, message: `关闭开机自启失败：${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+export async function importKiriSubscription(root: string, url: string): Promise<ActionResponse> {
+  try {
+    const res = await importSubscriptionUrl(root, url);
+    appendRotatingLog(path.join(root, 'logs', 'gui.log'), `Subscription imported: ${res.count} nodes`);
+    return { ok: true, message: `订阅已导入，共解析 ${res.count} 个可用节点。` };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    appendRotatingLog(path.join(root, 'logs', 'gui.log'), `Subscription import failed: ${msg}`);
+    return { ok: false, message: `导入订阅失败：${msg}` };
+  }
+}
+
+export async function refreshKiriSubscription(root: string): Promise<ActionResponse> {
+  const res = await updateSubscription(root, { force: true });
+  if (res.ok) {
+    appendRotatingLog(path.join(root, 'logs', 'gui.log'), `Subscription refreshed: ${res.count} nodes`);
+    return { ok: true, message: `订阅已刷新，共 ${res.count} 个节点。` };
+  }
+  const msg = res.error || '刷新失败';
+  appendRotatingLog(path.join(root, 'logs', 'gui.log'), `Subscription refresh failed: ${msg}`);
+  return { ok: false, message: `刷新订阅失败：${msg}` };
+}
+
+export async function selectKiriManualNode(root: string, tag: string): Promise<ActionResponse> {
+  const settings = loadSettings(root, false);
+  const outbounds = readJsonSafe<OutboundsPayload | null>(
+    path.join(root, 'state', 'sakura-outbounds.json'),
+    null,
+  );
+  if (!outbounds?.region_groups) {
+    return { ok: false, message: '尚未导入订阅节点列表。' };
+  }
+
+  let groupTag = '';
+  let regionName = '';
+  for (const [rName, info] of Object.entries(outbounds.region_groups)) {
+    if (info.nodes.includes(tag)) {
+      groupTag = info.group;
+      regionName = rName;
+      break;
+    }
+  }
+  if (!groupTag) {
+    return { ok: false, message: `未找到节点：${tag}` };
+  }
+
+  const currentSel = loadSelectionState(root, settings);
+  saveSelectionState(root, 'manual', currentSel.scope, tag);
+
+  const secret = readTextSafe(path.join(root, 'state', 'controller-secret.txt'), '').trim();
+  if (secret) {
+    const ctrl = new ControllerClient(settings.ControllerPort, secret);
+    try {
+      await ctrl.setSelector(groupTag, tag, 3000);
+      await ctrl.setSelector('sakura', groupTag, 3000);
+    } catch {
+      // Service may be stopped; persisted to node-selection.json
+    }
+  }
+
+  const nodeName = outbounds.names?.[tag] || tag;
+  writeJsonAtomic(path.join(root, 'state', 'sakura-selection.json'), {
+    ok: true,
+    selection_mode: 'manual',
+    auto_scope: currentSel.scope,
+    regions: settings.SakuraSelectionRegions,
+    region: regionName,
+    group: groupTag,
+    tag,
+    active_tag: tag,
+    name: nodeName,
+    manual: true,
+    applied: true,
+    tested_at: new Date().toISOString(),
+  });
+
+  return { ok: true, message: `已切换到节点：${nodeName}` };
+}
+
+export async function applyKiriAutoSelection(
+  root: string,
+  scope: 'regions' | 'all',
+  scanNow: boolean,
+): Promise<ActionResponse> {
+  const settings = loadSettings(root, false);
+  saveSelectionState(root, 'auto', scope, '');
+
+  if (scanNow) {
+    try {
+      const selector = new LatencySelector(root, settings);
+      const chosen = await selector.selectOnce({ apply: true });
+      if (chosen) {
+        return { ok: true, message: `自动扫描完成，已切换至 ${chosen.name}（${chosen.delay} ms）。` };
+      }
+      return { ok: false, message: '未找到可用的自动优选节点，请确认服务已运行。' };
+    } catch (err) {
+      return { ok: false, message: `自动扫描失败：${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
+  return { ok: true, message: '节点自动选择模式已应用。' };
+}
+
+export async function probeSingleNodeDelay(root: string, tag: string): Promise<NodeDelayResult> {
+  const settings = loadSettings(root, false);
+  const secret = readTextSafe(path.join(root, 'state', 'controller-secret.txt'), '').trim();
+  if (!secret) {
+    return { tag, status: 'error', delayMs: null, hint: '无法读取 controller secret（服务可能未启动）' };
+  }
+  const ctrl = new ControllerClient(settings.ControllerPort, secret);
+  return ctrl.probeDelay(tag, 'https://www.gstatic.com/generate_204', 5000);
+}
+
+export function saveKiriRules(
+  root: string,
+  directDomains: string[],
+  foreignDomains: string[],
+  domesticUpstream?: Record<string, unknown>,
+): ActionResponse {
+  try {
+    const cleanDirect = validateDomainList(directDomains, '直连域名');
+    const cleanForeign = validateDomainList(foreignDomains, '国外分流域名');
+    const patch: Record<string, unknown> = {
+      DirectDomains: cleanDirect,
+      ForeignDomains: cleanForeign,
+    };
+    if (domesticUpstream !== undefined) {
+      if (typeof domesticUpstream !== 'object' || domesticUpstream === null || Array.isArray(domesticUpstream)) {
+        throw new Error('DomesticUpstream 必须是 JSON 对象。');
+      }
+      const typeVal = String(domesticUpstream.type || '').trim();
+      if (typeVal === 'selector' || typeVal === 'urltest') {
+        throw new Error('DomesticUpstream 必须是单条出站对象，不能为 selector 或 urltest。');
+      }
+      patch.DomesticUpstream = domesticUpstream;
+    }
+    updateLocalSettings(root, patch);
+    appendRotatingLog(
+      path.join(root, 'logs', 'gui.log'),
+      `Rules saved: direct=${cleanDirect.length}, foreign=${cleanForeign.length}`,
+    );
+    return { ok: true, message: '规则已保存。' };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function saveAndApplyKiriRules(
+  root: string,
+  directDomains: string[],
+  foreignDomains: string[],
+  domesticUpstream?: Record<string, unknown>,
+): Promise<ActionResponse> {
+  const settings = loadSettings(root, false);
+  const tunEnabled = settings.TunEnabled !== false;
+  if (tunEnabled && !isProcessElevated()) {
+    if ((await pingHelper(root, 500)).running) {
+      return callHelperAction(root, '/action/rules/save-and-apply', {
+        directDomains,
+        foreignDomains,
+        domesticUpstream,
+      });
+    }
+    return { ok: false, message: 'TUN 模式下保存并应用需要后台服务或管理员权限。' };
+  }
+  const saved = saveKiriRules(root, directDomains, foreignDomains, domesticUpstream);
+  if (!saved.ok) return saved;
+  return restartKiriService(root);
+}

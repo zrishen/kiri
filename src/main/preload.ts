@@ -1,0 +1,29 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import { KiriApi } from '../shared/types';
+
+const api: KiriApi = {
+  getDashboard: (forceFull = false) => ipcRenderer.invoke('kiri:get-dashboard', forceFull),
+  startService: () => ipcRenderer.invoke('kiri:start-service'),
+  stopService: () => ipcRenderer.invoke('kiri:stop-service'),
+  restartService: () => ipcRenderer.invoke('kiri:restart-service'),
+  restartGateway: () => ipcRenderer.invoke('kiri:restart-gateway'),
+  setProxyMode: (mode) => ipcRenderer.invoke('kiri:set-proxy-mode', mode),
+  setTunEnabled: (enabled) => ipcRenderer.invoke('kiri:set-tun-enabled', enabled),
+  setSystemProxy: (enabled) => ipcRenderer.invoke('kiri:set-system-proxy', enabled),
+  enableAutostart: () => ipcRenderer.invoke('kiri:enable-autostart'),
+  disableAutostart: () => ipcRenderer.invoke('kiri:disable-autostart'),
+  importSubscription: (url) => ipcRenderer.invoke('kiri:import-subscription', url),
+  refreshSubscription: () => ipcRenderer.invoke('kiri:refresh-subscription'),
+  selectNode: (tag) => ipcRenderer.invoke('kiri:select-node', tag),
+  applyAutoSelection: (scope, scanNow) => ipcRenderer.invoke('kiri:apply-auto-selection', scope, scanNow),
+  probeNodeDelay: (tag) => ipcRenderer.invoke('kiri:probe-node-delay', tag),
+  saveRules: (directDomains, foreignDomains, domesticUpstream) =>
+    ipcRenderer.invoke('kiri:save-rules', directDomains, foreignDomains, domesticUpstream),
+  saveAndApplyRules: (directDomains, foreignDomains, domesticUpstream) =>
+    ipcRenderer.invoke('kiri:save-and-apply-rules', directDomains, foreignDomains, domesticUpstream),
+  installHelperService: () => ipcRenderer.invoke('kiri:install-helper'),
+  uninstallHelperService: () => ipcRenderer.invoke('kiri:uninstall-helper'),
+  restartElevated: () => ipcRenderer.invoke('kiri:restart-elevated'),
+};
+
+contextBridge.exposeInMainWorld('kiri', api);

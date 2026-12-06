@@ -1,0 +1,196 @@
+export type ProxyMode = 'Rule' | 'Direct' | 'Domestic' | 'Foreign';
+
+export interface GatewaySettings {
+  PublicPort: number;
+  MixedPort: number;
+  DnsPort: number;
+  ControllerPort: number;
+  TunName: string;
+  TunEnabled?: boolean;
+  DirectDomains: string[];
+  ForeignDomains: string[];
+  DomesticUpstream: Record<string, unknown>;
+  PhysicalInterface: string;
+  PythonPath?: string;
+  SubscriptionUrl: string;
+  SakuraRegion: string;
+  SakuraNodeSelectionMode: 'auto' | 'manual';
+  SakuraAutoScope: 'regions' | 'all';
+  SakuraManualNode: string;
+  SakuraSelectionRegions: string[];
+  SakuraCrossRegionFallback: boolean;
+  SakuraFailoverOnly: boolean;
+  SakuraFallbackRegions: string[];
+  SakuraPreferredFallbackNodes: string[];
+  SakuraLatencyIntervalMinutes: number;
+  SakuraHealthCheckMinutes: number;
+  SakuraMinimumThroughputKBps: number;
+  SakuraMinimumEffectiveKBps: number;
+  SakuraMinimumBodyKBps: number;
+  SakuraMaxFirstByteMs: number;
+  SakuraHealthyScore: number;
+  SakuraSwitchScoreMargin: number;
+  SakuraSwitchRatio: number;
+  SakuraStickySeconds: number;
+  SakuraRecoveryBackoffSeconds: number;
+  SakuraRecoveryMaxSeconds: number;
+  SakuraProbeTimeoutSeconds: number;
+  SakuraTunValidation: boolean;
+  SakuraEndpointRefreshMinutes: number;
+  NodeEndpointDnsResolvers: string[];
+  SakuraEndpointHistoryPerHost: number;
+  SakuraEndpointSuccessRetentionDays: number;
+  SakuraEndpointFailureRetentionDays: number;
+  SakuraEndpointProbeCandidatesPerNode: number;
+  SakuraRejectionSeconds: number;
+  SakuraEndpointReloadRecoveryFailures: number;
+  SakuraCandidateProbeLimit: number;
+  SakuraScanBudgetSeconds: number;
+  SakuraRestoreVerifySeconds: number;
+}
+
+export interface NodeCatalogEntry {
+  tag: string;
+  name: string;
+  region: string;
+  group: string;
+}
+
+export interface RegionSummary {
+  name: string;
+  code: string;
+  group: string;
+  count: number;
+  nodes: string[];
+}
+
+export interface NodeDelayResult {
+  tag: string;
+  status: 'untested' | 'testing' | 'ok' | 'timeout' | 'error';
+  delayMs: number | null;
+  hint: string;
+}
+
+export interface DashboardSnapshot {
+  root: string;
+  elevated: boolean;
+  canControlService: boolean;
+  helper: {
+    installed: boolean;
+    running: boolean;
+    pid: number | null;
+  };
+  collectedAt: string;
+  service: {
+    phase: string;
+    supervisorPid: number | null;
+    corePid: number | null;
+    gatewayPid: number | null;
+    updatedAt: string | null;
+  };
+  ports: {
+    publicPort: number;
+    mixedPort: number;
+    controllerPort: number;
+    publicOpen: boolean;
+    mixedOpen: boolean;
+    controllerOpen: boolean;
+  };
+  network: {
+    tunName: string;
+    tunEnabled: boolean;
+    tunUp: boolean;
+    otherTun: string | null;
+    physicalInterface: string;
+  };
+  systemProxy: {
+    enabled: boolean;
+    ownedByKiri: boolean;
+    server: string | null;
+  };
+  http: {
+    reachable: boolean;
+    mode: string | null;
+  };
+  autostart: {
+    installed: boolean;
+    enabled: boolean;
+    state: string | null;
+  };
+  mode: {
+    proxy: string;
+    foreign: string | null;
+    region: string | null;
+    nodeName: string | null;
+    nodeTag: string | null;
+    directDomains: number;
+    foreignDomains: number;
+    domesticConfigured: boolean;
+  };
+  node: {
+    name: string | null;
+    tag: string | null;
+    region: string | null;
+    health: string | null;
+    delayMs: number | null;
+    throughputKbps: number | null;
+    reasons: string;
+    selectionMode: 'auto' | 'manual';
+    selectionScope: 'regions' | 'all';
+    selectionNode: string;
+  };
+  subscription: {
+    name: string;
+    count: number;
+    updatedAt: string | null;
+    ok: boolean | null;
+    error: string | null;
+    activeRegion: string | null;
+    usedBytes: number | null;
+    totalBytes: number | null;
+    urlConfigured: boolean;
+  };
+  catalog: {
+    nodes: NodeCatalogEntry[];
+    regions: RegionSummary[];
+  };
+  rules: {
+    directDomains: string[];
+    foreignDomains: string[];
+    domesticUpstream: Record<string, unknown>;
+  };
+  lastRestart: {
+    ok: boolean | null;
+    phase: string | null;
+    error: string | null;
+    finishedAt: string | null;
+  };
+}
+
+export interface ActionResponse {
+  ok: boolean;
+  message: string;
+}
+
+export interface KiriApi {
+  getDashboard(forceFull?: boolean): Promise<DashboardSnapshot>;
+  startService(): Promise<ActionResponse>;
+  stopService(): Promise<ActionResponse>;
+  restartService(): Promise<ActionResponse>;
+  restartGateway(): Promise<ActionResponse>;
+  setProxyMode(mode: ProxyMode): Promise<ActionResponse>;
+  setTunEnabled(enabled: boolean): Promise<ActionResponse>;
+  setSystemProxy(enabled: boolean): Promise<ActionResponse>;
+  enableAutostart(): Promise<ActionResponse>;
+  disableAutostart(): Promise<ActionResponse>;
+  importSubscription(url: string): Promise<ActionResponse>;
+  refreshSubscription(): Promise<ActionResponse>;
+  selectNode(tag: string): Promise<ActionResponse>;
+  applyAutoSelection(scope: 'regions' | 'all', scanNow: boolean): Promise<ActionResponse>;
+  probeNodeDelay(tag: string): Promise<NodeDelayResult>;
+  saveRules(directDomains: string[], foreignDomains: string[], domesticUpstream?: Record<string, unknown>): Promise<ActionResponse>;
+  saveAndApplyRules(directDomains: string[], foreignDomains: string[], domesticUpstream?: Record<string, unknown>): Promise<ActionResponse>;
+  installHelperService(): Promise<ActionResponse>;
+  uninstallHelperService(): Promise<ActionResponse>;
+  restartElevated(): Promise<ActionResponse>;
+}

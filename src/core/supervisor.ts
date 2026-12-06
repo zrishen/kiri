@@ -1,0 +1,339 @@
+import { ChildProcess, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  appendRotatingLog,
+  readJsonSafe,
+  writeJsonAtomic,
+  writeTextAtomic,
+} from './atomic-fs';
+import { generateSingBoxConfig } from './config-generator';
+import { HealthRecordForRefresh, reloadDecision } from './core-refresh';
+import { cleanStaleProbeProcesses, killProcessTree } from './isolated-probes';
+import {
+  detectConflictingTuns,
+  flushSystemDnsCache,
+  isPhysicalAdapterUp,
+  isProcessElevated,
+  probeTcpPort,
+} from './network';
+import { ensureRootInitialized, loadSettings, resolveDataRoot, resolveSingBoxBinary } from './settings';
+import { updateSubscription } from './subscription';
+import { disableWindowsSystemProxy } from './system-proxy';
+
+function isPidAlive(pid: number): boolean {
+  if (!pid || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sha256File(filePath: string): string {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
+export async function runSupervisor(root: string): Promise<void> {
+  ensureRootInitialized(root);
+  const initialSettings = loadSettings(root, true);
+  const initialTunEnabled = initialSettings.TunEnabled !== false;
+  if (initialTunEnabled && !isProcessElevated()) {
+    throw new Error('Kiri TUN supervisor requires administrator privileges when TunEnabled is true.');
+  }
+
+  const stateDir = path.join(root, 'state');
+  const logPath = path.join(root, 'logs', 'service.log');
+  const lockPath = path.join(stateDir, 'supervisor.lock');
+  const stopPath = path.join(stateDir, 'service.stop');
+  const gatewayRestartPath = path.join(stateDir, 'gateway-restart.request');
+  const runtimePath = path.join(stateDir, 'runtime.json');
+  const statusPath = path.join(stateDir, 'status.json');
+  const gatewayStatePath = path.join(stateDir, 'gateway.json');
+
+  const log = (msg: string) => appendRotatingLog(logPath, msg);
+
+  // Single supervisor instance guard
+  if (fs.existsSync(lockPath)) {
+    const existing = readJsonSafe<{ pid?: number }>(lockPath, {});
+    if (existing.pid && existing.pid !== process.pid && isPidAlive(existing.pid)) {
+      log(`Supervisor already active (PID ${existing.pid}); exiting duplicate instance.`);
+      return;
+    }
+  }
+  writeJsonAtomic(lockPath, { pid: process.pid, startedAt: new Date().toISOString() });
+
+  for (const stale of [stopPath, gatewayRestartPath]) {
+    try {
+      if (fs.existsSync(stale)) fs.unlinkSync(stale);
+    } catch {
+      // Ignore
+    }
+  }
+  cleanStaleProbeProcesses(root);
+
+  let coreProc: ChildProcess | null = null;
+  let gatewayProc: ChildProcess | null = null;
+  let coreRetryAt = 0;
+  let gatewayRetryAt = 0;
+  let lastGatewayPid = 0;
+  let pendingCoreRefresh = false;
+  let coreRefreshCheckAt = 0;
+  let failed = false;
+  let stopRequested = false;
+
+  const updateGatewayState = () => {
+    const pid = gatewayProc?.pid ?? null;
+    if ((pid ?? 0) === lastGatewayPid) return;
+    lastGatewayPid = pid ?? 0;
+    writeJsonAtomic(gatewayStatePath, {
+      Pid: pid,
+      StartTicks: pid ? String(Date.now()) : null,
+      SupervisorPid: process.pid,
+      ServiceVersion: 4,
+      ReloadSupported: false,
+    });
+  };
+
+  const stopChild = (proc: ChildProcess | null): null => {
+    if (proc?.pid) {
+      killProcessTree(proc.pid);
+    }
+    return null;
+  };
+
+  const onSignal = () => {
+    stopRequested = true;
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+
+  const endpointRefreshMs = Math.max(60_000, Number(initialSettings.SakuraEndpointRefreshMinutes ?? 60) * 60_000);
+  let nextEndpointRefreshAt = Date.now() + endpointRefreshMs;
+
+  log(
+    initialTunEnabled
+      ? 'Kiri supervisor started (TUN mode). Gateway TUN owns routing; DirectDomains/ForeignDomains split with DomesticUpstream fallback.'
+      : 'Kiri supervisor started (Proxy-only mode, no TUN). Listening on local HTTP/SOCKS gateway port.',
+  );
+
+  try {
+    while (!stopRequested && !fs.existsSync(stopPath)) {
+      const settings = loadSettings(root, true);
+      const tunEnabled = settings.TunEnabled !== false;
+      const otherTuns = tunEnabled ? detectConflictingTuns(settings.TunName) : [];
+      const physicalUp = tunEnabled
+        ? Boolean(settings.PhysicalInterface) && isPhysicalAdapterUp(settings.PhysicalInterface)
+        : true;
+      const wantCore = tunEnabled ? physicalUp && otherTuns.length === 0 && isProcessElevated() : true;
+
+      // Check core status
+      if (coreProc && coreProc.exitCode !== null) {
+        log(`sing-box exited (code ${coreProc.exitCode}); retrying in 3s.`);
+        coreProc = null;
+        coreRetryAt = Date.now() + 3000;
+      } else if (coreProc && !wantCore) {
+        log(
+          otherTuns.length > 0
+            ? `Stopping sing-box because another TUN is active: ${otherTuns.join(', ')}`
+            : `Stopping sing-box because physical interface is unavailable: ${settings.PhysicalInterface}`,
+        );
+        coreProc = stopChild(coreProc);
+      }
+
+      // Start core if needed
+      if (wantCore && !coreProc && Date.now() >= coreRetryAt) {
+        try {
+          if (await probeTcpPort('127.0.0.1', settings.ControllerPort, 500)) {
+            throw new Error(`Controller port ${settings.ControllerPort} is already occupied.`);
+          }
+          const outboundsPath = path.join(stateDir, 'sakura-outbounds.json');
+          if (!fs.existsSync(outboundsPath)) {
+            await updateSubscription(root, { maxAgeHours: 12 });
+          }
+          const generated = await generateSingBoxConfig(root, {
+            proxyOnly: !tunEnabled,
+            outputName: 'config.json',
+          });
+          const singBox = resolveSingBoxBinary(root);
+          coreProc = spawn(singBox, ['run', '-D', root, '-c', generated.configPath], {
+            cwd: root,
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          writeJsonAtomic(runtimePath, {
+            CorePid: coreProc.pid,
+            CoreStartTicks: String(Date.now()),
+            SupervisorPid: process.pid,
+            TunEnabled: tunEnabled,
+            ServiceVersion: 4,
+            StartedAt: new Date().toISOString(),
+          });
+          if (tunEnabled) {
+            flushSystemDnsCache();
+          }
+          pendingCoreRefresh = false;
+          log(`sing-box started (PID ${coreProc.pid}).`);
+        } catch (err) {
+          log(`sing-box start postponed: ${err instanceof Error ? err.message : String(err)}`);
+          coreProc = stopChild(coreProc);
+          coreRetryAt = Date.now() + 10_000;
+        }
+      }
+
+      // Check gateway restart request
+      if (fs.existsSync(gatewayRestartPath)) {
+        try {
+          fs.unlinkSync(gatewayRestartPath);
+        } catch {
+          // Ignore
+        }
+        if (gatewayProc) {
+          log(`Restarting gateway worker (PID ${gatewayProc.pid}) on request.`);
+          gatewayProc = stopChild(gatewayProc);
+          updateGatewayState();
+          gatewayRetryAt = 0;
+        }
+      }
+
+      // Check gateway status
+      if (gatewayProc && gatewayProc.exitCode !== null) {
+        log(`Gateway worker exited (code ${gatewayProc.exitCode}); retrying in 500ms.`);
+        gatewayProc = null;
+        updateGatewayState();
+        gatewayRetryAt = Date.now() + 500;
+      }
+
+      // Start gateway worker via ELECTRON_RUN_AS_NODE=1
+      if (!gatewayProc && Date.now() >= gatewayRetryAt) {
+        try {
+          if (await probeTcpPort('127.0.0.1', settings.PublicPort, 400)) {
+            throw new Error(`Public port ${settings.PublicPort} is already occupied.`);
+          }
+          const workerEntry = path.join(__dirname, 'gateway-worker.js');
+          gatewayProc = spawn(
+            process.execPath,
+            [workerEntry, '--root', root, '--port', String(settings.PublicPort), '--mixed-port', String(settings.MixedPort)],
+            {
+              cwd: root,
+              env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+              stdio: 'ignore',
+              windowsHide: true,
+            },
+          );
+          updateGatewayState();
+          log(`Gateway worker started (PID ${gatewayProc.pid}) on 127.0.0.1:${settings.PublicPort}.`);
+        } catch (err) {
+          log(`Gateway worker start postponed: ${err instanceof Error ? err.message : String(err)}`);
+          gatewayProc = stopChild(gatewayProc);
+          updateGatewayState();
+          gatewayRetryAt = Date.now() + 1000;
+        }
+      }
+
+      // Periodic non-disruptive endpoint/subscription refresh
+      if (coreProc && Date.now() >= nextEndpointRefreshAt) {
+        nextEndpointRefreshAt = Date.now() + endpointRefreshMs;
+        try {
+          const cfgPath = path.join(root, 'config', 'config.json');
+          const beforeHash = sha256File(cfgPath);
+          await updateSubscription(root, { maxAgeHours: 12 });
+          const gen = await generateSingBoxConfig(root, {
+            proxyOnly: !tunEnabled,
+            outputName: 'config.json',
+          });
+          if (beforeHash && gen.configHash !== beforeHash) {
+            pendingCoreRefresh = true;
+            coreRefreshCheckAt = Date.now();
+            log('Staged updated sing-box config; deferring core reload until safe.');
+          }
+        } catch (err) {
+          log(`Periodic endpoint refresh skipped: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      // Evaluate safe reload decision every 30s when staged config pending
+      if (pendingCoreRefresh && coreProc && Date.now() >= coreRefreshCheckAt) {
+        coreRefreshCheckAt = Date.now() + 30_000;
+        const health = readJsonSafe<HealthRecordForRefresh | null>(
+          path.join(stateDir, 'sakura-health.json'),
+          null,
+        );
+        const decision = reloadDecision(health);
+        if (decision.reload) {
+          log(`Applying staged config reload (reason: ${decision.reason}).`);
+          coreProc = stopChild(coreProc);
+          coreRetryAt = 0;
+          pendingCoreRefresh = false;
+        }
+      }
+
+      const phase =
+        coreProc && gatewayProc
+          ? 'running'
+          : otherTuns.length > 0
+            ? 'blocked'
+            : 'recovering';
+
+      writeJsonAtomic(statusPath, {
+        Phase: phase,
+        ServiceVersion: 4,
+        SupervisorPid: process.pid,
+        CorePid: coreProc?.pid ?? null,
+        GatewayPid: gatewayProc?.pid ?? null,
+        PublicPort: settings.PublicPort,
+        UpdatedAt: new Date().toISOString(),
+      });
+
+      await new Promise((r) => setTimeout(r, 750));
+    }
+  } catch (err) {
+    failed = true;
+    log(`Supervisor fatal error: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    gatewayProc = stopChild(gatewayProc);
+    coreProc = stopChild(coreProc);
+    updateGatewayState();
+    try {
+      await disableWindowsSystemProxy(initialSettings.PublicPort, true);
+    } catch {
+      // Non-fatal cleanup
+    }
+    if (initialTunEnabled) {
+      flushSystemDnsCache();
+    }
+
+    for (const f of [runtimePath, lockPath, stopPath]) {
+      try {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      } catch {
+        // Ignore
+      }
+    }
+
+    writeJsonAtomic(statusPath, {
+      Phase: 'stopped',
+      ServiceVersion: 4,
+      UpdatedAt: new Date().toISOString(),
+      Failed: failed,
+    });
+    writeTextAtomic(path.join(stateDir, 'last-stop.txt'), new Date().toISOString());
+    log('Kiri supervisor stopped cleanly.');
+  }
+}
+
+if (require.main === module) {
+  const argv = process.argv.slice(2);
+  const idx = argv.indexOf('--root');
+  const root = resolveDataRoot(idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : null);
+  runSupervisor(root).catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

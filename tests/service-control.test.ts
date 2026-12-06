@@ -1,0 +1,81 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { writeJsonAtomic } from '../src/core/atomic-fs';
+import {
+  getSupervisorLaunchSpec,
+  saveKiriRules,
+  writeDiagnosticSnapshot,
+} from '../src/core/service-control';
+
+describe('service-control', () => {
+  it('selects ELECTRON_RUN_AS_NODE for unpacked builds and --supervisor for portable exe', () => {
+    const unpacked = getSupervisorLaunchSpec(
+      'D:\\code\\kiri',
+      {},
+      'D:\\Apps\\Kiri\\Kiri.exe',
+      'D:\\Apps\\Kiri\\resources\\app.asar\\dist\\core\\supervisor.js',
+    );
+    expect(unpacked.mode).toBe('node');
+    expect(unpacked.executable).toBe('D:\\Apps\\Kiri\\Kiri.exe');
+    expect(unpacked.args).toEqual([
+      'D:\\Apps\\Kiri\\resources\\app.asar\\dist\\core\\supervisor.js',
+      '--root',
+      'D:\\code\\kiri',
+    ]);
+    expect(unpacked.env.ELECTRON_RUN_AS_NODE).toBe('1');
+
+    const portable = getSupervisorLaunchSpec(
+      'D:\\code\\kiri',
+      { PORTABLE_EXECUTABLE_FILE: 'D:\\Portable\\Kiri.exe' },
+      'C:\\Temp\\random\\Kiri.exe',
+      'C:\\Temp\\random\\resources\\app.asar\\dist\\core\\supervisor.js',
+    );
+    expect(portable.mode).toBe('portable');
+    expect(portable.executable).toBe('D:\\Portable\\Kiri.exe');
+    expect(portable.args).toEqual(['--supervisor', '--root', 'D:\\code\\kiri']);
+  });
+
+  it('validates and saves routing rules into settings.local.json', () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-rules-test-'));
+    try {
+      const okRes = saveKiriRules(tempRoot, ['Example.COM', 'qq.com'], ['google.com']);
+      expect(okRes.ok).toBe(true);
+
+      const saved = JSON.parse(fs.readFileSync(path.join(tempRoot, 'config', 'settings.local.json'), 'utf-8'));
+      expect(saved.DirectDomains).toEqual(['example.com', 'qq.com']);
+      expect(saved.ForeignDomains).toEqual(['google.com']);
+
+      const badDomain = saveKiriRules(tempRoot, ['https://bad.test'], ['google.com']);
+      expect(badDomain.ok).toBe(false);
+
+      const badDomestic = saveKiriRules(tempRoot, [], ['google.com'], { type: 'selector', outbounds: [] });
+      expect(badDomestic.ok).toBe(false);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('writes diagnostic snapshot in an isolated shadow directory without mutating production', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-snap-test-'));
+    try {
+      writeJsonAtomic(path.join(tempRoot, 'config', 'settings.json'), {
+        PublicPort: 58799,
+        MixedPort: 52550,
+        DnsPort: 52553,
+        ControllerPort: 52540,
+        TunName: 'kiri-shadow-tun',
+      });
+      const outPath = path.join(tempRoot, 'snapshot.json');
+      await writeDiagnosticSnapshot(tempRoot, outPath);
+      const snap = JSON.parse(fs.readFileSync(outPath, 'utf-8'));
+      expect(snap.root).toBe(tempRoot);
+      expect(snap.ports.publicOpen).toBe(false);
+      expect(snap.http.reachable).toBe(false);
+      expect(snap.network.tunUp).toBe(false);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});

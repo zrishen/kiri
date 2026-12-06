@@ -1,0 +1,163 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { writeJsonAtomic } from '../src/core/atomic-fs';
+import { generateSingBoxConfig, normalizeProxyMode } from '../src/core/config-generator';
+import {
+  collectDashboardSnapshot,
+  setKiriProxyMode,
+  setKiriTunEnabled,
+} from '../src/core/service-control';
+import {
+  isProxyServerOwnedByKiri,
+  parseWindowsRegProxyOutput,
+} from '../src/core/system-proxy';
+
+describe('system-proxy parsing, 4-mode config, and non-elevated proxy-only TUN toggle', () => {
+  it('parses Windows Internet Settings registry output and isolates foreign system proxies', () => {
+    const kiriReg = `
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ    127.0.0.1:8799
+`;
+    expect(parseWindowsRegProxyOutput(kiriReg, 8799)).toEqual({
+      enabled: true,
+      ownedByKiri: true,
+      server: '127.0.0.1:8799',
+    });
+
+    const foreignReg = `
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ    127.0.0.1:7897
+`;
+    expect(parseWindowsRegProxyOutput(foreignReg, 8799)).toEqual({
+      enabled: true,
+      ownedByKiri: false,
+      server: '127.0.0.1:7897',
+    });
+
+    const disabledReg = `
+    ProxyEnable    REG_DWORD    0x0
+    ProxyServer    REG_SZ    127.0.0.1:8799
+`;
+    expect(parseWindowsRegProxyOutput(disabledReg, 8799)).toEqual({
+      enabled: false,
+      ownedByKiri: false,
+      server: '127.0.0.1:8799',
+    });
+
+    expect(isProxyServerOwnedByKiri('http=127.0.0.1:8799;https=127.0.0.1:8799', 8799)).toBe(true);
+    expect(isProxyServerOwnedByKiri('http=127.0.0.1:7897;https=127.0.0.1:7897', 8799)).toBe(false);
+  });
+
+  it('normalizes all 4 proxy modes and aliases', () => {
+    expect(normalizeProxyMode('Rule')).toBe('Rule');
+    expect(normalizeProxyMode('direct')).toBe('Direct');
+    expect(normalizeProxyMode('Domestic')).toBe('Domestic');
+    expect(normalizeProxyMode('Foreign')).toBe('Foreign');
+    expect(normalizeProxyMode('Global')).toBe('Foreign');
+    expect(normalizeProxyMode('')).toBe('Rule');
+  });
+
+  it('generates 4-mode routing & DNS rules with private IP protection and proxy-only mode when TunEnabled=false', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-4mode-test-'));
+    try {
+      writeJsonAtomic(path.join(tempRoot, 'config', 'settings.json'), {
+        PublicPort: 58796,
+        MixedPort: 52556,
+        ControllerPort: 52546,
+        DnsPort: 52557,
+        TunEnabled: false,
+        PhysicalInterface: '',
+        DirectDomains: [],
+        ForeignDomains: [],
+        DomesticUpstream: {},
+      });
+      writeJsonAtomic(path.join(tempRoot, 'state', 'sakura-outbounds.json'), {
+        version: 2,
+        updated_at: new Date().toISOString(),
+        count: 1,
+        entries: 1,
+        outbounds: [
+          {
+            type: 'trojan',
+            tag: 'sakura-000',
+            server: '198.51.100.5',
+            server_port: 443,
+            password: 'test',
+            domain_resolver: 'china-dns',
+            tls: { enabled: true, server_name: 'node.test', insecure: false },
+          },
+          { type: 'selector', tag: 'sakura', outbounds: ['sakura-000'], default: 'sakura-000', interrupt_exist_connections: false },
+        ],
+        names: { 'sakura-000': 'Test Node' },
+        regions: [],
+        region_groups: {},
+        active_region: '美国',
+      });
+
+      const gen = await generateSingBoxConfig(tempRoot, {
+        skipSingBoxCheck: true,
+        skipAdapterCheck: true,
+        skipEndpointRefresh: true,
+        directDnsOverride: '192.168.1.1',
+      });
+      const cfg = JSON.parse(fs.readFileSync(gen.configPath, 'utf-8'));
+
+      // No TUN inbound when TunEnabled=false
+      expect(cfg.inbounds.some((i: { type: string }) => i.type === 'tun')).toBe(false);
+      expect(cfg.inbounds.some((i: { type: string }) => i.type === 'mixed')).toBe(true);
+
+      // remote-dns always included even when ForeignDomains is empty
+      expect(cfg.dns.servers.some((s: { tag: string }) => s.tag === 'remote-dns')).toBe(true);
+      expect(cfg.dns.rules.some((r: { clash_mode?: string; server?: string }) => r.clash_mode === 'Foreign' && r.server === 'remote-dns')).toBe(true);
+      expect(cfg.dns.rules.some((r: { clash_mode?: string; server?: string }) => r.clash_mode === 'Domestic' && r.server === 'china-dns')).toBe(true);
+
+      // Private IP rule precedes Domestic & Foreign clash_mode rules
+      const rules = cfg.route.rules as Array<{ ip_is_private?: boolean; clash_mode?: string; outbound?: string }>;
+      const privIdx = rules.findIndex((r) => r.ip_is_private === true);
+      const foreignIdx = rules.findIndex((r) => r.clash_mode === 'Foreign');
+      const domesticIdx = rules.findIndex((r) => r.clash_mode === 'Domestic');
+      expect(privIdx).toBeGreaterThanOrEqual(0);
+      expect(privIdx).toBeLessThan(foreignIdx);
+      expect(privIdx).toBeLessThan(domesticIdx);
+      expect(rules[foreignIdx].outbound).toBe('sakura');
+      expect(cfg.route.final).toBe('direct');
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('validates Domestic mode requirement and unlocks non-elevated service control when TUN is disabled', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-tunoff-test-'));
+    try {
+      writeJsonAtomic(path.join(tempRoot, 'config', 'settings.json'), {
+        PublicPort: 58795,
+        MixedPort: 52558,
+        ControllerPort: 52548,
+        DnsPort: 52559,
+        TunName: 'kiri-shadow-tun',
+        TunEnabled: true,
+        DomesticUpstream: {},
+      });
+
+      const domesticFail = await setKiriProxyMode(tempRoot, 'Domestic');
+      expect(domesticFail.ok).toBe(false);
+
+      const foreignOk = await setKiriProxyMode(tempRoot, 'Foreign');
+      expect(foreignOk.ok).toBe(true);
+      expect(fs.readFileSync(path.join(tempRoot, 'state', 'proxy-mode.txt'), 'utf-8').trim()).toBe('Foreign');
+
+      const tunOff = await setKiriTunEnabled(tempRoot, false);
+      expect(tunOff.ok).toBe(true);
+
+      const snap = await collectDashboardSnapshot(tempRoot, false);
+      expect(snap.network.tunEnabled).toBe(false);
+      expect(snap.canControlService).toBe(true);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});

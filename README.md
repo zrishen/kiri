@@ -1,127 +1,105 @@
-# local-gateway
+# Kiri (雾径)
 
 简体中文 | [English](README.en.md)
 
-local-gateway 是一个在本机运行的 Windows 网络入口，用来统一管理日常上网和代理分流。
+**Kiri（雾径）** 是一个在本机运行的 Windows 桌面代理网关与透明 TUN 分流控制台（Electron + TypeScript + 内置 `sing-box`），开箱即用，无外部 Python / .NET 运行时依赖。
 
-## 有什么用
+## 核心能力
 
-- 网关 TUN `tun` 接管系统 IP 流量，所有应用走同一套规则。
-- `DirectDomains` 名单直连物理网卡。
-- `ForeignDomains` 名单走 Sakura 国外节点。
-- 其余域名走 `DomesticUpstream` 国内 VPS 兜底。
-- 自动选择可用线路，节点异常时切换。
-- 私有地址和局域网地址始终直连。
-- 8799 只提供本地 HTTP/SOCKS 代理，不提供 AI 接口。
+- **双入口独立开关（TUN + 系统代理）**：
+  - **TUN 模式**：网关 TUN `tun` 全机透明接管（浏览器、终端、AI 工具、游戏统一分流）；配合后台服务模式可一次授权长期免 UAC。
+  - **系统代理**：免管理员接管浏览器等系统代理应用（`127.0.0.1:8799`）；关闭 TUN 后普通权限即可直接启动本地代理，停止服务自动清理 Kiri 自有系统代理，不误伤其他代理软件。
+- **四模式毫秒热切换**：支持 **规则**（三路分流：`DirectDomains` 直连、`ForeignDomains` 国外节点、其余走 `DomesticUpstream` 兜底）、**直连**、**国内代理**、**国外代理**，同步切换 DNS 且私有/局域网地址始终直连。
+- **私有/局域网始终直连**：`ip_is_private`、`lan`、`local`、`arpa` 永不绕路。
+- **单端口本地代理**：`127.0.0.1:8799` 同时支持 HTTP、HTTPS `CONNECT`、SOCKS5 转发以及 `/__health`、`/` `/__status` 状态查询。
+- **轻量分离守护**：通过 `Kiri.exe` 内置 Node 运行时（`ELECTRON_RUN_AS_NODE=1` / `--supervisor`）驱动后台常驻守护进程与独立 `8799` 网关工作进程，保留「仅重启网关（不中断 TUN）」与「完整重启服务（含 TUN）」的分离控制。
+- **内置 sing-box**：打包产物内置 `bin/sing-box.exe`，支持解压目录版与单文件便携版 `Kiri.exe`。
 
-项目只在本机运行，不提供公共代理或公共 API。
+项目仅供本机使用，不提供公共代理或公共 API。
 
 ## 项目结构
 
 ```text
-config/      公共默认值、本机常驻配置和生成的 sing-box 配置（见 config/README.md）
-scripts/     全部 PowerShell、CMD、BAT 文件
-gateway/     Python 网关和路由逻辑
-gui/         WPF 桌面控制台源码
-bin/         sing-box 可执行文件和来源信息
-docs/        架构、流量路径、维护和验证文档
-tests/       单元测试
-tools/       本地维护工具
-state/       订阅、节点凭据和运行时状态
-logs/        服务和 sing-box 日志
-work/        本地工作与回滚材料，不提交
+src/
+  main/        Electron 主进程与预加载脚本（IPC、托盘、提权、--snapshot/--supervisor）
+  core/        网关服务、守护进程、订阅解析、入口探测、测速选线与配置生成
+  renderer/    React 19 四页控制台界面（概览、节点、订阅、规则）
+  shared/      共享类型、域名校验与日志脱敏
+tools/         图标生成（build-icon.mjs）与核心下载校验（install-core.mjs）
+assets/        生成的应用图标（kiri.png / kiri.ico）
+bin/           sing-box 可执行文件与 SHA-256 来源清单（source.json）
+config/        公共默认值（settings.json）、本机覆盖（settings.local.json）与生成配置（config.json）
+tests/         Vitest 单元测试
+docs/          架构、流量路径、桌面控制台、维护与验证文档
+state/         订阅解析结果、节点凭据、入口历史与运行状态（不提交）
+logs/          服务、网关与 sing-box 日志（不提交）
+work/          打包产物（work/release/）、回滚备份与临时文件（不提交）
 ```
 
-`gateway/` 的模块地图见 [`gateway/README.md`](gateway/README.md)。日常只需要编辑 `config/settings.local.json`；`config/settings.json` 是公共默认值，`config/config.json` 是生成物，说明见 [`config/README.md`](config/README.md)。
+日常仅需通过控制台或手动编辑 `config/settings.local.json`；配置层次见 [`config/README.md`](config/README.md)。
 
-日常入口都在 `scripts/` 下，例如 `.\scripts\Start.bat`、`.\scripts\Status.bat` 和 `.\scripts\Stop.bat`。
+## 开发与打包
 
-## 使用前准备
+### 环境准备
 
-- Windows 10/11 x64。
-- PowerShell 5.1 或 PowerShell 7。
-- Python 3.14。
-- 管理员权限。
-- 一个兼容的 Trojan 订阅地址。SakuraCat 应用不是运行依赖。
+- Windows 10/11 x64
+- Node.js 20+（仅源码开发与打包需要；打包后的 `Kiri.exe` 独立运行，无需安装 Node/Python）
+- 启用 TUN 与开机自启时需要管理员权限
 
-## 开始使用
-
-在管理员 PowerShell 中进入项目目录，先完成安装：
+### 常用命令
 
 ```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-.\scripts\Initialize-Project.ps1
-.\scripts\Install-Core.ps1
+# 安装依赖并下载/校验 sing-box 核心
+npm install
+npm run install:core
+
+# 构建图标、主进程与前端资源
+npm run build
+
+# 运行全套单元测试
+npm test
+
+# 开发态启动桌面控制台
+npm start
+
+# 打包解压目录版（输出至 work/release/win-unpacked/Kiri.exe）
+npm run pack:dir
+
+# 打包单文件便携版（输出至 work/release/Kiri.exe）
+npm run pack:exe
 ```
 
-导入订阅并启动：
+## 桌面控制台使用
 
-```powershell
-.\scripts\Import-SakuraSubscription.ps1 -Url <subscription-url>
-.\scripts\Start.bat
-```
+启动 `Kiri.exe` 后提供四个页面：
 
-订阅地址会写入 `config/settings.local.json` 的 `SubscriptionUrl`。启动前请在该文件配置 `DirectDomains`、`ForeignDomains` 和 `DomesticUpstream`，并关闭其他 VPN/代理软件的 TUN 和 Windows 系统代理。启动后查看状态：
+1. **概览**：服务与端口状态、TUN 冲突检测、一键启动/停止/重启服务/仅重启网关、**四段式代理模式热切换**（规则 / 直连 / 国内代理 / 国外代理）、**TUN 模式**与**系统代理**独立开关、后台服务模式（`KiriHelper`）与开机自启（`KiriService`）。
+2. **节点**：按地区筛选与关键词搜索、单节点或筛选列表只读延迟测试（经控制器 `/proxies/{tag}/delay`，不切换节点）、点击行手动固定节点、自动选择（地区池 / 全部节点，可选应用前扫描）。
+3. **订阅**：按卡片展示订阅名称（来自 `Content-Disposition`，缺失时显示「主订阅」）、节点数、更新时间与流量进度（来自 `Subscription-Userinfo`），支持强制刷新与导入新订阅 URL；界面和日志均不暴露订阅地址。
+4. **规则**：编辑 `DirectDomains` 与 `ForeignDomains` 名单，支持「仅保存」与「保存并应用（完整重启含 TUN）」。
 
-```powershell
-.\scripts\Status.bat
-```
+### 权限与 CLI 参数
 
-状态正常即可开始使用。需要停止时运行 `.\scripts\Stop.bat`。
-
-## 日常操作
-
-| 操作 | 命令 |
-|---|---|
-| 启动 | `.\scripts\Start.bat` |
-| 停止 | `.\scripts\Stop.bat` |
-| 查看状态 | `.\scripts\Status.bat` |
-| 关闭代理（全部直连） | `.\scripts\Disable-Proxy.bat` |
-| 恢复代理 | `.\scripts\Enable-Proxy.bat` |
-| 开启自启 | `.\scripts\Install-Autostart.ps1` |
-| 取消自启 | `.\scripts\Disable-Autostart.ps1` |
-| 查看可选节点 | `.\scripts\Select-SakuraNode.bat -List` |
-| 手动固定节点（保持原名） | `.\scripts\Select-SakuraNode.bat -Node <节点标签>` |
-| 自动选择（地区/全部） | `.\scripts\Select-SakuraNode.bat -Mode Auto -Scope regions` 或 `-Scope all` |
-| 查看可选地区 | `.\scripts\Switch-SakuraRegion.ps1 -List` |
-| 切换地区（自动模式） | `.\scripts\Switch-SakuraRegion.ps1 -Region <地区名>` |
-| 桌面控制台 | `.\scripts\Build-Gui.ps1` 构建后运行 `work\gui\publish\LocalGateway.Gui.exe` |
-
-如果连接异常，先运行 `.\scripts\Status.bat` 查看当前状态，再参考[维护与诊断](docs/MAINTENANCE.md)。
-
-## 桌面控制台（可选）
-
-`gui/` 下是一个 WPF 桌面控制台，把日常开关集中到一个 exe。它只调用现有 `scripts\*.ps1` 并读取 `state\*.json`，不复制业务逻辑，bat 入口保持可用。
-
-构建：
-
-```powershell
-.\scripts\Build-Gui.ps1
-```
-
-产物在 `work\gui\publish\LocalGateway.Gui.exe`，默认依赖 .NET 8 Desktop Runtime（本机安装 SDK 时已包含）。需要单文件自带运行时可用 `.\scripts\Build-Gui.ps1 -SelfContained`，首次构建需要能访问 NuGet 或完整的本地包缓存。
-
-- 首次启动若未以管理员运行，窗口顶部会提示，且启动/停止服务、完整重启、自启和规则「保存并应用」按钮置灰。代理切换、节点切换与筛选、订阅刷新和只重启网关可以直接使用；点击“以管理员身份重启”并在 UAC 中允许后，置灰按钮恢复可用。
-- 节点页的地区下拉只筛选下方表格，默认「全部地区」；搜索和地区筛选叠加。「测试」只测试筛选后展示的节点，控制台启动时会自动测试一次。点击节点行即切换节点，延迟测试不会切换节点。表格上方固定显示当前节点。
-- 订阅页按块显示已导入订阅的名称（取自订阅响应 `Content-Disposition`，缺失时为「主订阅」）和已用/总量流量（服务商返回 `Subscription-Userinfo` 时），订阅地址本身不会显示。
-- 规则页可以编辑 `DirectDomains` 和 `ForeignDomains`。「仅保存」只写入 `config/settings.local.json`，保留订阅地址等其他配置；「保存并应用」会随后完整重启服务（含 TUN），让规则直接生效，并短暂中断现有连接。
-- exe 可以放在任意位置；无法自动定位项目根时会要求选择包含 `scripts\` 和 `config\` 的目录。
-- 开发验证可指定影子目录：`LocalGateway.Gui.exe --root C:\path\to\shadow`；`--snapshot <文件>` 只读导出状态，不执行任何变更脚本；`--instance <名称>` 可与日常控制台并存。
-- 桌面控制台不会把订阅地址、Authorization 或请求内容写入日志。
+- 默认以普通权限（`asInvoker`）启动；代理模式切换、节点选择、延迟测试、订阅导入/刷新、仅保存规则与仅重启网关均可直接使用。
+- **后台服务模式（推荐，类似 SakuraCat / Clash Verge）**：首次点击顶部「安装后台服务」完成一次 UAC 授权，注册并启动常驻 `KiriHelper` 后台服务（通过受令牌保护的本机 Windows Named Pipe 通信）；此后普通权限打开 `Kiri.exe` 即可直接启停 TUN、完整重启、开关开机自启与应用规则，不再弹 UAC。也可按需在概览页一键卸载后台服务，或选择单次「管理员重启」。
+- 命令行参数：
+  - `--root <目录>`：指定独立数据根目录（用于影子验证或多配置隔离）。
+  - `--snapshot <文件>`：无界面只读导出当前状态 JSON 后立即退出，不弹窗、不执行任何变更。
+  - `--instance <名称>`：使用独立 `userData` 以便与日常实例并存。
+  - `--helper`：以无窗口后台特权服务模式运行（供 `KiriHelper` 计划任务使用）。
+  - `--supervisor`：以无界面守护进程模式运行（供便携单文件版后台与开机自启使用）。
 
 ## 注意事项
 
-- 首次安装和启用 TUN 需要管理员权限。
-- 项目不接管系统代理；请关闭 Windows 系统代理和其他 VPN/代理软件的 TUN 模式。
-- 项目仅供本机使用，不要把入口暴露到公网。
-- 不要公开订阅链接、API Key、配置或日志。
+- 启用 TUN 前请关闭 Windows 系统代理与其他代理软件的 TUN 模式（检测到 `Meta`、`tun0` 等冲突 TUN 时，服务会安全拒绝启动并进入 `blocked` 状态）。
+- 不要将 `config/settings.local.json`、`state/`、`logs/` 或订阅地址、Token、控制口令提交到仓库或公开分享。
 
 ## 更多文档
 
 - [架构与组件](docs/ARCHITECTURE.md)
 - [普通应用流量路径](docs/PACKET-FLOW.md)
-- [维护、诊断与恢复](docs/MAINTENANCE.md)
 - [桌面控制台](docs/GUI.md)
+- [维护、诊断与恢复](docs/MAINTENANCE.md)
 - [验证范围](docs/VERIFICATION.md)
 
 ## License
@@ -130,5 +108,5 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 ### 第三方声明
 
-- **sing-box**：GPL-3.0-or-later。项目不把二进制提交进 Git；`scripts/Install-Core.ps1` 按 `bin/source.json` 下载并校验 SHA-256。
-- **SakuraCat**：不随项目分发；只导入用户自己的 Trojan 订阅，运行时不依赖 SakuraCat 应用。
+- **sing-box**：GPL-3.0-or-later。源码仓库不提交二进制，由 `tools/install-core.mjs` 按 `bin/source.json` 下载并校验 SHA-256，打包时随 `extraResources` 一起打入发布产物。
+- **SakuraCat**：不随项目分发；仅导入用户提供的兼容 Trojan 订阅，运行时不依赖 SakuraCat 应用。
