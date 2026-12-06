@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bgGrad" x1="0.08" y1="0" x2="0.92" y2="1">
+      <stop offset="0%" stop-color="#F1786F"/>
+      <stop offset="52%" stop-color="#F59A82"/>
+      <stop offset="100%" stop-color="#F9C39B"/>
+    </linearGradient>
+    <linearGradient id="cloudGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#FFF2E8" stop-opacity="0.62"/>
+    </linearGradient>
+    <clipPath id="squircleClip">
+      <rect x="44" y="44" width="936" height="936" rx="224"/>
+    </clipPath>
+  </defs>
+
+  <!-- Clean flat Japanese pastel coral-apricot squircle -->
+  <g clip-path="url(#squircleClip)">
+    <rect x="44" y="44" width="936" height="936" rx="224" fill="url(#bgGrad)"/>
+
+    <!-- Soft edge-to-edge morning mist layer -->
+    <path d="M 44 736 Q 280 676 512 722 T 980 688 L 980 980 L 44 980 Z" fill="#FFFFFF" opacity="0.14"/>
+    <path d="M 44 824 Q 320 778 560 818 T 980 792 L 980 980 L 44 980 Z" fill="#FFFFFF" opacity="0.10"/>
+
+    <!-- Minimalist crisp single-path mist cloud (no internal seams) -->
+    <path d="M 684 390
+             C 658 390 638 370 638 346
+             C 638 325 653 308 672 303
+             C 679 276 704 256 734 256
+             C 766 256 792 279 797 310
+             C 818 313 834 331 834 352
+             C 834 373 817 390 795 390
+             Z" fill="url(#cloudGrad)"/>
+    <circle cx="614" cy="392" r="13" fill="#FFFFFF" opacity="0.65"/>
+
+    <!-- Minimalist flat sitting fox -->
+    <g>
+      <!-- Graceful fluffy tail -->
+      <path d="M 552 752
+               C 696 764 812 678 818 552
+               C 822 478 784 426 734 416
+               C 708 411 686 436 672 470
+               C 644 542 606 604 532 630
+               Z" fill="#FFFDFB"/>
+      <path d="M 738 428
+               C 776 444 800 488 796 546
+               C 790 614 736 668 664 680
+               C 718 634 742 568 742 496
+               C 742 468 740 446 738 428 Z" fill="#FFE6D8" opacity="0.72"/>
+
+      <!-- Pointed ears with warm peach inner triangles -->
+      <path d="M 278 442 L 266 254 C 265 232 290 220 308 234 L 424 330 Z" fill="#FFFDFB"/>
+      <path d="M 480 330 L 574 240 C 591 224 618 236 616 260 L 598 446 Z" fill="#FFFDFB"/>
+      <path d="M 301 404 L 295 292 C 294 280 307 274 316 282 L 385 344 Z" fill="#F9BEAC"/>
+      <path d="M 509 344 L 568 286 C 577 278 591 284 590 296 L 579 406 Z" fill="#F9BEAC"/>
+
+      <!-- Smooth rounded body -->
+      <path d="M 326 550
+               C 292 612 292 694 330 742
+               C 354 772 400 778 468 778
+               L 556 778
+               C 608 778 634 738 628 680
+               C 622 620 584 568 534 544
+               Z" fill="#FFFDFB"/>
+
+      <!-- Soft cream chest accent -->
+      <path d="M 382 620 C 414 646 474 646 506 620 C 490 676 468 708 444 708 C 420 708 398 676 382 620 Z" fill="#FFF1E8"/>
+
+      <!-- Subtle seated paw separation line -->
+      <path d="M 444 708 L 444 776" stroke="#F7D7C8" stroke-width="10" stroke-linecap="round" opacity="0.75"/>
+
+      <!-- Adorable head with soft cheek tufts -->
+      <path d="M 244 456
+               C 244 366 326 310 434 310
+               C 542 310 622 366 622 456
+               C 622 496 604 526 628 538
+               C 596 566 566 574 532 586
+               C 498 598 468 606 434 606
+               C 400 606 370 598 336 586
+               C 302 574 272 566 240 538
+               C 264 526 244 496 244 456 Z" fill="#FFFDFB"/>
+
+      <!-- Warm blush cheeks -->
+      <ellipse cx="320" cy="512" rx="34" ry="19" fill="#F8AFA3" opacity="0.52"/>
+      <ellipse cx="548" cy="512" rx="34" ry="19" fill="#F8AFA3" opacity="0.52"/>
+
+      <!-- Happy curved smiling eyes -->
+      <path d="M 332 468 Q 362 434 392 468" fill="none" stroke="#DF645B" stroke-width="22" stroke-linecap="round"/>
+      <path d="M 476 468 Q 506 434 536 468" fill="none" stroke="#DF645B" stroke-width="22" stroke-linecap="round"/>
+
+      <!-- Cute rounded nose -->
+      <path d="M 413 506 Q 434 496 455 506 Q 445 530 434 530 Q 423 530 413 506 Z" fill="#DF645B"/>
+    </g>
+  </g>
+</svg>
