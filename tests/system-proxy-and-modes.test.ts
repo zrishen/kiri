@@ -229,11 +229,32 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         region_groups: {},
         active_region: '美国',
       });
+      // Plant a stale runtime IP cache and confirm config-generator ignores it
+      writeJsonAtomic(path.join(tempRoot, 'state', 'sakura-outbounds.runtime.json'), {
+        version: 2,
+        updated_at: '2020-01-01T00:00:00Z',
+        count: 1,
+        entries: 1,
+        outbounds: [
+          {
+            type: 'trojan',
+            tag: 'sakura-000',
+            server: '198.51.100.99',
+            server_port: 443,
+            password: 'stale',
+            tls: { enabled: true, server_name: 'stale.test', insecure: false },
+          },
+          { type: 'selector', tag: 'sakura', outbounds: ['sakura-000'], default: 'sakura-000' },
+        ],
+        names: { 'sakura-000': 'Stale Node' },
+        regions: [],
+        region_groups: {},
+        active_region: '美国',
+      });
 
       const gen = await generateSingBoxConfig(tempRoot, {
         skipSingBoxCheck: true,
         skipAdapterCheck: true,
-        skipEndpointRefresh: true,
         directDnsOverride: '192.168.1.1',
       });
       const cfg = JSON.parse(fs.readFileSync(gen.configPath, 'utf-8'));
@@ -243,8 +264,9 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
       expect(cfg.dns.final).toBe('remote-dns');
       expect(cfg.route.default_domain_resolver).toEqual({ server: 'china-dns' });
 
-      // Trojan outbound must resolve its server hostname via china-dns (no circular remote-dns)
+      // Trojan outbound must keep fresh domain (ignoring stale runtime IP cache) and use china-dns
       const trojan = cfg.outbounds.find((o: { tag?: string }) => o.tag === 'sakura-000');
+      expect(trojan.server).toBe('node.example.net');
       expect(trojan.domain_resolver).toEqual({ server: 'china-dns' });
 
       // All 3 domain whitelists present in route rules & DNS rules

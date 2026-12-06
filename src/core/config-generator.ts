@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { readJsonSafe, readTextSafe, stableStringify, writeJsonAtomic, writeTextAtomic } from './atomic-fs';
-import { refreshAndRenderEndpoints } from './endpoint-catalog';
 import { getAdapterDnsServers, isPhysicalAdapterUp } from './network';
 import { loadSettings, resolveSingBoxBinary } from './settings';
 import { OutboundsPayload } from './subscription';
@@ -175,37 +174,12 @@ export async function generateSingBoxConfig(
     sourceUpstream?.outbounds?.some((o) => (o as { tag?: string }).tag === 'sakura'),
   );
   if (!sourceUpstream || !Array.isArray(sourceUpstream.outbounds) || sourceUpstream.outbounds.length < 2 || !hasSakuraGroup) {
-    throw new Error('尚未导入可用的节点订阅，请先在「订阅」页导入订阅地址。');
+    throw new Error('尚未导入可用的节点订阅，请先在「线路配置」页导入订阅地址。');
   }
 
-  const runtimeFile = path.join(root, 'state', 'sakura-outbounds.runtime.json');
-  let renderedUpstream: OutboundsPayload | null = null;
-
-  if (!options.skipEndpointRefresh) {
-    try {
-      renderedUpstream = await refreshAndRenderEndpoints(root, settings);
-    } catch {
-      renderedUpstream = null;
-    }
-  }
-
-  if (!renderedUpstream) {
-    const cachedRuntime = readJsonSafe<OutboundsPayload | null>(runtimeFile, null);
-    if (
-      cachedRuntime &&
-      Array.isArray(cachedRuntime.outbounds) &&
-      cachedRuntime.outbounds.length >= 2 &&
-      cachedRuntime.outbounds.some((o) => (o as { tag?: string }).tag === 'sakura')
-    ) {
-      renderedUpstream = cachedRuntime;
-    } else if (options.skipEndpointRefresh) {
-      renderedUpstream = sourceUpstream;
-    }
-  }
-
-  if (!renderedUpstream) {
-    throw new Error('节点入口探测失败且无可用缓存运行时配置。');
-  }
+  // Always use fresh subscription domain outbounds resolved live via china-dns
+  // instead of freezing historical IPs in sakura-outbounds.runtime.json.
+  const renderedUpstream: OutboundsPayload = sourceUpstream;
 
   for (const rawOutbound of renderedUpstream.outbounds) {
     const copy = structuredClone(rawOutbound) as Record<string, unknown>;
