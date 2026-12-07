@@ -1280,7 +1280,15 @@ export async function saveAndApplyKiriRules(
   }
   const saved = saveKiriRules(root, directDomains, foreignDomains, domesticUpstream, domesticDomains, defaultRoute);
   if (!saved.ok) return saved;
-  return restartKiriService(root);
+  const status = readJsonSafe<{ Phase?: string }>(path.join(root, 'state', 'status.json'), {});
+  const serviceActive =
+    (Boolean(status.Phase) && status.Phase !== 'stopped') ||
+    (await probeTcpPort('127.0.0.1', settings.PublicPort, 300));
+  if (!serviceActive) {
+    return { ok: true, message: '规则已保存，服务启动后生效。' };
+  }
+  writeTextAtomic(path.join(root, 'state', 'core-reload.request'), 'reload\n');
+  return { ok: true, message: '规则已应用。' };
 }
 
 function getEphemeralLoopbackPort(): Promise<number> {

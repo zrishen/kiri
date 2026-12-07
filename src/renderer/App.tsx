@@ -142,7 +142,6 @@ export function App() {
   const [statusIsError, setStatusIsError] = useState(false);
   const [statusVisible, setStatusVisible] = useState(false);
   const statusTimerRef = useRef<number | null>(null);
-  const busyToastTimerRef = useRef<number | null>(null);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
 
   // Nodes page state
@@ -152,6 +151,9 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [pendingTag, setPendingTag] = useState<string | null>(null);
   const [optimisticProxyMode, setOptimisticProxyMode] = useState<ProxyMode | null>(null);
+  const [optimisticSystemProxy, setOptimisticSystemProxy] = useState<boolean | null>(null);
+  const [optimisticTun, setOptimisticTun] = useState<boolean | null>(null);
+  const [tunSwitching, setTunSwitching] = useState(false);
   const [delays, setDelays] = useState<Record<string, NodeDelayResult>>({});
   const [testingNodes, setTestingNodes] = useState(false);
   const cancelTestRef = useRef(false);
@@ -176,7 +178,8 @@ export function App() {
   const editorsInitializedRef = useRef(false);
 
   const isBusy = busyAction !== null;
-  const tunEnabled = Boolean(snap?.network.tunEnabled);
+  const tunEnabled = optimisticTun ?? Boolean(snap?.network.tunEnabled);
+  const systemProxyOn = optimisticSystemProxy ?? Boolean(snap?.systemProxy.ownedByKiri);
   const canOperate = !isBusy;
   const isServiceRunning = Boolean(snap?.service.phase === 'running' && snap?.ports.publicOpen);
   const currentProxyMode = optimisticProxyMode ?? normalizeUiProxyMode(snap?.mode.proxy);
@@ -189,10 +192,6 @@ export function App() {
   const isDomesticDirty = domesticText !== savedDomesticText;
 
   const showTransientStatus = useCallback((message: string, isError: boolean) => {
-    if (busyToastTimerRef.current !== null) {
-      window.clearTimeout(busyToastTimerRef.current);
-      busyToastTimerRef.current = null;
-    }
     setStatusIsError(isError);
     setStatusMessage(message);
     setStatusVisible(true);
@@ -266,34 +265,44 @@ export function App() {
       actionEpochRef.current += 1;
       activeActionRef.current = true;
       setBusyAction(label);
-      if (busyToastTimerRef.current !== null) {
-        window.clearTimeout(busyToastTimerRef.current);
-      }
-      // Only show loading toast if the operation actually takes > 240ms
-      busyToastTimerRef.current = window.setTimeout(() => {
-        busyToastTimerRef.current = null;
-        if (activeActionRef.current) {
-          setStatusIsError(false);
-          setStatusMessage(`${label}…`);
-          setStatusVisible(true);
-        }
-      }, 240);
       try {
         const res = await fn();
-        showTransientStatus(res.message, !res.ok);
+        if (!res.ok) {
+          showTransientStatus(res.message, true);
+        }
         return res;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         showTransientStatus(`${label}失败：${msg}`, true);
         return { ok: false, message: msg };
       } finally {
-        if (busyToastTimerRef.current !== null) {
-          window.clearTimeout(busyToastTimerRef.current);
-          busyToastTimerRef.current = null;
-        }
         activeActionRef.current = false;
         setBusyAction(null);
-        await refresh(true);
+        window.setTimeout(() => {
+          void refresh(true);
+        }, 150);
+      }
+    },
+    [refresh, showTransientStatus],
+  );
+
+  const runActionFast = useCallback(
+    async (fn: () => Promise<ActionResponse>) => {
+      actionEpochRef.current += 1;
+      try {
+        const res = await fn();
+        if (!res.ok) {
+          showTransientStatus(res.message, true);
+        }
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showTransientStatus(msg, true);
+        return { ok: false, message: msg };
+      } finally {
+        window.setTimeout(() => {
+          void refresh(false);
+        }, 350);
       }
     },
     [refresh, showTransientStatus],
@@ -424,7 +433,7 @@ export function App() {
     setPendingTag(tag);
     setNodeMode('manual');
     try {
-      await runAction('切换节点', () => window.kiri.selectNode(tag));
+      await runActionFast(() => window.kiri.selectNode(tag));
     } finally {
       setPendingTag(null);
     }
@@ -434,9 +443,7 @@ export function App() {
     if (!canOperate) return;
     setNodeMode('auto');
     setAutoScope(scope);
-    void runAction(scanNow ? '优选节点' : '切换自动选线', () =>
-      window.kiri.applyAutoSelection(scope, scanNow),
-    );
+    void runActionFast(() => window.kiri.applyAutoSelection(scope, scanNow));
   };
 
   const handleSwitchToManual = () => {
@@ -445,7 +452,7 @@ export function App() {
     const target = activeNodeTag || snap?.catalog.nodes[0]?.tag;
     if (target) {
       setPendingTag(target);
-      void runAction('固定当前节点', () => window.kiri.selectNode(target)).finally(() => {
+      void runActionFast(() => window.kiri.selectNode(target)).finally(() => {
         setPendingTag(null);
       });
     }
@@ -469,7 +476,7 @@ export function App() {
     }
   };
 
-  const handleSaveRules = async (applyAfter: boolean, overrideDefaultRoute?: DefaultRoute) => {
+  const persistRules = useCallback(async () => {
     const directRes = parseDomainLines(directText, '直连白名单');
     if (!directRes.ok) {
       showTransientStatus(directRes.error || '直连白名单格式无效', true);
@@ -485,24 +492,14 @@ export function App() {
       showTransientStatus(foreignRes.error || '国外代理白名单格式无效', true);
       return;
     }
-
-    const nextDefault = overrideDefaultRoute ?? defaultRoute;
-    const res = await runAction(applyAfter ? '保存并应用分流规则' : '保存分流规则', () =>
-      applyAfter
-        ? window.kiri.saveAndApplyRules(
-            directRes.domains,
-            foreignRes.domains,
-            undefined,
-            domesticRes.domains,
-            nextDefault,
-          )
-        : window.kiri.saveRules(
-            directRes.domains,
-            foreignRes.domains,
-            undefined,
-            domesticRes.domains,
-            nextDefault,
-          ),
+    const res = await runActionFast(() =>
+      window.kiri.saveAndApplyRules(
+        directRes.domains,
+        foreignRes.domains,
+        undefined,
+        domesticRes.domains,
+        defaultRoute,
+      ),
     );
     if (res.ok) {
       const normD = directRes.domains.join('\n');
@@ -511,21 +508,32 @@ export function App() {
       setDirectText(normD);
       setDomesticDomainsText(normDm);
       setForeignText(normF);
-      setDefaultRoute(nextDefault);
       setSavedDirectText(normD);
       setSavedDomesticDomainsText(normDm);
       setSavedForeignText(normF);
-      setSavedDefaultRoute(nextDefault);
+      setSavedDefaultRoute(defaultRoute);
     }
-  };
+  }, [
+    directText,
+    domesticDomainsText,
+    foreignText,
+    defaultRoute,
+    runActionFast,
+    showTransientStatus,
+  ]);
+
+  useEffect(() => {
+    if (!editorsInitializedRef.current || !isRulesDirty) return;
+    const timer = window.setTimeout(() => {
+      void persistRules();
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [directText, domesticDomainsText, foreignText, defaultRoute, isRulesDirty, persistRules]);
 
   const handleSelectDefaultRoute = (nextRoute: DefaultRoute) => {
     if (!canOperate || nextRoute === defaultRoute) return;
     if (nextRoute === 'domestic' && !snap?.mode.domesticConfigured) return;
     setDefaultRoute(nextRoute);
-    if (!isRuleTextsDirty) {
-      void handleSaveRules(isServiceRunning, nextRoute);
-    }
   };
 
   const handleSaveDomestic = async (applyAfter: boolean) => {
@@ -680,6 +688,10 @@ export function App() {
           </div>
         </header>
 
+        {showToast && statusMessage && (
+          <div className={`inline-notice ${statusIsError ? 'error' : ''}`}>{statusMessage}</div>
+        )}
+
         <div className={`content-wrap ${tab === 'nodes' || tab === 'rules' ? 'no-scroll' : ''}`}>
           {tab === 'overview' && (
             <div className="overview-stack">
@@ -791,7 +803,9 @@ export function App() {
                       title={tip}
                       onClick={() => {
                         setOptimisticProxyMode(modeKey);
-                        void runAction(`切换${label}`, () => window.kiri.setProxyMode(modeKey));
+                        void runActionFast(() => window.kiri.setProxyMode(modeKey)).then((res) => {
+                          if (!res.ok) setOptimisticProxyMode(null);
+                        });
                       }}
                     >
                       <div className="mode-card-top">
@@ -825,14 +839,14 @@ export function App() {
                     <div>
                       <div className="switch-title">
                         <span>系统代理</span>
-                        {snap?.systemProxy.ownedByKiri && <span className="pill ok">已接管</span>}
-                        {snap?.systemProxy.enabled && !snap.systemProxy.ownedByKiri && (
+                        {systemProxyOn && <span className="pill ok">已接管</span>}
+                        {!systemProxyOn && snap?.systemProxy.enabled && (
                           <span className="pill warn">外部占用</span>
                         )}
                       </div>
                       <div className="switch-desc">
-                        {snap?.systemProxy.ownedByKiri
-                          ? `已接管 127.0.0.1:${snap.ports.publicPort}`
+                        {systemProxyOn
+                          ? `已接管 127.0.0.1:${snap?.ports.publicPort ?? 8799}`
                           : snap?.systemProxy.enabled
                             ? `当前为 ${snap.systemProxy.server || '其他代理'}`
                             : '接管浏览器等应用流量'}
@@ -841,20 +855,24 @@ export function App() {
                     <button
                       type="button"
                       role="switch"
-                      aria-checked={Boolean(snap?.systemProxy.ownedByKiri)}
-                      className={`toggle-switch ${snap?.systemProxy.ownedByKiri ? 'on' : ''}`}
+                      aria-checked={systemProxyOn}
+                      className={`toggle-switch ${systemProxyOn ? 'on' : ''}`}
                       disabled={!canOperate}
                       onClick={() => {
-                        const next = !Boolean(snap?.systemProxy.ownedByKiri);
+                        const next = !systemProxyOn;
+                        const apply = () => {
+                          setOptimisticSystemProxy(next);
+                          void runActionFast(() => window.kiri.setSystemProxy(next)).finally(() => {
+                            setOptimisticSystemProxy(null);
+                          });
+                        };
                         if (next && snap?.systemProxy.enabled && !snap.systemProxy.ownedByKiri) {
                           askConfirm(
                             `当前系统代理由其他软件设置为 ${snap.systemProxy.server || '未知地址'}，开启 Kiri 系统代理会覆盖它。继续？`,
-                            () => void runAction('开启系统代理', () => window.kiri.setSystemProxy(true)),
+                            apply,
                           );
                         } else {
-                          void runAction(next ? '开启系统代理' : '关闭系统代理', () =>
-                            window.kiri.setSystemProxy(next),
-                          );
+                          apply();
                         }
                       }}
                     >
@@ -872,7 +890,11 @@ export function App() {
                         )}
                       </div>
                       <div className="switch-desc">
-                        {tunEnabled ? '全机透明接管已开启' : '接管本机全部应用流量'}
+                        {tunSwitching
+                          ? '正在切换，稍候自动完成…'
+                          : tunEnabled
+                            ? '全机透明接管已开启'
+                            : '接管本机全部应用流量'}
                       </div>
                     </div>
                     <button
@@ -880,12 +902,18 @@ export function App() {
                       role="switch"
                       aria-checked={tunEnabled}
                       className={`toggle-switch ${tunEnabled ? 'on' : ''}`}
-                      disabled={!canOperate}
+                      disabled={!canOperate || tunSwitching}
                       onClick={() => {
                         const next = !tunEnabled;
-                        void runAction(next ? '开启 TUN 模式' : '关闭 TUN 模式', () =>
-                          window.kiri.setTunEnabled(next),
-                        );
+                        setOptimisticTun(next);
+                        setTunSwitching(true);
+                        void runActionFast(() => window.kiri.setTunEnabled(next)).finally(() => {
+                          setOptimisticTun(null);
+                          setTunSwitching(false);
+                          window.setTimeout(() => {
+                            void refresh(true);
+                          }, 200);
+                        });
                       }}
                     >
                       <span className="toggle-knob" />
@@ -940,14 +968,14 @@ export function App() {
                       <button
                         className="btn btn-secondary sm"
                         disabled={!canOperate}
-                        onClick={() => void runAction('启用开机自启', () => window.kiri.enableAutostart())}
+                        onClick={() => void runActionFast(() => window.kiri.enableAutostart())}
                       >
                         启用
                       </button>
                       <button
                         className="btn btn-danger sm"
                         disabled={!canOperate}
-                        onClick={() => void runAction('关闭开机自启', () => window.kiri.disableAutostart())}
+                        onClick={() => void runActionFast(() => window.kiri.disableAutostart())}
                       >
                         关闭
                       </button>
@@ -1388,53 +1416,9 @@ export function App() {
                 </div>
               </div>
 
-              <div className="bottom-bar-card">
-                <span style={{ fontSize: 12, color: isRulesDirty ? 'var(--amber)' : 'var(--text-muted)' }}>
-                  {isRulesDirty ? '有未保存修改' : '已保存'}
-                </span>
-                <div className="row-gap">
-                  <button
-                    className="btn btn-secondary"
-                    disabled={!canOperate || !isRulesDirty}
-                    onClick={() => {
-                      setDirectText(savedDirectText);
-                      setDomesticDomainsText(savedDomesticDomainsText);
-                      setForeignText(savedForeignText);
-                      setDefaultRoute(savedDefaultRoute);
-                    }}
-                  >
-                    撤销修改
-                  </button>
-                  <button
-                    className="btn btn-secondary"
-                    disabled={!canOperate || !isRulesDirty}
-                    onClick={() => void handleSaveRules(false)}
-                  >
-                    仅保存
-                  </button>
-                  <button
-                    className="btn btn-primary"
-                    disabled={!canOperate}
-                    onClick={() => void handleSaveRules(true)}
-                  >
-                    保存并应用
-                  </button>
-                </div>
-              </div>
             </div>
           )}
         </div>
-
-        {showToast && statusMessage && (
-          <div className={`toast-bar ${statusIsError ? 'error' : ''}`}>
-            {isBusy ? (
-              <span className="toast-spinner" aria-hidden="true" />
-            ) : (
-              <span className={`dot ${statusIsError ? 'danger' : 'ok'}`} aria-hidden="true" />
-            )}
-            <span>{statusMessage}</span>
-          </div>
-        )}
       </main>
 
       {confirmState && (

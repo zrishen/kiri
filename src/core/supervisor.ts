@@ -40,6 +40,17 @@ function sha256File(filePath: string): string {
   }
 }
 
+function waitForExit(proc: ChildProcess | null, timeoutMs: number): Promise<void> {
+  if (!proc || proc.exitCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs);
+    proc.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
 export async function runSupervisor(root: string): Promise<void> {
   ensureRootInitialized(root);
   const initialSettings = loadSettings(root, true);
@@ -53,6 +64,7 @@ export async function runSupervisor(root: string): Promise<void> {
   const lockPath = path.join(stateDir, 'supervisor.lock');
   const stopPath = path.join(stateDir, 'service.stop');
   const gatewayRestartPath = path.join(stateDir, 'gateway-restart.request');
+  const coreReloadPath = path.join(stateDir, 'core-reload.request');
   const runtimePath = path.join(stateDir, 'runtime.json');
   const statusPath = path.join(stateDir, 'status.json');
   const gatewayStatePath = path.join(stateDir, 'gateway.json');
@@ -69,7 +81,7 @@ export async function runSupervisor(root: string): Promise<void> {
   }
   writeJsonAtomic(lockPath, { pid: process.pid, startedAt: new Date().toISOString() });
 
-  for (const stale of [stopPath, gatewayRestartPath]) {
+  for (const stale of [stopPath, gatewayRestartPath, coreReloadPath]) {
     try {
       if (fs.existsSync(stale)) fs.unlinkSync(stale);
     } catch {
@@ -132,6 +144,22 @@ export async function runSupervisor(root: string): Promise<void> {
         ? Boolean(settings.PhysicalInterface) && isPhysicalAdapterUp(settings.PhysicalInterface)
         : true;
       const wantCore = tunEnabled ? physicalUp && otherTuns.length === 0 && isProcessElevated() : true;
+
+      // Reload core on request (rules changed) without restarting supervisor/gateway
+      if (fs.existsSync(coreReloadPath)) {
+        try {
+          fs.unlinkSync(coreReloadPath);
+        } catch {
+          // Ignore
+        }
+        if (coreProc) {
+          log(`Reloading sing-box core (PID ${coreProc.pid}) on request.`);
+          const proc = coreProc;
+          coreProc = stopChild(coreProc);
+          await waitForExit(proc, 4000);
+          coreRetryAt = 0;
+        }
+      }
 
       // Check core status
       if (coreProc && coreProc.exitCode !== null) {
