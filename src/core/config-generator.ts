@@ -6,6 +6,7 @@ import { readJsonSafe, readTextSafe, stableStringify, writeJsonAtomic, writeText
 import { getAdapterDnsServers, isPhysicalAdapterUp } from './network';
 import { loadSettings, resolveSingBoxBinary } from './settings';
 import { OutboundsPayload } from './subscription';
+import { loadRuntimeOutbounds, mergeRuntimeOutbounds } from './runtime-outbounds';
 import { DefaultRoute, ProxyMode } from '../shared/types';
 
 export function normalizeDefaultRoute(raw: unknown, hasDomestic: boolean): DefaultRoute {
@@ -104,11 +105,22 @@ export async function generateSingBoxConfig(
       detour: 'direct',
     });
   }
+  // Bootstrap resolver used only to resolve the DoH endpoint hostname.
   dnsServers.push({
     type: 'udp',
-    tag: 'china-dns',
+    tag: 'bootstrap',
     server: '223.5.5.5',
     server_port: 53,
+    detour: 'direct',
+  });
+  // Domestic/default resolution goes through Aliyun DoH instead of plain UDP.
+  dnsServers.push({
+    type: 'https',
+    tag: 'china-dns',
+    server: 'dns.alidns.com',
+    server_port: 443,
+    path: '/dns-query',
+    domain_resolver: 'bootstrap',
     detour: 'direct',
   });
   dnsServers.push({
@@ -207,6 +219,11 @@ export async function generateSingBoxConfig(
     outbounds.push(domestic);
   }
 
+  const runtimeOutbounds = loadRuntimeOutbounds(root);
+  const renderedOutbounds = runtimeOutbounds
+    ? mergeRuntimeOutbounds(outbounds, runtimeOutbounds)
+    : outbounds;
+
   const finalOutbound =
     effectiveDefaultRoute === 'foreign'
       ? 'sakura'
@@ -259,7 +276,7 @@ export async function generateSingBoxConfig(
       strategy: 'ipv4_only',
     },
     inbounds,
-    outbounds,
+    outbounds: renderedOutbounds,
     route: {
       auto_detect_interface: true,
       rules: routeRules,

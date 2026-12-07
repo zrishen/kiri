@@ -3,6 +3,7 @@ import { formatLocalIsoTimestamp, readJsonSafe, readTextSafe, writeJsonAtomic } 
 import { normalizeProxyMode } from './config-generator';
 import { ControllerClient } from './controller-client';
 import { loadSettings } from './settings';
+import { loadRuntimeOutbounds } from './runtime-outbounds';
 import { OutboundsPayload } from './subscription';
 import { GatewaySettings } from '../shared/types';
 
@@ -24,6 +25,7 @@ export class StatusMonitor {
       path.join(this.root, 'state', 'sakura-outbounds.json'),
       null,
     );
+    const runtime = loadRuntimeOutbounds(this.root);
     const selection = readJsonSafe<Record<string, unknown>>(
       path.join(this.root, 'state', 'sakura-selection.json'),
       {},
@@ -57,7 +59,12 @@ export class StatusMonitor {
             const groupProxy = await client.getProxy(now, 1500);
             activeNodeTag = groupProxy?.now || null;
           } else if (now) {
-            activeNodeTag = now;
+            const maybeGroup = await client.getProxy(now, 1500);
+            if (maybeGroup && Array.isArray(maybeGroup.all) && maybeGroup.all.length > 0) {
+              activeNodeTag = maybeGroup.now || null;
+            } else {
+              activeNodeTag = now;
+            }
           }
         }
       } catch {
@@ -87,6 +94,13 @@ export class StatusMonitor {
         activeRegionGroup = activeRegionGroup || match?.group || null;
       }
     }
+    if (!regionName && runtime && activeNodeTag) {
+      const runtimeNode = runtime.nodes.find((node) => node.tag === activeNodeTag);
+      if (runtimeNode) {
+        regionName = runtime.region;
+        activeRegionGroup = runtime.group;
+      }
+    }
     if (!regionName && typeof selection.region === 'string') {
       regionName = selection.region;
     }
@@ -109,7 +123,7 @@ export class StatusMonitor {
       mode,
       foreign: 'subscription',
       embedded_state: embeddedState,
-      nodes: Number(outbounds?.count ?? 0),
+      nodes: Number(outbounds?.count ?? 0) + (runtime?.nodes.length ?? 0),
       region: regionName,
       region_group: activeRegionGroup,
       node: finalNodeTag,

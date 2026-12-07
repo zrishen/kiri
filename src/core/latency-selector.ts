@@ -16,6 +16,7 @@ import {
   RoutePolicy,
 } from './route-policy';
 import { loadSettings } from './settings';
+import { loadRuntimeOutbounds } from './runtime-outbounds';
 import { OutboundsPayload } from './subscription';
 import { GatewaySettings } from '../shared/types';
 
@@ -423,6 +424,16 @@ export class LatencySelector {
       if (info.nodes.includes(tag)) {
         return { tag, name: data.names?.[tag] || tag, region, group: info.group };
       }
+    }
+    const runtime = loadRuntimeOutbounds(this.root);
+    const runtimeNode = runtime?.nodes.find((node) => node.tag === tag);
+    if (runtime && runtimeNode) {
+      return {
+        tag,
+        name: runtime.names[tag] || tag,
+        region: runtime.region,
+        group: runtime.group,
+      };
     }
     return null;
   }

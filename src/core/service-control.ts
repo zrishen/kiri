@@ -33,6 +33,7 @@ import {
 } from './service-helper';
 import { loadSettings, resolveSingBoxBinary, updateLocalSettings } from './settings';
 import { importSubscriptionUrl, OutboundsPayload, updateSubscription } from './subscription';
+import { loadRuntimeOutbounds, RUNTIME_REGION_CODE } from './runtime-outbounds';
 import {
   disableWindowsSystemProxy,
   enableWindowsSystemProxy,
@@ -224,7 +225,7 @@ export async function collectDashboardSnapshot(
   const tunUp = isOwnTunUp(settings.TunName);
 
   const nodes: NodeCatalogEntry[] = [];
-  const regions = outboundsJson?.regions ?? [];
+  const regions = [...(outboundsJson?.regions ?? [])];
   if (outboundsJson?.region_groups) {
     for (const [regionName, info] of Object.entries(outboundsJson.region_groups)) {
       for (const tag of info.nodes) {
@@ -236,6 +237,24 @@ export async function collectDashboardSnapshot(
         });
       }
     }
+  }
+  const runtime = loadRuntimeOutbounds(root);
+  if (runtime) {
+    for (const node of runtime.nodes) {
+      nodes.push({
+        tag: node.tag,
+        name: runtime.names[node.tag] || node.tag,
+        region: runtime.region,
+        group: runtime.group,
+      });
+    }
+    regions.push({
+      name: runtime.region,
+      code: RUNTIME_REGION_CODE,
+      group: runtime.group,
+      nodes: runtime.nodes.map((node) => node.tag),
+      count: runtime.nodes.length,
+    });
   }
 
   const lastHealth = (healthJson.last_health as Record<string, unknown> | undefined) ?? {};
@@ -1151,11 +1170,21 @@ export async function selectKiriManualNode(root: string, tag: string): Promise<A
 
   let groupTag = '';
   let regionName = '';
+  let runtimeName: string | null = null;
   for (const [rName, info] of Object.entries(outbounds.region_groups)) {
     if (info.nodes.includes(tag)) {
       groupTag = info.group;
       regionName = rName;
       break;
+    }
+  }
+  if (!groupTag) {
+    const runtime = loadRuntimeOutbounds(root);
+    const runtimeNode = runtime?.nodes.find((node) => node.tag === tag);
+    if (runtime && runtimeNode) {
+      groupTag = runtime.group;
+      regionName = runtime.region;
+      runtimeName = runtime.names[tag] || runtimeNode.tag;
     }
   }
   if (!groupTag) {
@@ -1176,7 +1205,7 @@ export async function selectKiriManualNode(root: string, tag: string): Promise<A
     }
   }
 
-  const nodeName = outbounds.names?.[tag] || tag;
+  const nodeName = runtimeName || outbounds.names?.[tag] || tag;
   writeJsonAtomic(path.join(root, 'state', 'sakura-selection.json'), {
     ok: true,
     selection_mode: 'manual',
