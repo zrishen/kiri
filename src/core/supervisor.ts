@@ -17,6 +17,7 @@ import {
   isPhysicalAdapterUp,
   isProcessElevated,
   probeTcpPort,
+  removeStaleWintunDevice,
 } from './network';
 import { ensureRootInitialized, loadSettings, resolveDataRoot, resolveSingBoxBinary } from './settings';
 import { updateSubscription } from './subscription';
@@ -137,6 +138,19 @@ export async function runSupervisor(root: string): Promise<void> {
 
   try {
     while (!stopRequested && !fs.existsSync(stopPath)) {
+      // Consume reload requests before reading settings: callers persist the new
+      // configuration first and only then touch the request file, so loading
+      // afterwards guarantees this iteration sees the updated TunEnabled state.
+      let coreReloadRequested = false;
+      if (fs.existsSync(coreReloadPath)) {
+        try {
+          fs.unlinkSync(coreReloadPath);
+          coreReloadRequested = true;
+        } catch {
+          // Leave the request for the next tick if it cannot be removed yet.
+        }
+      }
+
       const settings = loadSettings(root, true);
       const tunEnabled = settings.TunEnabled !== false;
       const otherTuns = tunEnabled ? detectConflictingTuns(settings.TunName) : [];
@@ -146,19 +160,12 @@ export async function runSupervisor(root: string): Promise<void> {
       const wantCore = tunEnabled ? physicalUp && otherTuns.length === 0 && isProcessElevated() : true;
 
       // Reload core on request (rules changed) without restarting supervisor/gateway
-      if (fs.existsSync(coreReloadPath)) {
-        try {
-          fs.unlinkSync(coreReloadPath);
-        } catch {
-          // Ignore
-        }
-        if (coreProc) {
-          log(`Reloading sing-box core (PID ${coreProc.pid}) on request.`);
-          const proc = coreProc;
-          coreProc = stopChild(coreProc);
-          await waitForExit(proc, 4000);
-          coreRetryAt = 0;
-        }
+      if (coreReloadRequested && coreProc) {
+        log(`Reloading sing-box core (PID ${coreProc.pid}) on request.`);
+        const proc = coreProc;
+        coreProc = stopChild(coreProc);
+        await waitForExit(proc, 4000);
+        coreRetryAt = 0;
       }
 
       // Check core status
@@ -190,16 +197,33 @@ export async function runSupervisor(root: string): Promise<void> {
             outputName: 'config.json',
           });
           const singBox = resolveSingBoxBinary(root);
+          if (tunEnabled) {
+            const staleTun = removeStaleWintunDevice(settings.TunName);
+            if (staleTun.state === 'removed') {
+              log(`Removed stale WinTun device for interface ${settings.TunName} before starting core.`);
+            } else if (staleTun.state === 'failed') {
+              log(`Could not remove stale WinTun device for ${settings.TunName}: ${staleTun.message ?? 'unknown error'}`);
+            }
+          }
           coreProc = spawn(singBox, ['run', '-D', root, '-c', generated.configPath], {
             cwd: root,
-            stdio: 'ignore',
+            stdio: ['ignore', 'ignore', 'pipe'],
             windowsHide: true,
+          });
+          coreProc.stderr?.on('data', (chunk: Buffer) => {
+            const stderrLogPath = path.join(root, 'logs', 'sing-box-stderr.log');
+            for (const line of String(chunk).split(/\r?\n/)) {
+              if (line.trim()) {
+                appendRotatingLog(stderrLogPath, line);
+              }
+            }
           });
           writeJsonAtomic(runtimePath, {
             CorePid: coreProc.pid,
             CoreStartTicks: String(Date.now()),
             SupervisorPid: process.pid,
             TunEnabled: tunEnabled,
+            Elevated: isProcessElevated(),
             ServiceVersion: 4,
             StartedAt: new Date().toISOString(),
           });

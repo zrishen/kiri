@@ -956,6 +956,7 @@ export async function setKiriProxyMode(root: string, mode: ProxyMode): Promise<A
 
 export async function setKiriTunEnabled(root: string, enabled: boolean): Promise<ActionResponse> {
   const settings = loadSettings(root, false);
+  const wasTunEnabled = settings.TunEnabled !== false;
   const statusPath = path.join(root, 'state', 'status.json');
   const status = readJsonSafe<{ Phase?: string }>(statusPath, {});
   const isRunning =
@@ -963,7 +964,7 @@ export async function setKiriTunEnabled(root: string, enabled: boolean): Promise
     status.Phase === 'blocked' ||
     (await probeTcpPort('127.0.0.1', settings.PublicPort, 300));
 
-  const needsHelper = enabled || (isRunning && settings.TunEnabled !== false);
+  const needsHelper = enabled || (isRunning && wasTunEnabled);
   if (needsHelper) {
     const priv = await ensurePrivilegedOrHelper(root);
     if (!priv.ok) return priv;
@@ -974,6 +975,23 @@ export async function setKiriTunEnabled(root: string, enabled: boolean): Promise
 
   updateLocalSettings(root, { TunEnabled: enabled });
   appendRotatingLog(path.join(root, 'logs', 'gui.log'), `Action: setTunEnabled(${enabled})`);
+
+  if (!enabled && isRunning && wasTunEnabled) {
+    // Turning TUN off does not need a privilege change; let the running
+    // supervisor reload its core into proxy-only mode instead of restarting.
+    writeTextAtomic(path.join(root, 'state', 'core-reload.request'), 'reload\n');
+    return { ok: true, message: '已关闭 TUN 模式，正在切换为本地代理。' };
+  }
+
+  if (enabled && isRunning && !wasTunEnabled) {
+    // If the running supervisor already has administrator rights, it can
+    // recreate the core in TUN mode without restarting the whole service.
+    const runtime = readJsonSafe<{ Elevated?: boolean }>(path.join(root, 'state', 'runtime.json'), {});
+    if (runtime.Elevated === true) {
+      writeTextAtomic(path.join(root, 'state', 'core-reload.request'), 'reload\n');
+      return { ok: true, message: '已开启 TUN 模式，正在切换。' };
+    }
+  }
 
   if (isRunning) {
     const restartRes = await restartKiriService(root);
@@ -986,11 +1004,15 @@ export async function setKiriTunEnabled(root: string, enabled: boolean): Promise
     };
   }
 
+  if (enabled) {
+    const startRes = await startKiriService(root);
+    if (!startRes.ok) return startRes;
+    return { ok: true, message: '已开启 TUN 模式并启动服务。' };
+  }
+
   return {
     ok: true,
-    message: enabled
-      ? '已开启 TUN 模式（启动服务后将接管全机流量）。'
-      : '已关闭 TUN 模式（现在普通权限即可直接启动本地 8799 代理）。',
+    message: '已关闭 TUN 模式（现在普通权限即可直接启动本地 8799 代理）。',
   };
 }
 

@@ -1,4 +1,5 @@
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import net from 'node:net';
 import os from 'node:os';
 
@@ -278,6 +279,57 @@ export function flushSystemDnsCache(): void {
   } catch {
     // Non-fatal
   }
+}
+
+export function wintunGuidForDeviceName(name: string): string {
+  const hash = crypto.createHash('md5').update('wintun').update(name).digest();
+  const d1 = hash.readUInt32LE(0).toString(16).toUpperCase().padStart(8, '0');
+  const d2 = hash.readUInt16LE(4).toString(16).toUpperCase().padStart(4, '0');
+  const d3 = hash.readUInt16LE(6).toString(16).toUpperCase().padStart(4, '0');
+  const d4 = hash.subarray(8, 10).toString('hex').toUpperCase();
+  const d5 = hash.subarray(10, 16).toString('hex').toUpperCase();
+  return `${d1}-${d2}-${d3}-${d4}-${d5}`;
+}
+
+export interface StaleWintunResult {
+  state: 'absent' | 'present' | 'removed' | 'failed' | 'skipped';
+  message?: string;
+}
+
+/**
+ * Remove a leftover Wintun PnP device record for the given interface name.
+ *
+ * When a TUN core is force-killed, Windows may keep the device record as a
+ * non-present "phantom". The next adapter creation then fails with
+ * "already exists" while opening it fails with "element not found", which
+ * makes sing-box wait for its 20s start timeout before giving up. The record
+ * is only removed when it is not present (i.e. no live adapter uses it).
+ */
+export function removeStaleWintunDevice(tunName: string): StaleWintunResult {
+  if (process.platform !== 'win32' || !String(tunName || '').trim()) {
+    return { state: 'skipped' };
+  }
+  const instanceId = `SWD\\WINTUN\\{${wintunGuidForDeviceName(tunName)}}`;
+  const escaped = instanceId.replace(/'/g, "''");
+  const result = runPowerShellJson<{ state?: string; message?: string }>(
+    `$id = '${escaped}'
+     $dev = Get-PnpDevice -InstanceId $id -ErrorAction SilentlyContinue
+     if (-not $dev) { @{ state = 'absent' } | ConvertTo-Json -Compress; exit 0 }
+     if ($dev.Present) { @{ state = 'present' } | ConvertTo-Json -Compress; exit 0 }
+     $out = (& pnputil.exe /remove-device $id 2>&1 | Out-String).Trim()
+     if ($LASTEXITCODE -eq 0) {
+       @{ state = 'removed' } | ConvertTo-Json -Compress
+     } else {
+       @{ state = 'failed'; message = $out } | ConvertTo-Json -Compress
+     }`,
+    {},
+    10000,
+  );
+  const state = String(result.state || '');
+  if (state === 'absent' || state === 'present' || state === 'removed' || state === 'failed') {
+    return { state, message: result.message };
+  }
+  return { state: 'failed', message: 'Unexpected PnP query result.' };
 }
 
 export function probeTcpPort(host: string, port: number, timeoutMs = 1000): Promise<boolean> {

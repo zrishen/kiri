@@ -154,6 +154,8 @@ export function App() {
   const [optimisticSystemProxy, setOptimisticSystemProxy] = useState<boolean | null>(null);
   const [optimisticTun, setOptimisticTun] = useState<boolean | null>(null);
   const [tunSwitching, setTunSwitching] = useState(false);
+  const tunSwitchTargetRef = useRef<boolean | null>(null);
+  const tunSwitchTimerRef = useRef<number | null>(null);
   const [delays, setDelays] = useState<Record<string, NodeDelayResult>>({});
   const [testingNodes, setTestingNodes] = useState(false);
   const cancelTestRef = useRef(false);
@@ -549,6 +551,22 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [directText, domesticDomainsText, foreignText, defaultRoute, isRulesDirty, persistRules]);
 
+  useEffect(() => {
+    if (!tunSwitching || tunSwitchTargetRef.current === null || !snap) return;
+    const target = tunSwitchTargetRef.current;
+    const serviceReady = snap.service.phase === 'running' && snap.ports.publicOpen;
+    const modeReady = Boolean(snap.network.tunEnabled) === target && (!target || snap.network.tunUp);
+    if (!serviceReady || !modeReady) return;
+    tunSwitchTargetRef.current = null;
+    if (tunSwitchTimerRef.current !== null) {
+      window.clearTimeout(tunSwitchTimerRef.current);
+      tunSwitchTimerRef.current = null;
+    }
+    setOptimisticTun(null);
+    setTunSwitching(false);
+    void refresh(true);
+  }, [snap, tunSwitching, refresh]);
+
   const handleSelectDefaultRoute = (nextRoute: DefaultRoute) => {
     if (!canOperate || nextRoute === defaultRoute) return;
     if (nextRoute === 'domestic' && !snap?.mode.domesticConfigured) return;
@@ -682,8 +700,8 @@ export function App() {
         <div className="sidebar-footer">
           <div className="sidebar-status-row">
             <div className="service-pill">
-              <span className={`dot ${isServiceRunning ? 'ok' : snap?.service.phase === 'blocked' ? 'warn' : 'danger'}`} />
-              <span>{isServiceRunning ? '运行中' : formatPhase(snap?.service.phase || '')}</span>
+              <span className={`dot ${tunSwitching ? 'warn' : isServiceRunning ? 'ok' : snap?.service.phase === 'blocked' ? 'warn' : 'danger'}`} />
+              <span>{tunSwitching ? '切换中' : isServiceRunning ? '运行中' : formatPhase(snap?.service.phase || '')}</span>
             </div>
             <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>{formatProxyMode(currentProxyMode)}</span>
           </div>
@@ -730,14 +748,18 @@ export function App() {
                   <div style={{ minWidth: 0 }}>
                     <div className="hero-title-row">
                       <span className="hero-status">
-                        {isServiceRunning ? '服务运行中' : formatPhase(snap?.service.phase || '')}
+                        {tunSwitching
+                          ? '正在切换 TUN 模式…'
+                          : isServiceRunning
+                            ? '服务运行中'
+                            : formatPhase(snap?.service.phase || '')}
                       </span>
                       <span className={`pill ${isServiceRunning ? 'ok' : 'accent'}`}>
                         {formatProxyMode(currentProxyMode)}
                       </span>
                     </div>
                     <div className="hero-meta">
-                      <span>{intakeSummary}</span>
+                      <span>{tunSwitching ? '正在重启服务，完成后自动刷新' : intakeSummary}</span>
                     </div>
                   </div>
                 </div>
@@ -746,7 +768,7 @@ export function App() {
                   {!isServiceRunning ? (
                     <button
                       className="btn btn-primary"
-                      disabled={!canOperate}
+                      disabled={!canOperate || tunSwitching}
                       onClick={() => void runAction('启动服务', () => window.kiri.startService())}
                     >
                       启动服务
@@ -754,7 +776,7 @@ export function App() {
                   ) : (
                     <button
                       className="btn btn-danger"
-                      disabled={!canOperate}
+                      disabled={!canOperate || tunSwitching}
                       onClick={() => void runAction('停止服务', () => window.kiri.stopService())}
                     >
                       停止服务
@@ -762,14 +784,14 @@ export function App() {
                   )}
                   <button
                     className="btn btn-secondary"
-                    disabled={!canOperate}
+                    disabled={!canOperate || tunSwitching}
                     onClick={() => void runAction('重启网关', () => window.kiri.restartGateway())}
                   >
                     重启网关
                   </button>
                   <button
                     className="btn btn-secondary"
-                    disabled={!canOperate}
+                    disabled={!canOperate || tunSwitching}
                     onClick={() => void runAction('重启服务', () => window.kiri.restartService())}
                   >
                     {tunEnabled ? '完整重启' : '重启服务'}
@@ -917,17 +939,29 @@ export function App() {
                       onClick={() => {
                         const next = !tunEnabled;
                         setOptimisticTun(next);
+                        tunSwitchTargetRef.current = next;
                         setTunSwitching(true);
-                        void runActionFast(() => window.kiri.setTunEnabled(next))
-                          .then((res) => {
-                            if (!res.ok) setOptimisticTun(null);
-                          })
-                          .finally(() => {
-                            setTunSwitching(false);
-                            window.setTimeout(() => {
-                              void refresh(true);
-                            }, 200);
-                          });
+                        if (tunSwitchTimerRef.current !== null) {
+                          window.clearTimeout(tunSwitchTimerRef.current);
+                        }
+                        tunSwitchTimerRef.current = window.setTimeout(() => {
+                          tunSwitchTimerRef.current = null;
+                          tunSwitchTargetRef.current = null;
+                          setTunSwitching(false);
+                          setOptimisticTun(null);
+                          showTransientStatus('TUN 切换超时，请查看服务日志。', true);
+                          void refresh(true);
+                        }, 60000);
+                        void runActionFast(() => window.kiri.setTunEnabled(next)).then((res) => {
+                          if (res.ok) return;
+                          tunSwitchTargetRef.current = null;
+                          if (tunSwitchTimerRef.current !== null) {
+                            window.clearTimeout(tunSwitchTimerRef.current);
+                            tunSwitchTimerRef.current = null;
+                          }
+                          setOptimisticTun(null);
+                          setTunSwitching(false);
+                        });
                       }}
                     >
                       <span className="toggle-knob" />
