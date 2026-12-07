@@ -14,7 +14,19 @@ export function isProcessElevated(): boolean {
   }
   try {
     const res = spawnSync('net.exe', ['session'], { stdio: 'ignore', windowsHide: true, timeout: 3000 });
-    cachedElevation = res.status === 0;
+    if (res.status === 0) {
+      cachedElevation = true;
+      return cachedElevation;
+    }
+  } catch {
+    // Fall back to the process token integrity level below.
+  }
+  // `net session` fails when the Server (LanmanServer) service is disabled,
+  // even for elevated processes. Check the token integrity level instead.
+  try {
+    const res = spawnSync('whoami.exe', ['/groups'], { encoding: 'utf-8', windowsHide: true, timeout: 3000 });
+    const output = `${res.stdout || ''}`;
+    cachedElevation = /S-1-16-(12288|16384)/i.test(output);
   } catch {
     cachedElevation = false;
   }
