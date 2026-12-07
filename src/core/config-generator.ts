@@ -180,6 +180,13 @@ export async function generateSingBoxConfig(
     routeRules.push({ domain_suffix: foreignDomains, action: 'route', outbound: 'sakura' });
   }
 
+  // Resolve remaining destination domains through the proxied remote DNS right
+  // before the final outbound. Direct/domestic rules above terminate earlier,
+  // so only proxied traffic is affected. This avoids the polluted answers the
+  // local China DoH returns for blocked domains (the outbound-level
+  // domain_resolver still handles proxy server hostnames).
+  routeRules.push({ action: 'resolve', server: 'remote-dns' });
+
   const upstreamFile = path.join(root, 'state', 'sakura-outbounds.json');
   const sourceUpstream = readJsonSafe<OutboundsPayload | null>(upstreamFile, null);
   const hasSakuraGroup = Boolean(

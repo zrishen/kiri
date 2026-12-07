@@ -21,10 +21,12 @@ import { OutboundsPayload } from './subscription';
 import { GatewaySettings } from '../shared/types';
 
 // Plain HTTP probes avoid an extra inner TLS handshake, so the measured
-// delay is dominated by the proxy path instead of probe overhead.
+// delay is dominated by the proxy path instead of probe overhead. Domestic
+// probe targets are chosen because the local China DoH resolves them to real
+// addresses, while blocked destinations come back polluted.
 const PROBE_URLS = [
-  'http://www.gstatic.com/generate_204',
-  'http://cp.cloudflare.com/generate_204',
+  'http://connect.rom.miui.com/generate_204',
+  'http://www.baidu.com/',
 ];
 
 const GOOGLE_OK_STATUSES = new Set([200, 401, 403, 404, 429]);

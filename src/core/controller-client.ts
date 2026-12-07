@@ -101,7 +101,7 @@ export class ControllerClient {
 
   async probeDelay(
     tag: string,
-    probeUrl = 'http://www.gstatic.com/generate_204',
+    probeUrl = 'http://connect.rom.miui.com/generate_204',
     timeoutMs = 5000,
   ): Promise<NodeDelayResult> {
     if (!this.secret) {
