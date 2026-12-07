@@ -20,6 +20,7 @@ import {
   removeStaleWintunDevice,
 } from './network';
 import { ensureRootInitialized, loadSettings, resolveDataRoot, resolveSingBoxBinary } from './settings';
+import { restoreManualNodeSelection } from './selection-restore';
 import { updateSubscription } from './subscription';
 import { disableWindowsSystemProxy } from './system-proxy';
 
@@ -98,6 +99,9 @@ export async function runSupervisor(root: string): Promise<void> {
   let lastGatewayPid = 0;
   let pendingCoreRefresh = false;
   let coreRefreshCheckAt = 0;
+  let restoreSelectionAt = 0;
+  let restoreSelectionDone = true;
+  let restoreSelectionAttempts = 0;
   let failed = false;
   let stopRequested = false;
 
@@ -231,11 +235,44 @@ export async function runSupervisor(root: string): Promise<void> {
             flushSystemDnsCache();
           }
           pendingCoreRefresh = false;
+          restoreSelectionAt = Date.now() + 1000;
+          restoreSelectionDone = false;
+          restoreSelectionAttempts = 0;
           log(`sing-box started (PID ${coreProc.pid}).`);
         } catch (err) {
           log(`sing-box start postponed: ${err instanceof Error ? err.message : String(err)}`);
           coreProc = stopChild(coreProc);
           coreRetryAt = Date.now() + 10_000;
+        }
+      }
+
+      // Re-apply the persisted manual node selection after a core (re)start.
+      // Selector state lives in the core process, so a reload resets it to the
+      // config defaults; restore it instead of waiting for the next tick.
+      if (
+        !restoreSelectionDone &&
+        coreProc &&
+        coreProc.exitCode === null &&
+        Date.now() >= restoreSelectionAt
+      ) {
+        const result = await restoreManualNodeSelection(root, settings.ControllerPort, 2500);
+        if (result.restored) {
+          log(`Restored manual node selection: ${result.group} -> ${result.tag}`);
+          restoreSelectionDone = true;
+        } else if (
+          ['not-manual', 'no-selection', 'missing-group', 'no-secret'].includes(result.reason || '')
+        ) {
+          restoreSelectionDone = true;
+        } else {
+          restoreSelectionAttempts += 1;
+          if (restoreSelectionAttempts >= 4) {
+            log(
+              `Manual node selection restore skipped after ${restoreSelectionAttempts} attempts (${result.reason || 'unknown'}).`,
+            );
+            restoreSelectionDone = true;
+          } else {
+            restoreSelectionAt = Date.now() + 1500;
+          }
         }
       }
 
