@@ -19,10 +19,11 @@ import { loadSettings } from './settings';
 import { OutboundsPayload } from './subscription';
 import { GatewaySettings } from '../shared/types';
 
+// Plain HTTP probes avoid an extra inner TLS handshake, so the measured
+// delay is dominated by the proxy path instead of probe overhead.
 const PROBE_URLS = [
-  'https://www.gstatic.com/generate_204',
-  'https://cp.cloudflare.com/generate_204',
-  'https://www.google.com/generate_204',
+  'http://www.gstatic.com/generate_204',
+  'http://cp.cloudflare.com/generate_204',
 ];
 
 const GOOGLE_OK_STATUSES = new Set([200, 401, 403, 404, 429]);

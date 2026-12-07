@@ -1226,7 +1226,7 @@ export async function probeSingleNodeDelay(root: string, tag: string): Promise<N
     return { tag, status: 'error', delayMs: null, hint: '无法读取 controller secret（服务可能未启动）' };
   }
   const ctrl = new ControllerClient(settings.ControllerPort, secret);
-  return ctrl.probeDelay(tag, 'https://www.gstatic.com/generate_204', 5000);
+  return ctrl.probeDelay(tag, 'http://www.gstatic.com/generate_204', 5000);
 }
 
 export function saveKiriRules(

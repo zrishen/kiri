@@ -513,7 +513,7 @@ export function renderRuntimeOutbounds(
       type: 'urltest',
       tag,
       outbounds: childrenTags,
-      url: 'https://www.gstatic.com/generate_204',
+      url: 'http://www.gstatic.com/generate_204',
       interval: `${Math.max(1, Math.trunc(healthMinutes))}m`,
       tolerance: 50,
       interrupt_exist_connections: false,

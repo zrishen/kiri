@@ -350,7 +350,7 @@ export function App() {
 
     let cursor = 0;
     const failed: string[] = [];
-    const concurrency = Math.min(4, targets.length);
+    const concurrency = Math.min(2, targets.length);
     const workers = Array.from({ length: concurrency }, async () => {
       while (cursor < targets.length && !cancelTestRef.current) {
         const item = targets[cursor];
