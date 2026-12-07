@@ -858,7 +858,6 @@ export function App() {
                     <div>
                       <div className="switch-title">
                         <span>系统代理</span>
-                        {systemProxyOn && <span className="pill ok">已接管</span>}
                         {!systemProxyOn && snap?.systemProxy.enabled && (
                           <span className="pill warn">外部占用</span>
                         )}
