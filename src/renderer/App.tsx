@@ -217,7 +217,13 @@ export function App() {
         return;
       }
       setSnap(next);
-      setOptimisticProxyMode(null);
+      setOptimisticProxyMode((prev) =>
+        prev && normalizeUiProxyMode(next.mode.proxy) === prev ? null : prev,
+      );
+      setOptimisticSystemProxy((prev) =>
+        prev === null || next.systemProxy.ownedByKiri === prev ? null : prev,
+      );
+      setOptimisticTun((prev) => (prev === null || next.network.tunEnabled === prev ? null : prev));
       const now = new Date();
       const pad = (n: number) => String(n).padStart(2, '0');
       setLastUpdated(`更新于 ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`);
@@ -329,7 +335,7 @@ export function App() {
   }, [snap?.catalog.nodes, regionFilter, searchQuery]);
 
   const runDelayTests = useCallback(async (targets: Array<{ tag: string }>) => {
-    if (targets.length === 0) return;
+    if (targets.length === 0) return [] as string[];
     cancelTestRef.current = false;
     setTestingNodes(true);
     setDelays((prev) => {
@@ -341,12 +347,16 @@ export function App() {
     });
 
     let cursor = 0;
+    const failed: string[] = [];
     const concurrency = Math.min(4, targets.length);
     const workers = Array.from({ length: concurrency }, async () => {
       while (cursor < targets.length && !cancelTestRef.current) {
         const item = targets[cursor];
         cursor += 1;
         const result = await window.kiri.probeNodeDelay(item.tag);
+        if (!cancelTestRef.current && result.status !== 'ok') {
+          failed.push(item.tag);
+        }
         setDelays((prev) => ({
           ...prev,
           [item.tag]: cancelTestRef.current
@@ -370,6 +380,7 @@ export function App() {
       });
     }
     setTestingNodes(false);
+    return failed;
   }, []);
 
   useEffect(() => {
@@ -377,17 +388,25 @@ export function App() {
       tab === 'nodes' &&
       !startupTestedRef.current &&
       snap &&
+      snap.service.phase === 'running' &&
+      snap.ports.publicOpen &&
       snap.ports.controllerOpen &&
+      (!tunEnabled || snap.network.tunUp) &&
       snap.catalog.nodes.length > 0 &&
       !testingNodes
     ) {
       startupTestedRef.current = true;
       const timer = window.setTimeout(() => {
-        void runDelayTests(snap.catalog.nodes);
-      }, 400);
+        void runDelayTests(snap.catalog.nodes).then((failed) => {
+          if (failed.length === 0) return;
+          window.setTimeout(() => {
+            void runDelayTests(failed.map((tag) => ({ tag })));
+          }, 5000);
+        });
+      }, 2500);
       return () => window.clearTimeout(timer);
     }
-  }, [tab, snap, testingNodes, runDelayTests]);
+  }, [tab, snap, testingNodes, runDelayTests, tunEnabled]);
 
   const activeNodeTag = pendingTag || snap?.node.tag || null;
   const activeNodeName = useMemo(() => {
@@ -862,8 +881,8 @@ export function App() {
                         const next = !systemProxyOn;
                         const apply = () => {
                           setOptimisticSystemProxy(next);
-                          void runActionFast(() => window.kiri.setSystemProxy(next)).finally(() => {
-                            setOptimisticSystemProxy(null);
+                          void runActionFast(() => window.kiri.setSystemProxy(next)).then((res) => {
+                            if (!res.ok) setOptimisticSystemProxy(null);
                           });
                         };
                         if (next && snap?.systemProxy.enabled && !snap.systemProxy.ownedByKiri) {
@@ -907,13 +926,16 @@ export function App() {
                         const next = !tunEnabled;
                         setOptimisticTun(next);
                         setTunSwitching(true);
-                        void runActionFast(() => window.kiri.setTunEnabled(next)).finally(() => {
-                          setOptimisticTun(null);
-                          setTunSwitching(false);
-                          window.setTimeout(() => {
-                            void refresh(true);
-                          }, 200);
-                        });
+                        void runActionFast(() => window.kiri.setTunEnabled(next))
+                          .then((res) => {
+                            if (!res.ok) setOptimisticTun(null);
+                          })
+                          .finally(() => {
+                            setTunSwitching(false);
+                            window.setTimeout(() => {
+                              void refresh(true);
+                            }, 200);
+                          });
                       }}
                     >
                       <span className="toggle-knob" />
