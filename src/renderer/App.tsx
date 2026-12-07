@@ -858,9 +858,6 @@ export function App() {
                     <div>
                       <div className="switch-title">
                         <span>系统代理</span>
-                        {!systemProxyOn && snap?.systemProxy.enabled && (
-                          <span className="pill warn">外部占用</span>
-                        )}
                       </div>
                       <div className="switch-desc">
                         {systemProxyOn
@@ -908,11 +905,7 @@ export function App() {
                         )}
                       </div>
                       <div className="switch-desc">
-                        {tunSwitching
-                          ? '正在切换，稍候自动完成…'
-                          : tunEnabled
-                            ? '全机透明接管已开启'
-                            : '接管本机全部应用流量'}
+                        {tunEnabled ? '全机透明接管已开启' : '接管本机全部应用流量'}
                       </div>
                     </div>
                     <button
