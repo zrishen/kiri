@@ -50,7 +50,16 @@ import {
 } from '../shared/types';
 
 export const AUTOSTART_TASK_NAME = 'KiriService';
-const LEGACY_TASK_NAME = 'UnifiedSingBox';
+
+function isPidAlive(pid: number | undefined): boolean {
+  if (!pid || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function queryScheduledTask(taskName: string): { exists: boolean; enabled: boolean; state: string | null } {
   if (process.platform !== 'win32') {
@@ -79,10 +88,6 @@ export function getAutostartInfo(): { installed: boolean; enabled: boolean; stat
   const primary = queryScheduledTask(AUTOSTART_TASK_NAME);
   if (primary.exists) {
     return { installed: true, enabled: primary.enabled, state: primary.state, taskName: AUTOSTART_TASK_NAME };
-  }
-  const legacy = queryScheduledTask(LEGACY_TASK_NAME);
-  if (legacy.exists) {
-    return { installed: true, enabled: legacy.enabled, state: legacy.state, taskName: LEGACY_TASK_NAME };
   }
   return { installed: false, enabled: false, state: null, taskName: AUTOSTART_TASK_NAME };
 }
@@ -163,15 +168,9 @@ export async function getAutostartInfoAsync(): Promise<{
   state: string | null;
   taskName: string;
 }> {
-  const [primary, legacy] = await Promise.all([
-    queryScheduledTaskAsync(AUTOSTART_TASK_NAME),
-    queryScheduledTaskAsync(LEGACY_TASK_NAME),
-  ]);
+  const primary = await queryScheduledTaskAsync(AUTOSTART_TASK_NAME);
   if (primary.exists) {
     return { installed: true, enabled: primary.enabled, state: primary.state, taskName: AUTOSTART_TASK_NAME };
-  }
-  if (legacy.exists) {
-    return { installed: true, enabled: legacy.enabled, state: legacy.state, taskName: LEGACY_TASK_NAME };
   }
   return { installed: false, enabled: false, state: null, taskName: AUTOSTART_TASK_NAME };
 }
@@ -466,6 +465,32 @@ export function getSupervisorLaunchSpec(
   };
 }
 
+export interface GuiLaunchSpec {
+  executable: string;
+  args: string[];
+}
+
+/**
+ * 控制台自身的启动参数。开机自启现在拉起的是控制台窗口，
+ * 由窗口生命周期负责启动与停止网关服务。
+ */
+export function getGuiLaunchSpec(
+  root: string,
+  env: NodeJS.ProcessEnv = process.env,
+  execPath: string = process.execPath,
+  appDir: string = path.resolve(__dirname, '..', '..'),
+): GuiLaunchSpec {
+  const portableExe = String(env.PORTABLE_EXECUTABLE_FILE || '').trim();
+  if (portableExe) {
+    return { executable: portableExe, args: ['--root', root] };
+  }
+  const isDevElectron = path.basename(execPath).toLowerCase() === 'electron.exe';
+  return {
+    executable: execPath,
+    args: isDevElectron ? [appDir, '--root', root] : ['--root', root],
+  };
+}
+
 export interface HelperLaunchSpec {
   executable: string;
   args: string[];
@@ -486,19 +511,28 @@ export function getHelperLaunchSpec(
   return { executable, args };
 }
 
+function runPowerShellScript(script: string, timeoutMs: number): Promise<{ ok: boolean; error?: string }> {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  return new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      { windowsHide: true, timeout: timeoutMs },
+      (err) => {
+        if (err) {
+          resolve({ ok: false, error: err.message });
+          return;
+        }
+        resolve({ ok: true });
+      },
+    );
+  });
+}
+
 function runElevatedPowerShellScript(script: string, timeoutMs = 30_000): Promise<{ ok: boolean; error?: string }> {
   const innerEncoded = Buffer.from(script, 'utf16le').toString('base64');
   if (isProcessElevated()) {
-    try {
-      execFileSync(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', innerEncoded],
-        { stdio: 'pipe', windowsHide: true, timeout: timeoutMs },
-      );
-      return Promise.resolve({ ok: true });
-    } catch (err) {
-      return Promise.resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
-    }
+    return runPowerShellScript(script, timeoutMs);
   }
 
   return new Promise((resolve) => {
@@ -711,6 +745,14 @@ export async function canControlPrivilegedService(_root: string): Promise<boolea
   return true;
 }
 
+export async function ensureKiriServiceRunning(root: string): Promise<ActionResponse> {
+  const settings = loadSettings(root, false);
+  if (await probeTcpPort('127.0.0.1', settings.PublicPort, 400)) {
+    return { ok: true, message: '服务已在运行。' };
+  }
+  return startKiriService(root);
+}
+
 export async function startKiriService(root: string): Promise<ActionResponse> {
   const settings = loadSettings(root, true);
   const tunEnabled = settings.TunEnabled !== false;
@@ -736,22 +778,6 @@ export async function startKiriService(root: string): Promise<ActionResponse> {
   const logPath = path.join(root, 'logs', 'gui.log');
   appendRotatingLog(logPath, `Action: startService (tun=${tunEnabled})`);
 
-  if (tunEnabled) {
-    const task = queryScheduledTask(AUTOSTART_TASK_NAME);
-    if (task.exists && task.enabled) {
-      try {
-        execFileSync('schtasks.exe', ['/Run', '/TN', AUTOSTART_TASK_NAME], {
-          stdio: 'ignore',
-          windowsHide: true,
-          timeout: 10_000,
-        });
-        return { ok: true, message: '已请求启动服务，状态会自动刷新。' };
-      } catch {
-        // Fallback to direct spawn
-      }
-    }
-  }
-
   const spec = getSupervisorLaunchSpec(root);
   const child = spawn(spec.executable, spec.args, {
     cwd: root,
@@ -772,10 +798,13 @@ export async function stopKiriService(root: string): Promise<ActionResponse> {
   const settings = loadSettings(root, false);
   const tunEnabled = settings.TunEnabled !== false;
 
-  if (tunEnabled) {
-    const priv = await ensurePrivilegedOrHelper(root);
-    if (!priv.ok) return priv;
-    if (priv.viaHelper) {
+  // 只在 helper 已在运行时借它执行；不为了停止服务去安装 helper（退出流程不应再弹 UAC）。
+  // helper 进程自身（无论是否提权）走下面的直接停止路径，避免 HTTP 自我调用。
+  const helperState = readJsonSafe<{ Pid?: number }>(getHelperStatePath(root), {});
+  const helperIsSelf = helperState.Pid === process.pid;
+  if (tunEnabled && !isProcessElevated() && !helperIsSelf) {
+    const helper = await pingHelper(root, 300);
+    if (helper.running) {
       const res = await callHelperAction(root, '/action/stop');
       if (res.ok) {
         await disableWindowsSystemProxy(settings.PublicPort, true).catch(() => undefined);
@@ -792,9 +821,10 @@ export async function stopKiriService(root: string): Promise<ActionResponse> {
 
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
-    const status = readJsonSafe<{ Phase?: string }>(statusPath, {});
+    const status = readJsonSafe<{ Phase?: string; SupervisorPid?: number }>(statusPath, {});
     const portOpen = await probeTcpPort('127.0.0.1', settings.PublicPort, 300);
-    if ((status.Phase === 'stopped' || !status.Phase) && !portOpen) {
+    const supervisorAlive = isPidAlive(status.SupervisorPid);
+    if (!portOpen && (!supervisorAlive || status.Phase === 'stopped')) {
       await disableWindowsSystemProxy(settings.PublicPort, true).catch(() => undefined);
       return { ok: true, message: '服务已停止。' };
     }
@@ -1065,47 +1095,39 @@ export async function setKiriSystemProxy(root: string, enabled: boolean): Promis
   }
 }
 
-export async function enableKiriAutostart(root: string): Promise<ActionResponse> {
-  const priv = await ensurePrivilegedOrHelper(root);
-  if (!priv.ok) return priv;
-  if (priv.viaHelper) {
-    return callHelperAction(root, '/action/autostart/enable');
-  }
-  const spec = getSupervisorLaunchSpec(root);
+export function buildAutostartTaskScript(
+  root: string,
+  spec: GuiLaunchSpec = getGuiLaunchSpec(root),
+  taskName: string = AUTOSTART_TASK_NAME,
+): string {
+  // 开机自启拉起控制台窗口；网关服务随窗口启动、随窗口关闭而停止。
   const escapedRoot = root.replace(/'/g, "''");
-  let actionLine: string;
-  if (spec.mode === 'portable') {
-    const escapedExe = spec.executable.replace(/'/g, "''");
-    actionLine = `$action = New-ScheduledTaskAction -Execute '${escapedExe}' -Argument '--supervisor --root "${escapedRoot}"' -WorkingDirectory '${escapedRoot}'`;
-  } else {
-    const escapedExe = spec.executable.replace(/"/g, '""');
-    const escapedEntry = spec.args[0].replace(/"/g, '""');
-    const escapedRootDq = root.replace(/"/g, '""');
-    actionLine = `$cmd = "set ELECTRON_RUN_AS_NODE=1 && \`"${escapedExe}\`" \`"${escapedEntry}\`" --root \`"${escapedRootDq}\`""\n    $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c $cmd" -WorkingDirectory '${escapedRoot}'`;
-  }
-  const script = `
+  const escapedExe = spec.executable.replace(/'/g, "''");
+  const argString = spec.args.map((arg) => `"${arg.replace(/"/g, '""')}"`).join(' ').replace(/'/g, "''");
+  const actionLine = `$action = New-ScheduledTaskAction -Execute '${escapedExe}' -Argument '${argString}' -WorkingDirectory '${escapedRoot}'`;
+  return `
     $ErrorActionPreference = 'Stop'
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     ${actionLine}
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName '${AUTOSTART_TASK_NAME}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-    if (Get-ScheduledTask -TaskName '${LEGACY_TASK_NAME}' -ErrorAction SilentlyContinue) {
-      Disable-ScheduledTask -TaskName '${LEGACY_TASK_NAME}' -ErrorAction SilentlyContinue | Out-Null
-    }
+    Register-ScheduledTask -TaskName '${taskName}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
   `;
-  try {
-    const encoded = Buffer.from(script, 'utf16le').toString('base64');
-    execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-      { stdio: 'pipe', windowsHide: true, timeout: 15_000 },
-    );
-    return { ok: true, message: '开机自启已启用。' };
-  } catch (err) {
-    return { ok: false, message: `注册开机自启失败：${err instanceof Error ? err.message : String(err)}` };
+}
+
+export async function enableKiriAutostart(root: string): Promise<ActionResponse> {
+  const priv = await ensurePrivilegedOrHelper(root);
+  if (!priv.ok) return priv;
+  if (priv.viaHelper) {
+    return callHelperAction(root, '/action/autostart/enable');
   }
+  const script = buildAutostartTaskScript(root);
+  const res = await runPowerShellScript(script, 15_000);
+  if (!res.ok) {
+    return { ok: false, message: `注册开机自启失败：${res.error ?? '未知错误'}` };
+  }
+  return { ok: true, message: '开机自启已启用。' };
 }
 
 export async function disableKiriAutostart(root: string): Promise<ActionResponse> {
@@ -1114,25 +1136,16 @@ export async function disableKiriAutostart(root: string): Promise<ActionResponse
   if (priv.viaHelper) {
     return callHelperAction(root, '/action/autostart/disable');
   }
-  try {
-    const script = `
-      foreach ($name in @('${AUTOSTART_TASK_NAME}', '${LEGACY_TASK_NAME}')) {
-        if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
-          Disable-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue | Out-Null
-        }
+  const script = `
+      if (Get-ScheduledTask -TaskName '${AUTOSTART_TASK_NAME}' -ErrorAction SilentlyContinue) {
+        Disable-ScheduledTask -TaskName '${AUTOSTART_TASK_NAME}' -ErrorAction SilentlyContinue | Out-Null
       }
     `;
-    const encoded = Buffer.from(script, 'utf16le').toString('base64');
-    execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-      { stdio: 'pipe', windowsHide: true, timeout: 10_000 },
-    );
-    writeTextAtomic(path.join(root, 'state', 'service.stop'), 'stop\n');
-    return { ok: true, message: '开机自启已关闭，服务已请求停止。' };
-  } catch (err) {
-    return { ok: false, message: `关闭开机自启失败：${err instanceof Error ? err.message : String(err)}` };
+  const res = await runPowerShellScript(script, 10_000);
+  if (!res.ok) {
+    return { ok: false, message: `关闭开机自启失败：${res.error ?? '未知错误'}` };
   }
+  return { ok: true, message: '开机自启已关闭。' };
 }
 
 export async function importKiriSubscription(root: string, url: string): Promise<ActionResponse> {

@@ -2,12 +2,13 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Tray } from 'el
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { appendRotatingLog } from '../core/atomic-fs';
 import {
   applyKiriAutoSelection,
-  canControlPrivilegedService,
   collectDashboardSnapshot,
   disableKiriAutostart,
   enableKiriAutostart,
+  ensureKiriServiceRunning,
   importKiriSubscription,
   installKiriHelperService,
   probeSingleNodeDelay,
@@ -27,6 +28,7 @@ import {
   uninstallKiriHelperService,
   writeDiagnosticSnapshot,
 } from '../core/service-control';
+import { createSerialQueue } from '../core/serial-queue';
 import { resolveDataRoot, saveRememberedRoot } from '../core/settings';
 import { runSupervisor } from '../core/supervisor';
 import { ActionResponse, DefaultRoute, ProxyMode } from '../shared/types';
@@ -148,17 +150,51 @@ if (cli.helper) {
 
   let mainWindow: BrowserWindow | null = null;
   let tray: Tray | null = null;
-  let isQuitting = false;
-  let shownTrayHint = false;
-  let activeMutationCount = 0;
+  let quitRequested = false;
+  let quitReady = false;
+  let skipStopOnQuit = false;
+  const runSerialized = createSerialQueue();
 
-  const runSerialized = async <T>(fn: () => Promise<T>): Promise<T> => {
-    activeMutationCount += 1;
-    try {
-      return await fn();
-    } finally {
-      activeMutationCount = Math.max(0, activeMutationCount - 1);
-    }
+  const settleSoon = <T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> =>
+    new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(fallback), timeoutMs);
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        () => {
+          clearTimeout(timer);
+          resolve(fallback);
+        },
+      );
+    });
+
+  // 控制台生命周期即网关生命周期：启动时拉起服务，退出前停止服务。
+  const requestQuit = () => {
+    if (quitRequested || quitReady) return;
+    quitRequested = true;
+    mainWindow?.hide();
+    void (async () => {
+      if (!skipStopOnQuit) {
+        // 排在已提交的启动/重启动作之后，避免停止信号被随后启动的守护进程忽略。
+        const res = await settleSoon(
+          runSerialized(() => stopKiriService(dataRoot)),
+          30_000,
+          { ok: false, message: '等待服务停止超时' },
+        );
+        appendRotatingLog(
+          path.join(dataRoot, 'logs', 'gui.log'),
+          res.ok ? 'Action: stopService (on quit)' : `Action: stopService (on quit) failed: ${res.message}`,
+        );
+      }
+      if (tray) {
+        tray.destroy();
+        tray = null;
+      }
+      quitReady = true;
+      app.quit();
+    })();
   };
 
   const restoreMainWindow = () => {
@@ -195,7 +231,7 @@ if (cli.helper) {
             return;
           }
           resolve({ ok: true, message: '正在以管理员身份重启…' });
-          isQuitting = true;
+          skipStopOnQuit = true;
           setTimeout(() => app.quit(), 150);
         },
       );
@@ -231,8 +267,26 @@ if (cli.helper) {
     });
 
     mainWindow.setMenuBarVisibility(false);
+    let windowShown = false;
+    const showWindow = (reason: string) => {
+      if (windowShown || !mainWindow) return;
+      windowShown = true;
+      appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), `Window shown (${reason})`);
+      mainWindow.show();
+    };
+    // ready-to-show 在部分环境可能迟迟不触发；兜底确保控制台窗口一定能出现。
+    const showFallback = setTimeout(() => showWindow('fallback'), 5000);
+    showFallback.unref?.();
     mainWindow.once('ready-to-show', () => {
-      mainWindow?.show();
+      clearTimeout(showFallback);
+      showWindow('ready-to-show');
+    });
+    mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedUrl) => {
+      appendRotatingLog(
+        path.join(dataRoot, 'logs', 'gui.log'),
+        `Window load failed: ${errorCode} ${errorDescription} ${validatedUrl}`,
+      );
+      showWindow('load-failed');
     });
 
     const devServerUrl = process.env.KIRI_DEV_URL;
@@ -243,17 +297,10 @@ if (cli.helper) {
     }
 
     mainWindow.on('close', (event) => {
-      if (isQuitting) return;
+      if (quitReady) return;
       event.preventDefault();
       mainWindow?.hide();
-      mainWindow?.setSkipTaskbar(true);
-      if (!shownTrayHint && tray) {
-        shownTrayHint = true;
-        tray.displayBalloon({
-          title: 'Kiri 可狸',
-          content: '窗口已最小化到系统托盘，双击图标可重新打开。',
-        });
-      }
+      appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Window hidden to tray');
     });
 
     mainWindow.on('closed', () => {
@@ -262,132 +309,21 @@ if (cli.helper) {
   };
 
   const createTray = () => {
-    const iconPath = resolveAssetPath('kiri.png');
-    const trayIcon = fs.existsSync(iconPath)
-      ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 })
-      : nativeImage.createEmpty();
-
-    tray = new Tray(trayIcon);
-    tray.setToolTip('Kiri 可狸');
-    tray.on('double-click', restoreMainWindow);
-
-    const menu = Menu.buildFromTemplate([
-      { label: '显示 Kiri', click: restoreMainWindow },
-      { type: 'separator' },
-      {
-        label: '代理模式',
-        submenu: [
-          {
-            label: '规则分流',
-            click: async () => {
-              if (activeMutationCount > 0) return;
-              await runSerialized(() => setKiriProxyMode(dataRoot, 'Rule'));
-            },
-          },
-          {
-            label: '全部直连',
-            click: async () => {
-              if (activeMutationCount > 0) return;
-              await runSerialized(() => setKiriProxyMode(dataRoot, 'Direct'));
-            },
-          },
-          {
-            label: '国内代理',
-            click: async () => {
-              if (activeMutationCount > 0) return;
-              await runSerialized(() => setKiriProxyMode(dataRoot, 'Domestic'));
-            },
-          },
-          {
-            label: '国外代理',
-            click: async () => {
-              if (activeMutationCount > 0) return;
-              await runSerialized(() => setKiriProxyMode(dataRoot, 'Foreign'));
-            },
-          },
-        ],
-      },
-      {
-        label: '系统代理',
-        submenu: [
-          {
-            label: '开启系统代理',
-            click: async () => {
-              if (activeMutationCount > 0) return;
-              await runSerialized(() => setKiriSystemProxy(dataRoot, true));
-            },
-          },
-          {
-            label: '关闭系统代理',
-            click: async () => {
-              if (activeMutationCount > 0) return;
-              await runSerialized(() => setKiriSystemProxy(dataRoot, false));
-            },
-          },
-        ],
-      },
-      { type: 'separator' },
-      {
-        label: '启动服务',
-        click: async () => {
-          restoreMainWindow();
-          if (!(await canControlPrivilegedService(dataRoot))) {
-            dialog.showMessageBox(mainWindow!, {
-              type: 'info',
-              title: '需要后台服务或管理员权限',
-              message: 'TUN 模式请先点击顶部「安装后台服务」或「管理员重启」；也可关闭 TUN 模式后免提权启动。',
-            });
-            return;
-          }
-          if (activeMutationCount > 0) return;
-          await runSerialized(() => startKiriService(dataRoot));
-        },
-      },
-      {
-        label: '停止服务',
-        click: async () => {
-          restoreMainWindow();
-          if (!(await canControlPrivilegedService(dataRoot))) {
-            dialog.showMessageBox(mainWindow!, {
-              type: 'info',
-              title: '需要后台服务或管理员权限',
-              message: '请先点击顶部「安装后台服务」或「管理员重启」。',
-            });
-            return;
-          }
-          if (activeMutationCount > 0) return;
-          const choice = await dialog.showMessageBox(mainWindow!, {
-            type: 'warning',
-            title: '确认操作',
-            message: '停止服务会中断所有经 Kiri 网关的连接（并自动关闭 Kiri 设置的系统代理）。继续？',
-            buttons: ['取消', '确认停止'],
-            defaultId: 0,
-            cancelId: 0,
-          });
-          if (choice.response === 1) {
-            await runSerialized(() => stopKiriService(dataRoot));
-          }
-        },
-      },
-      { type: 'separator' },
-      {
-        label: '退出',
-        click: () => {
-          if (activeMutationCount > 0) {
-            restoreMainWindow();
-            dialog.showMessageBox(mainWindow!, {
-              type: 'info',
-              title: '操作进行中',
-              message: '当前操作尚未完成，请等待完成后再退出。',
-            });
-            return;
-          }
-          isQuitting = true;
-          app.quit();
-        },
-      },
-    ]);
-    tray.setContextMenu(menu);
+    if (tray) return;
+    const iconPath = resolveAssetPath('kiri.ico');
+    const icon = fs.existsSync(iconPath)
+      ? nativeImage.createFromPath(iconPath)
+      : nativeImage.createFromPath(resolveAssetPath('kiri.png'));
+    tray = new Tray(icon);
+    tray.setToolTip('Kiri（可狸）');
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: '打开主界面', click: () => restoreMainWindow() },
+        { type: 'separator' },
+        { label: '退出 Kiri', click: () => requestQuit() },
+      ]),
+    );
+    tray.on('click', () => restoreMainWindow());
   };
 
   const registerIpcHandlers = () => {
@@ -472,11 +408,8 @@ if (cli.helper) {
 
     const gotLock = app.requestSingleInstanceLock();
     if (!gotLock) {
-      dialog.showMessageBoxSync({
-        type: 'info',
-        title: 'Kiri',
-        message: 'Kiri 控制台已经在运行。\n\n请在任务栏或系统托盘中找到已打开的窗口。',
-      });
+      // 第二个实例只负责唤醒已运行的控制台，退出时不能停止网关。
+      skipStopOnQuit = true;
       app.quit();
       return;
     }
@@ -488,10 +421,30 @@ if (cli.helper) {
     registerIpcHandlers();
     createMainWindow();
     createTray();
+    void runSerialized(() => ensureKiriServiceRunning(dataRoot)).then((res) => {
+      if (!res.ok) {
+        appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), `Action: startService (on launch) skipped: ${res.message}`);
+        if (mainWindow) {
+          void dialog.showMessageBox(mainWindow, {
+            type: 'warning',
+            title: 'Kiri 服务未能启动',
+            message: res.message,
+          });
+        }
+      } else {
+        appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Action: startService (on launch)');
+      }
+    });
+  });
+
+  app.on('before-quit', (event) => {
+    if (quitReady) return;
+    event.preventDefault();
+    requestQuit();
   });
 
   app.on('window-all-closed', () => {
-    if (isQuitting) {
+    if (quitReady) {
       app.quit();
     }
   });

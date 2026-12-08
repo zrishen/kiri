@@ -57,4 +57,4 @@ config/config.json（sing-box 实际加载）
 ## 修改后如何生效
 
 - 在 Kiri 控制台「规则」页修改后，点击「保存并应用」会自动写入 `settings.local.json` 并执行完整重启（重新生成 `config/config.json` 并加载）。
-- 手工编辑 `settings.local.json` 后，在控制台点击「完整重启（含 TUN）」即可重新生成配置并生效（会短暂中断现有连接）。
+- 手工编辑 `settings.local.json` 后，从托盘退出并重新打开控制台（或在规则页执行「保存并应用」）即可重新生成配置并生效（会短暂中断现有连接）。

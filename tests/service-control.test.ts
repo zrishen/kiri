@@ -4,6 +4,8 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { writeJsonAtomic } from '../src/core/atomic-fs';
 import {
+  buildAutostartTaskScript,
+  getGuiLaunchSpec,
   getSupervisorLaunchSpec,
   saveKiriRules,
   writeDiagnosticSnapshot,
@@ -35,6 +37,43 @@ describe('service-control', () => {
     expect(portable.mode).toBe('portable');
     expect(portable.executable).toBe('D:\\Portable\\Kiri.exe');
     expect(portable.args).toEqual(['--supervisor', '--root', 'D:\\code\\kiri']);
+  });
+
+  it('builds a console launch spec for autostart without supervisor or node mode', () => {
+    const portable = getGuiLaunchSpec(
+      'D:\\code\\kiri',
+      { PORTABLE_EXECUTABLE_FILE: 'D:\\Portable\\Kiri.exe' },
+      'C:\\Temp\\random\\Kiri.exe',
+      'C:\\Temp\\random\\resources\\app.asar',
+    );
+    expect(portable.executable).toBe('D:\\Portable\\Kiri.exe');
+    expect(portable.args).toEqual(['--root', 'D:\\code\\kiri']);
+
+    const unpacked = getGuiLaunchSpec(
+      'D:\\code\\kiri',
+      {},
+      'D:\\Apps\\Kiri\\Kiri.exe',
+      'D:\\Apps\\Kiri\\resources\\app.asar',
+    );
+    expect(unpacked.executable).toBe('D:\\Apps\\Kiri\\Kiri.exe');
+    expect(unpacked.args).toEqual(['--root', 'D:\\code\\kiri']);
+
+    const dev = getGuiLaunchSpec('D:\\code\\kiri', {}, 'D:\\electron\\electron.exe', 'D:\\code\\kiri');
+    expect(dev.executable).toBe('D:\\electron\\electron.exe');
+    expect(dev.args).toEqual(['D:\\code\\kiri', '--root', 'D:\\code\\kiri']);
+  });
+
+  it('registers autostart against the console window instead of the headless supervisor', () => {
+    const script = buildAutostartTaskScript('D:\\code\\kiri', {
+      executable: 'D:\\Portable\\Kiri.exe',
+      args: ['--root', 'D:\\code\\kiri'],
+    });
+    expect(script).toContain("Register-ScheduledTask -TaskName 'KiriService'");
+    expect(script).toContain(
+      "-Execute 'D:\\Portable\\Kiri.exe' -Argument '\"--root\" \"D:\\code\\kiri\"' -WorkingDirectory 'D:\\code\\kiri'",
+    );
+    expect(script).not.toContain('--supervisor');
+    expect(script).not.toContain('ELECTRON_RUN_AS_NODE');
   });
 
   it('validates and saves routing rules into settings.local.json', () => {

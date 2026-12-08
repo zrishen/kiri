@@ -15,8 +15,9 @@ npm run pack:exe        # 打包便携单文件版：work/release/Kiri.exe
 
 ## 服务生命周期与重启边界
 
-- **仅重启网关（不中断 TUN）**：在控制台点击「仅重启网关」，向 `state/gateway-restart.request` 写入请求，由常驻守护进程（`dist/core/supervisor.js`）重启 `gateway-worker.js` 并等待新 PID 与 `8799` 就绪，结果记录至 `state/gateway-restart.json`。`sing-box` 核心与 TUN 保持运行。
-- **完整重启（含 TUN）**：涉及 `config/settings.local.json` 规则修改、`supervisor.ts`、TUN 或系统路由变更时，在控制台管理员权限下执行「完整重启（含 TUN）」，同一流程内连续完成停止与启动，等待 `8799`、`12540` 与 `Phase=running`，结果记录至 `state/service-restart.json`。
+- **控制台生命周期**：打开控制台即自动启动网关；点击窗口关闭按钮只隐藏到系统托盘，网关保持运行；从托盘菜单「退出 Kiri」才停止服务、断开 TUN 并清理 Kiri 设置的系统代理。开机自启在登录时打开控制台。
+- **仅重启网关（不中断 TUN）**：控制台已不提供按钮；需要时直接向 `state/gateway-restart.request` 写入请求，由常驻守护进程（`dist/core/supervisor.js`）重启 `gateway-worker.js` 并等待新 PID 与 `8799` 就绪，结果记录至 `state/gateway-restart.json`。`sing-box` 核心与 TUN 保持运行。
+- **完整重启（含 TUN）**：涉及 `config/settings.local.json` 规则修改、`supervisor.ts`、TUN 或系统路由变更时，从托盘退出并重新打开控制台，或在规则页执行「保存并应用」；后者在同一流程内连续完成停止与启动，等待 `8799`、`12540` 与 `Phase=running`，结果记录至 `state/service-restart.json`。
 - **手动停止守护进程**：向 `state/service.stop` 写入任意内容，守护进程会在 1 秒内优雅停止 `gateway-worker.js` 与 `sing-box.exe`、刷新系统 DNS 缓存并更新 `state/status.json` 为 `Phase=stopped`。
 
 ## 订阅、节点与入口目录

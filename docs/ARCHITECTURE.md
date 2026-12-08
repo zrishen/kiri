@@ -20,7 +20,7 @@
 
 | 路径 | 职责 |
 |---|---|
-| `src/main/index.ts` | Electron 主进程：窗口/托盘管理、IPC 串行调度、UAC 提权、`--snapshot` / `--supervisor` 入口 |
+| `src/main/index.ts` | Electron 主进程：窗口生命周期（打开即启动、关闭隐藏到托盘、托盘退出即停止）、IPC 串行调度、UAC 提权、`--snapshot` / `--supervisor` 入口 |
 | `src/main/preload.ts` | 安全上下文桥接（`contextIsolation: true`、`sandbox: true`） |
 | `src/renderer/App.tsx` | React 19 四页控制台界面（概览、节点、订阅、规则） |
 | `src/core/supervisor.ts` | 常驻守护进程：单实例锁、TUN 冲突监测、sing-box 与网关进程监督、配置定期刷新 |
@@ -41,11 +41,11 @@
 
 Kiri 复用自身的 `Kiri.exe`（通过 `ELECTRON_RUN_AS_NODE=1` 运行纯 Node，或在便携单文件形态下通过 `--supervisor` 入口运行），将控制面与数据面拆分为三个进程：
 
-1. **桌面控制台（Electron UI）**：按需打开或最小化到托盘，退出控制台不影响后台服务。
+1. **桌面控制台（Electron UI）**：打开控制台即拉起守护进程；关闭窗口隐藏到托盘，网关继续运行，从托盘退出才停止网关。开机自启在登录时打开控制台。
 2. **守护进程（`supervisor.js`）**：管理员权限常驻，监督 `sing-box.exe`（持有 `tun` 网卡）与 `gateway-worker.js`。
 3. **网关工作进程（`gateway-worker.js`）**：唯一监听 `127.0.0.1:8799` 的进程，把 HTTP、CONNECT 和 SOCKS5 原样转发到 `127.0.0.1:12550`（sing-box mixed 入站）；异常退出后约 500 ms 由守护进程自动拉起。
 
-控制台中的「仅重启网关」通过 `state/gateway-restart.request` 通知守护进程只重启 `gateway-worker.js`，sing-box 核心和 TUN 保持运行；涉及配置生成、TUN 或路由变更时，使用「完整重启（含 TUN）」在同一流程内连续完成停止与启动，并把结果写入 `state/service-restart.json`。
+控制台不再提供启停/重启按钮。维护时可直接向 `state/gateway-restart.request` 写入请求，由守护进程只重启 `gateway-worker.js`，sing-box 核心和 TUN 保持运行；需要完整重启时从托盘退出并重新打开控制台，或在规则页执行「保存并应用」，后者会在同一流程内连续完成停止与启动，并把结果写入 `state/service-restart.json`。
 
 ## 配置层次
 

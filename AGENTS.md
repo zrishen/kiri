@@ -21,14 +21,14 @@ Kiri（可狸）生产是单网关工作进程直接监听 `8799`（`dist/core/g
 5. 分开判断本地行为与真实网络/上游行为；端口正在监听不等于路由、进程监督或数据完整性正常。
 6. 无法安全建立完整影子环境时，不得声称已完成影子验证；应补充静态检查、配置差异检查和专项测试，并明确剩余风险。
 7. 不把订阅 URL、密钥、Cookie、Authorization、提示词、请求正文或 `controller-secret.txt` 写入日志、测试夹具或提交。
-8. 桌面控制台的自动化验证使用 `Kiri.exe --root <影子目录> --snapshot <输出文件>`（注意清除继承自宿主 IDE 的 `ELECTRON_RUN_AS_NODE` 环境变量），不得在自动化验证中触发启动、停止、重启、切换节点等变更动作；GUI 内点击这些按钮等同生产操作，只能由用户在场执行。
+8. 桌面控制台的自动化验证使用 `Kiri.exe --root <影子目录> --snapshot <输出文件>`（注意清除继承自宿主 IDE 的 `ELECTRON_RUN_AS_NODE` 环境变量），不得在自动化验证中触发生产控制台的启动、停止、重启、切换节点等变更动作；如需验证窗口生命周期，只能使用影子 root、非生产端口并关闭 TUN、系统代理、路由与 DNS 修改，GUI 内的变更操作仍等同生产操作，只能由用户在场执行。
 
 ## 构建与发布
 
 - 构建检查与单测：`npm run build`、`npx tsc --noEmit`、`npm test`。
 - 打包解压目录版：`npm run pack:dir`（产物 `work/release/win-unpacked/Kiri.exe`）；打包单文件便携版：`npm run pack:exe`（产物 `work/release/Kiri.exe`）。打包不重启服务和 TUN。
-- 仅修改网关工作进程逻辑（`src/core/gateway-*.ts`、`status-monitor.ts`、`latency-selector.ts` 等）：由用户在控制台点击「仅重启网关」，sing-box 核心和 TUN 保持运行。
-- 修改守护进程（`supervisor.ts`）、配置生成（`config-generator.ts`）、TUN 或系统路由：由用户在管理员权限下于控制台执行「完整重启（含 TUN）」，结果写入 `state/service-restart.json`。
+- 仅修改网关工作进程逻辑（`src/core/gateway-*.ts`、`status-monitor.ts`、`latency-selector.ts` 等）：控制台已无「仅重启网关」按钮；确有必要时由用户确认后向 `state/gateway-restart.request` 写入请求，守护进程只重启网关工作进程，sing-box 核心和 TUN 保持运行。
+- 修改守护进程（`supervisor.ts`）、配置生成（`config-generator.ts`）、TUN 或系统路由：控制台已无「完整重启」按钮；由用户从托盘退出并重新打开控制台完成一次完整停止与启动（会短暂中断连接），规则页「保存并应用」触发的完整重启结果写入 `state/service-restart.json`。
 - 执行服务重启前确认没有必须保留的长流；若 AI 会话自身经过生产网关，先说明死锁风险并取得用户确认。
 - 替换后验证 `8799`、网关进程、sing-box 核心、健康检查和一次代表性端到端请求；失败立即止损、保留日志并回滚到已确认版本。
 - 报告实际验证过的修订、命令、测试结果和未覆盖风险。

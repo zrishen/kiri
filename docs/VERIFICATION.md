@@ -11,7 +11,7 @@
 | 路由与配置生成 | 域名列表校验脱敏、入口历史淘汰与前 3 入口 `urltest` 渲染、三路分流 `sing-box` 配置生成 |
 | 选线与重载策略 | 健康评分、迟滞切换、两轮观察、指数退避与安全重载判定 |
 | 独立打包与影子验证 | `win-unpacked/Kiri.exe` 与单文件便携版 `Kiri.exe` 内置 `sing-box.exe`、`--snapshot` 离线只读快照、宿主冲突 TUN（如 `Meta`）识别、`ELECTRON_RUN_AS_NODE=1` 拉起打包内 `gateway-worker.js` 与 `resolveSingBoxBinary` |
-| 分发形态适配 | 解压目录版（`ELECTRON_RUN_AS_NODE=1`）与单文件便携版（`PORTABLE_EXECUTABLE_FILE` + `--supervisor`）后台守护与自启路径解析 |
+| 分发形态适配 | 解压目录版（`ELECTRON_RUN_AS_NODE=1`）与单文件便携版（`PORTABLE_EXECUTABLE_FILE` + `--supervisor`）守护进程路径解析；自启任务拉起控制台窗口的路径解析 |
 
 ## 重要行为
 

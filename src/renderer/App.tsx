@@ -156,6 +156,8 @@ export function App() {
   const [tunSwitching, setTunSwitching] = useState(false);
   const tunSwitchTargetRef = useRef<boolean | null>(null);
   const tunSwitchTimerRef = useRef<number | null>(null);
+  const [optimisticAutostart, setOptimisticAutostart] = useState<boolean | null>(null);
+  const autostartTimerRef = useRef<number | null>(null);
   const [delays, setDelays] = useState<Record<string, NodeDelayResult>>({});
   const [testingNodes, setTestingNodes] = useState(false);
   const cancelTestRef = useRef(false);
@@ -183,6 +185,8 @@ export function App() {
   const tunEnabled = optimisticTun ?? Boolean(snap?.network.tunEnabled);
   const systemProxyOn = optimisticSystemProxy ?? Boolean(snap?.systemProxy.ownedByKiri);
   const canOperate = !isBusy;
+  const autostartOn =
+    optimisticAutostart ?? Boolean(snap?.autostart.installed && snap.autostart.enabled);
   const isServiceRunning = Boolean(snap?.service.phase === 'running' && snap?.ports.publicOpen);
   const currentProxyMode = optimisticProxyMode ?? normalizeUiProxyMode(snap?.mode.proxy);
 
@@ -315,6 +319,27 @@ export function App() {
     },
     [refresh, showTransientStatus],
   );
+
+  const handleAutostartToggle = () => {
+    if (!canOperate) return;
+    const next = !autostartOn;
+    setOptimisticAutostart(next);
+    if (autostartTimerRef.current !== null) window.clearTimeout(autostartTimerRef.current);
+    autostartTimerRef.current = window.setTimeout(() => {
+      autostartTimerRef.current = null;
+      setOptimisticAutostart(null);
+    }, 15_000);
+    void runAction(next ? '启用开机自启' : '关闭开机自启', () =>
+      next ? window.kiri.enableAutostart() : window.kiri.disableAutostart(),
+    ).then((res) => {
+      if (res.ok) return;
+      if (autostartTimerRef.current !== null) {
+        window.clearTimeout(autostartTimerRef.current);
+        autostartTimerRef.current = null;
+      }
+      setOptimisticAutostart(null);
+    });
+  };
 
   const askConfirm = (message: string, onConfirm: () => void, danger = false) => {
     setConfirmState({ message, onConfirm, danger });
@@ -635,30 +660,6 @@ export function App() {
     showTransientStatus('已自动去壳并格式化 JSON。', false);
   };
 
-  const heroOrbClass = isServiceRunning
-    ? 'running'
-    : snap?.service.phase === 'blocked'
-      ? 'blocked'
-      : 'stopped';
-
-  const intakeSummary = useMemo(() => {
-    if (!snap) return '—';
-    const items: string[] = [];
-    if (snap.network.tunEnabled) {
-      items.push(snap.network.tunUp ? `TUN 已接管 (${snap.network.tunName})` : 'TUN 已开启');
-    }
-    if (snap.systemProxy.ownedByKiri) {
-      items.push(`系统代理 :${snap.ports.publicPort}`);
-    }
-    if (items.length === 0) {
-      items.push(`仅本地代理 127.0.0.1:${snap.ports.publicPort}`);
-    }
-    if (snap.network.tunEnabled && snap.network.otherTun) {
-      items.push(`检测到冲突 TUN: ${snap.network.otherTun}`);
-    }
-    return items.join(' · ');
-  }, [snap]);
-
   const showToast = statusVisible && Boolean(statusMessage);
 
   return (
@@ -718,7 +719,7 @@ export function App() {
             <div className="page-title">{PAGE_META[tab].title}</div>
           </div>
           <div className="top-actions">
-            <span className="updated-text">{lastUpdated}</span>
+            <span className="updated-text">{isBusy ? `${busyAction}…` : lastUpdated}</span>
             <button className="btn btn-secondary sm" disabled={isBusy} onClick={() => void refresh(true)}>
               刷新状态
             </button>
@@ -732,73 +733,6 @@ export function App() {
         <div className={`content-wrap ${tab === 'nodes' || tab === 'rules' ? 'no-scroll' : ''}`}>
           {tab === 'overview' && (
             <div className="overview-stack">
-              {/* Hero Status & Primary Service Controls */}
-              <section className="hero-card">
-                <div className="hero-left">
-                  <div className={`hero-orb ${heroOrbClass}`}>
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-                      <path
-                        d="M12 3v9M18.36 6.64a9 9 0 1 1-12.73 0"
-                        stroke="currentColor"
-                        strokeWidth="2.2"
-                        strokeLinecap="round"
-                      />
-                    </svg>
-                  </div>
-                  <div style={{ minWidth: 0 }}>
-                    <div className="hero-title-row">
-                      <span className="hero-status">
-                        {tunSwitching
-                          ? '正在切换 TUN 模式…'
-                          : isServiceRunning
-                            ? '服务运行中'
-                            : formatPhase(snap?.service.phase || '')}
-                      </span>
-                      <span className={`pill ${isServiceRunning ? 'ok' : 'accent'}`}>
-                        {formatProxyMode(currentProxyMode)}
-                      </span>
-                    </div>
-                    <div className="hero-meta">
-                      <span>{tunSwitching ? '正在重启服务，完成后自动刷新' : intakeSummary}</span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="hero-actions">
-                  {!isServiceRunning ? (
-                    <button
-                      className="btn btn-primary"
-                      disabled={!canOperate || tunSwitching}
-                      onClick={() => void runAction('启动服务', () => window.kiri.startService())}
-                    >
-                      启动服务
-                    </button>
-                  ) : (
-                    <button
-                      className="btn btn-danger"
-                      disabled={!canOperate || tunSwitching}
-                      onClick={() => void runAction('停止服务', () => window.kiri.stopService())}
-                    >
-                      停止服务
-                    </button>
-                  )}
-                  <button
-                    className="btn btn-secondary"
-                    disabled={!canOperate || tunSwitching}
-                    onClick={() => void runAction('重启网关', () => window.kiri.restartGateway())}
-                  >
-                    重启网关
-                  </button>
-                  <button
-                    className="btn btn-secondary"
-                    disabled={!canOperate || tunSwitching}
-                    onClick={() => void runAction('重启服务', () => window.kiri.restartService())}
-                  >
-                    {tunEnabled ? '完整重启' : '重启服务'}
-                  </button>
-                </div>
-              </section>
-
               {/* 4-Mode Selector Card */}
               <section className="card">
                 <div className="card-head">
@@ -881,13 +815,13 @@ export function App() {
                       <div className="switch-title">
                         <span>系统代理</span>
                       </div>
-                      <div className="switch-desc">
-                        {systemProxyOn
-                          ? `已接管 127.0.0.1:${snap?.ports.publicPort ?? 8799}`
-                          : snap?.systemProxy.enabled
-                            ? `当前为 ${snap.systemProxy.server || '其他代理'}`
-                            : '接管浏览器等应用流量'}
-                      </div>
+                      {(systemProxyOn || snap?.systemProxy.enabled) && (
+                        <div className="switch-desc">
+                          {systemProxyOn
+                            ? `已接管 127.0.0.1:${snap?.ports.publicPort ?? 8799}`
+                            : `当前为 ${snap?.systemProxy.server || '其他代理'}`}
+                        </div>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -918,17 +852,12 @@ export function App() {
                   </div>
 
                   <div className="switch-item">
-                    <div>
-                      <div className="switch-title">
-                        <span>TUN 模式</span>
-                        {tunEnabled && snap?.network.tunUp && <span className="pill ok">运行中</span>}
-                        {tunEnabled && snap?.network.otherTun && (
-                          <span className="pill warn">冲突：{snap.network.otherTun}</span>
-                        )}
-                      </div>
-                      <div className="switch-desc">
-                        {tunEnabled ? '全机透明接管已开启' : '接管本机全部应用流量'}
-                      </div>
+                    <div className="switch-title">
+                      <span>TUN 模式</span>
+                      {tunEnabled && snap?.network.tunUp && <span className="pill ok">运行中</span>}
+                      {tunEnabled && snap?.network.otherTun && (
+                        <span className="pill warn">冲突：{snap.network.otherTun}</span>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -1006,44 +935,18 @@ export function App() {
                   <div className="divider" />
 
                   <div className="row-gap" style={{ justifyContent: 'space-between' }}>
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 13 }}>开机自启</div>
-                      <div className="card-hint">
-                        {snap?.autostart.installed ? `状态：${snap.autostart.state || '已注册'}` : '未注册'}
-                      </div>
-                    </div>
-                    <div className="row-gap">
-                      <button
-                        className="btn btn-secondary sm"
-                        disabled={!canOperate}
-                        onClick={() => void runActionFast(() => window.kiri.enableAutostart())}
-                      >
-                        启用
-                      </button>
-                      <button
-                        className="btn btn-danger sm"
-                        disabled={!canOperate}
-                        onClick={() => void runActionFast(() => window.kiri.disableAutostart())}
-                      >
-                        关闭
-                      </button>
-                      {snap?.helper.installed && (
-                        <button
-                          className="btn btn-ghost sm"
-                          disabled={!canOperate}
-                          title="移除后台提权计划任务 KiriHelper"
-                          onClick={() =>
-                            askConfirm(
-                              '移除后台提权服务后，下次开启 TUN 时会再次弹出一次授权确认。继续？',
-                              () => void runAction('卸载后台提权', () => window.kiri.uninstallHelperService()),
-                              true,
-                            )
-                          }
-                        >
-                          卸载提权
-                        </button>
-                      )}
-                    </div>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>开机自启</div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autostartOn}
+                      aria-label="开机自启"
+                      className={`toggle-switch ${autostartOn ? 'on' : ''}`}
+                      disabled={!canOperate}
+                      onClick={handleAutostartToggle}
+                    >
+                      <span className="toggle-knob" />
+                    </button>
                   </div>
                 </section>
               </div>
@@ -1209,7 +1112,7 @@ export function App() {
                   )}
                 </div>
 
-                {nodeMode === 'auto' ? (
+                {nodeMode === 'auto' && (
                   <button
                     type="button"
                     className="btn btn-primary sm"
@@ -1218,10 +1121,6 @@ export function App() {
                   >
                     立即优选
                   </button>
-                ) : (
-                  <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    点击列表任意节点即切换并固定
-                  </span>
                 )}
               </div>
             </div>
@@ -1405,9 +1304,6 @@ export function App() {
                     ))}
                   </div>
                 </div>
-                <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 'auto' }}>
-                  优先匹配下方三份白名单，其余走「{formatDefaultRoute(defaultRoute)}」
-                </span>
               </div>
 
               <div className="rules-columns">
