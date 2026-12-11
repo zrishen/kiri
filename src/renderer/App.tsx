@@ -1425,15 +1425,6 @@ export function App() {
 
                   <div className="settings-row">
                     <div className="settings-copy">
-                      <div className="settings-title">关闭窗口</div>
-                      <div className="settings-desc">
-                        关闭窗口会隐藏到托盘，Kiri 继续运行；在托盘菜单选择「退出 Kiri」才会停止服务。
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="settings-row">
-                    <div className="settings-copy">
                       <div className="settings-title">关于</div>
                       <div className="settings-desc">
                         Kiri {appInfo?.version ?? '—'} · GPL-3.0-or-later
@@ -1985,8 +1976,8 @@ export function App() {
                           </button>
                         </div>
 
-                        {domesticForm.tlsEnabled && (
-                          <div className="form-grid">
+                        <div className="form-grid">
+                          {domesticForm.tlsEnabled && (
                             <div className="field">
                               <label className="field-label" htmlFor="domestic-sni">
                                 SNI / 服务器名称（可选）
@@ -2000,10 +1991,8 @@ export function App() {
                                 spellCheck={false}
                               />
                             </div>
-                          </div>
-                        )}
+                          )}
 
-                        <div className="form-grid">
                           <div className="field">
                             <label className="field-label" htmlFor="domestic-transport">
                               传输方式
