@@ -1585,3 +1585,106 @@ button,
   width: 0;
   height: 0;
 }
+
+/* Vertical fill: overview and upstreams pages */
+.overview-stack,
+.upstreams-stack {
+  flex: 1;
+  min-height: 0;
+}
+
+.overview-grid {
+  flex: 1;
+  min-height: 0;
+}
+
+.overview-grid > .card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.overview-grid > .card:first-child > .switch-item {
+  flex: 1;
+}
+
+.stat-tiles {
+  flex: 1;
+  grid-auto-rows: minmax(0, 1fr);
+}
+
+.stat-tile {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.upstreams-stack > .card:last-child {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.upstreams-stack > .card:last-child .domestic-actions {
+  margin-top: auto;
+  padding-top: 14px;
+}
+
+/* Compact spacing for the 980x680 minimum window height */
+@media (max-height: 750px) {
+  .top-bar {
+    padding-bottom: 10px;
+  }
+
+  .content-wrap {
+    padding: 0 26px 14px;
+  }
+
+  .card {
+    padding: 14px 18px;
+  }
+
+  .card-head {
+    margin-bottom: 10px;
+  }
+
+  .overview-stack,
+  .upstreams-stack {
+    gap: 12px;
+  }
+
+  .switch-item {
+    padding: 10px 14px;
+  }
+
+  .mode-card-btn {
+    padding: 12px 14px;
+  }
+
+  .domestic-form {
+    gap: 10px;
+  }
+
+  .form-grid {
+    gap: 8px 14px;
+  }
+
+  .form-toggle-row {
+    padding: 10px 14px;
+  }
+
+  .domestic-actions {
+    padding-top: 10px;
+  }
+
+  .sub-summary {
+    margin-top: 10px;
+    padding: 10px 12px;
+  }
+
+  .input,
+  .select {
+    height: 34px;
+  }
+}
