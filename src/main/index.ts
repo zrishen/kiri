@@ -28,6 +28,7 @@ import {
   uninstallKiriHelperService,
   writeDiagnosticSnapshot,
 } from '../core/service-control';
+import { loadNodeDelays } from '../core/node-delays';
 import { createSerialQueue } from '../core/serial-queue';
 import { resolveDataRoot, saveRememberedRoot } from '../core/settings';
 import { runSupervisor } from '../core/supervisor';
@@ -360,6 +361,7 @@ if (cli.helper) {
       runSerialized(() => applyKiriAutoSelection(dataRoot, scope, Boolean(scanNow))),
     );
     ipcMain.handle('kiri:probe-node-delay', (_e, tag: string) => probeSingleNodeDelay(dataRoot, tag));
+    ipcMain.handle('kiri:get-node-delays', () => loadNodeDelays(dataRoot));
     ipcMain.handle(
       'kiri:save-rules',
       (
