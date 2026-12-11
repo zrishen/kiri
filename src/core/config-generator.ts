@@ -4,9 +4,10 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { readJsonSafe, readTextSafe, stableStringify, writeJsonAtomic, writeTextAtomic } from './atomic-fs';
 import { getAdapterDnsServers, isPhysicalAdapterUp } from './network';
-import { loadSettings, resolveSingBoxBinary } from './settings';
+import { DEFAULT_SETTINGS, loadSettings, resolveSingBoxBinary } from './settings';
 import { OutboundsPayload } from './subscription';
 import { loadRuntimeOutbounds, mergeRuntimeOutbounds } from './runtime-outbounds';
+import { HEALTH_CHECK_DOWNLOAD_DOMAIN } from '../shared/domains';
 import { DefaultRoute, ProxyMode } from '../shared/types';
 
 export function normalizeDefaultRoute(raw: unknown, hasDomestic: boolean): DefaultRoute {
@@ -74,7 +75,14 @@ export async function generateSingBoxConfig(
   const secret = ensureControllerSecret(root);
   const directDomains = (settings.DirectDomains || []).map((d) => String(d).trim()).filter(Boolean);
   const domesticDomains = (settings.DomesticDomains || []).map((d) => String(d).trim()).filter(Boolean);
-  const foreignDomains = (settings.ForeignDomains || []).map((d) => String(d).trim()).filter(Boolean);
+  // Built-in foreign domains are always merged in so existing installations get
+  // new defaults on upgrade; user entries are appended and never removed.
+  const foreignDomains = Array.from(
+    new Set([
+      ...DEFAULT_SETTINGS.ForeignDomains,
+      ...(settings.ForeignDomains || []).map((d) => String(d).trim()).filter(Boolean),
+    ]),
+  );
 
   const domesticRaw = settings.DomesticUpstream || {};
   const domesticType = String(domesticRaw.type || '').trim();
@@ -166,6 +174,9 @@ export async function generateSingBoxConfig(
     { action: 'sniff', timeout: '300ms' },
     { ip_is_private: true, action: 'route', outbound: 'direct' },
     { domain_suffix: ['lan', 'local'], action: 'route', outbound: 'direct' },
+    // Pin the health-check download probe to the selected foreign node so it
+    // cannot fall through to the Rule-mode domestic fallback.
+    { domain_suffix: [HEALTH_CHECK_DOWNLOAD_DOMAIN], action: 'route', outbound: 'sakura' },
     { clash_mode: 'Direct', action: 'route', outbound: 'direct' },
     { clash_mode: 'Domestic', action: 'route', outbound: hasDomestic ? 'domestic' : 'direct' },
     { clash_mode: 'Foreign', action: 'route', outbound: 'sakura' },

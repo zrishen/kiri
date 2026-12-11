@@ -18,6 +18,7 @@ import {
 import { loadSettings } from './settings';
 import { loadRuntimeOutbounds } from './runtime-outbounds';
 import { OutboundsPayload } from './subscription';
+import { HEALTH_CHECK_DOWNLOAD_DOMAIN } from '../shared/domains';
 import { GatewaySettings } from '../shared/types';
 
 // Plain HTTP probes avoid an extra inner TLS handshake, so the measured
@@ -478,14 +479,29 @@ export class LatencySelector {
         name: null,
         manual: true,
         applied: false,
+        error: '未找到节点',
         tested_at: formatLocalIsoTimestamp(),
       });
       return false;
     }
-    const ok1 = await ctrl.setSelector(member.group, member.tag);
-    const ok2 = await ctrl.setSelector('sakura', member.group);
+    let ok1 = false;
+    let ok2 = false;
+    let error = '';
+    try {
+      ok1 = await ctrl.setSelector(member.group, member.tag);
+      if (!ok1) {
+        error = `设置节点组 ${member.group} 失败`;
+      } else {
+        ok2 = await ctrl.setSelector('sakura', member.group);
+        if (!ok2) error = '设置 sakura 选择器失败';
+      }
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
     const applied = ok1 && ok2;
-    this.manualAttempted = sel.node;
+    if (applied) {
+      this.manualAttempted = sel.node;
+    }
     writeJsonAtomic(path.join(this.root, 'state', 'sakura-selection.json'), {
       ok: applied,
       selection_mode: 'manual',
@@ -498,6 +514,7 @@ export class LatencySelector {
       name: member.name,
       manual: true,
       applied,
+      ...(applied ? {} : { error }),
       tested_at: formatLocalIsoTimestamp(),
     });
     return applied;
@@ -518,7 +535,7 @@ export class LatencySelector {
   }> {
     const dl = await httpsViaLocalConnectProxy({
       proxyPort,
-      host: 'speed.cloudflare.com',
+      host: HEALTH_CHECK_DOWNLOAD_DOMAIN,
       urlPath: `/__down?bytes=${HEALTH_BYTES}&health=${Date.now()}`,
       expectedMinBytes: HEALTH_BYTES,
       timeoutMs,
@@ -813,7 +830,7 @@ export class LatencySelector {
         await ctrl.setSelector(fin.group, fin.tag);
         await ctrl.setSelector('sakura', fin.group);
         flushSystemDnsCache();
-        const dlTun = await directHttpsCheck('speed.cloudflare.com', `/__down?bytes=131072&t=${Date.now()}`, 131072, 12_000);
+        const dlTun = await directHttpsCheck(HEALTH_CHECK_DOWNLOAD_DOMAIN, `/__down?bytes=131072&t=${Date.now()}`, 131072, 12_000);
         if (!dlTun.ok) continue;
         const c1 = await directHttpsCheck('chatgpt.com', '/robots.txt', 0, 10_000);
         const c2 = c1.ok ? await directHttpsCheck('chatgpt.com', '/robots.txt', 0, 10_000) : c1;
@@ -901,9 +918,12 @@ export class LatencySelector {
     if (!current) return null;
 
     const timeoutMs = Math.max(3000, Number(this.settings.SakuraProbeTimeoutSeconds ?? 12) * 1000);
+    // The download probe host is pinned to the `sakura` selector by a built-in
+    // route rule in config-generator, so this measures the current node instead
+    // of the Rule-mode domestic fallback.
     const dl = await httpsViaLocalConnectProxy({
       proxyPort: this.settings.MixedPort,
-      host: 'speed.cloudflare.com',
+      host: HEALTH_CHECK_DOWNLOAD_DOMAIN,
       urlPath: `/__down?bytes=${HEALTH_BYTES}&hc=${Date.now()}`,
       expectedMinBytes: HEALTH_BYTES,
       timeoutMs,

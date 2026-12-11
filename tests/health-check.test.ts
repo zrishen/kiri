@@ -1,0 +1,171 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { writeJsonAtomic } from '../src/core/atomic-fs';
+import { generateSingBoxConfig } from '../src/core/config-generator';
+import { LatencySelector } from '../src/core/latency-selector';
+import { loadSettings } from '../src/core/settings';
+import { HEALTH_CHECK_DOWNLOAD_DOMAIN } from '../src/shared/domains';
+
+const servers: http.Server[] = [];
+const roots: string[] = [];
+
+function writeOutbounds(root: string): void {
+  writeJsonAtomic(path.join(root, 'state', 'sakura-outbounds.json'), {
+    version: 2,
+    updated_at: '2026-01-01T00:00:00Z',
+    count: 1,
+    entries: 1,
+    outbounds: [
+      {
+        type: 'trojan',
+        tag: 'sakura-000',
+        server: '198.51.100.5',
+        server_port: 443,
+        password: 'test',
+        tls: { enabled: true, server_name: 'node.test', insecure: false },
+      },
+      {
+        type: 'selector',
+        tag: 'sakura',
+        outbounds: ['sakura-000'],
+        default: 'sakura-000',
+        interrupt_exist_connections: false,
+      },
+    ],
+    names: { 'sakura-000': 'Test Node' },
+    regions: [],
+    region_groups: {
+      '美国': {
+        name: '美国',
+        code: 'us',
+        group: 'sakura-region-us',
+        count: 1,
+        nodes: ['sakura-000'],
+      },
+    },
+    active_region: '美国',
+  });
+}
+
+function makeRoot(): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-health-check-'));
+  roots.push(root);
+  fs.mkdirSync(path.join(root, 'config'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+  return root;
+}
+
+async function listen(server: http.Server): Promise<number> {
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return (server.address() as { port: number }).port;
+}
+
+afterEach(async () => {
+  for (const server of servers.splice(0)) {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  for (const root of roots.splice(0)) {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+describe('health check routing', () => {
+  it('pins the download probe to sakura before clash modes and the domestic fallback', async () => {
+    const root = makeRoot();
+    writeJsonAtomic(path.join(root, 'config', 'settings.json'), {
+      PublicPort: 58800,
+      MixedPort: 52560,
+      DnsPort: 52561,
+      ControllerPort: 52562,
+      TunEnabled: false,
+      PhysicalInterface: '',
+      DirectDomains: [],
+      ForeignDomains: [],
+      DomesticUpstream: {
+        type: 'vless',
+        server: '198.51.100.10',
+        server_port: 443,
+        uuid: '00000000-0000-0000-0000-000000000000',
+      },
+    });
+    writeOutbounds(root);
+
+    const gen = await generateSingBoxConfig(root, {
+      skipSingBoxCheck: true,
+      skipAdapterCheck: true,
+      skipEndpointRefresh: true,
+      directDnsOverride: '192.168.1.1',
+    });
+    const cfg = JSON.parse(fs.readFileSync(gen.configPath, 'utf-8')) as {
+      route: { final: string; rules: Array<Record<string, unknown>> };
+    };
+    const rules = cfg.route.rules;
+    const healthIndex = rules.findIndex(
+      (rule) =>
+        Array.isArray(rule.domain_suffix) &&
+        (rule.domain_suffix as string[]).includes(HEALTH_CHECK_DOWNLOAD_DOMAIN) &&
+        rule.outbound === 'sakura',
+    );
+    expect(healthIndex).toBeGreaterThanOrEqual(0);
+    const directModeIndex = rules.findIndex((rule) => rule.clash_mode === 'Direct');
+    const domesticModeIndex = rules.findIndex((rule) => rule.clash_mode === 'Domestic');
+    expect(healthIndex).toBeLessThan(directModeIndex);
+    expect(healthIndex).toBeLessThan(domesticModeIndex);
+    expect(cfg.route.final).toBe('domestic');
+  });
+
+  it('sends the health download probe to speed.cloudflare.com through the mixed port', async () => {
+    const connects: string[] = [];
+    const mixed = http.createServer();
+    mixed.on('connect', (req, socket) => {
+      connects.push(String(req.url || ''));
+      socket.write('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n');
+      socket.destroy();
+    });
+    const mixedPort = await listen(mixed);
+
+    const controller = http.createServer((req, res) => {
+      const url = String(req.url || '');
+      if (url === '/proxies/sakura') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ type: 'Selector', now: 'sakura-region-us', all: ['sakura-region-us'] }));
+        return;
+      }
+      if (url === '/proxies/sakura-region-us') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ type: 'Selector', now: 'sakura-000', all: ['sakura-000'] }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+    const controllerPort = await listen(controller);
+
+    const root = makeRoot();
+    writeJsonAtomic(path.join(root, 'config', 'settings.json'), {
+      PublicPort: 58801,
+      MixedPort: mixedPort,
+      DnsPort: 52563,
+      ControllerPort: controllerPort,
+      TunEnabled: false,
+      SakuraFailoverOnly: true,
+      SakuraProbeTimeoutSeconds: 2,
+    });
+    fs.writeFileSync(path.join(root, 'state', 'controller-secret.txt'), 'test-secret\n', 'utf-8');
+    writeOutbounds(root);
+    writeJsonAtomic(path.join(root, 'state', 'sakura-health.json'), {
+      next_recovery_at: Math.floor(Date.now() / 1000) + 3600,
+    });
+
+    const selector = new LatencySelector(root, loadSettings(root, false));
+    const record = await selector.healthCheckOnce();
+
+    expect(record).not.toBeNull();
+    expect(record?.tag).toBe('sakura-000');
+    expect(connects).toContain(`${HEALTH_CHECK_DOWNLOAD_DOMAIN}:443`);
+  });
+});

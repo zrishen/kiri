@@ -1,5 +1,9 @@
 const INVALID_DOMAIN_CHARS = /[\s/\\:?#@,;="'<>|*]/;
 
+// Probe host pinned to the foreign selector by a built-in route rule so the
+// health check measures the current node, not the Rule-mode domestic fallback.
+export const HEALTH_CHECK_DOWNLOAD_DOMAIN = 'speed.cloudflare.com';
+
 export interface ParsedDomainResult {
   ok: boolean;
   domains: string[];
