@@ -953,6 +953,14 @@ button,
   white-space: nowrap;
 }
 
+.last-test-line {
+  font-size: 12px;
+  color: var(--text-secondary);
+  text-align: right;
+  margin-top: -4px;
+  white-space: nowrap;
+}
+
 .node-list-body {
   flex: 1;
   min-height: 0;

@@ -73,7 +73,16 @@ export interface NodeDelayResult {
   status: 'untested' | 'testing' | 'ok' | 'timeout' | 'error';
   delayMs: number | null;
   hint: string;
+  timestamp?: string;
 }
+
+export interface NodeDelayCacheEntry {
+  delayMs: number;
+  timestamp: string;
+  status: 'ok';
+}
+
+export type NodeDelayCache = Record<string, NodeDelayCacheEntry>;
 
 export interface DashboardSnapshot {
   root: string;
@@ -201,6 +210,7 @@ export interface KiriApi {
   selectNode(tag: string): Promise<ActionResponse>;
   applyAutoSelection(scope: 'regions' | 'all', scanNow: boolean): Promise<ActionResponse>;
   probeNodeDelay(tag: string): Promise<NodeDelayResult>;
+  getNodeDelays(): Promise<NodeDelayCache>;
   saveRules(
     directDomains: string[],
     foreignDomains: string[],

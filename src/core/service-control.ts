@@ -14,6 +14,7 @@ import {
 import { normalizeDefaultRoute } from './config-generator';
 import { ControllerClient } from './controller-client';
 import { LatencySelector, loadSelectionState, saveSelectionState } from './latency-selector';
+import { recordNodeDelayResult } from './node-delays';
 import {
   detectConflictingTuns,
   detectConflictingTunsAsync,
@@ -1282,7 +1283,9 @@ export async function probeSingleNodeDelay(root: string, tag: string): Promise<N
     return { tag, status: 'error', delayMs: null, hint: '无法读取 controller secret（服务可能未启动）' };
   }
   const ctrl = new ControllerClient(settings.ControllerPort, secret);
-  return ctrl.probeDelay(tag, 'http://connect.rom.miui.com/generate_204', 5000);
+  const result = await ctrl.probeDelay(tag, 'http://connect.rom.miui.com/generate_204', 5000);
+  const cached = recordNodeDelayResult(root, result);
+  return cached ? { ...result, timestamp: cached.timestamp } : result;
 }
 
 export function saveKiriRules(

@@ -63,6 +63,16 @@ function formatPhase(phase: string): string {
   }
 }
 
+function formatTestTimestamp(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  );
+}
+
 function formatDefaultRoute(route: DefaultRoute | string | undefined): string {
   switch (String(route || '').toLowerCase()) {
     case 'domestic':
@@ -198,6 +208,7 @@ export function App() {
   const [optimisticAutostart, setOptimisticAutostart] = useState<boolean | null>(null);
   const autostartTimerRef = useRef<number | null>(null);
   const [delays, setDelays] = useState<Record<string, NodeDelayResult>>({});
+  const [lastDelayTestAt, setLastDelayTestAt] = useState<string | null>(null);
   const [testingNodes, setTestingNodes] = useState(false);
   const [delaySort, setDelaySort] = useState<'none' | 'asc' | 'desc'>('none');
   const [testProgress, setTestProgress] = useState<{
@@ -542,8 +553,13 @@ export function App() {
         const item = targets[cursor];
         cursor += 1;
         const result = await window.kiri.probeNodeDelay(item.tag);
-        if (!cancelTestRef.current && result.status !== 'ok') {
-          failed.push(item.tag);
+        if (!cancelTestRef.current) {
+          if (result.status !== 'ok') {
+            failed.push(item.tag);
+          } else if (result.timestamp) {
+            const testedAt = result.timestamp;
+            setLastDelayTestAt((prev) => (prev && prev > testedAt ? prev : testedAt));
+          }
         }
         done += 1;
         setTestProgress((prev) =>
@@ -579,6 +595,46 @@ export function App() {
     setTestingNodes(false);
     return failed;
   }, []);
+
+  // 进入节点页时读取主进程保存的上次成功测速结果，仅填充本次尚未测过的节点。
+  useEffect(() => {
+    if (tab !== 'nodes') return;
+    let cancelled = false;
+    void window.kiri
+      .getNodeDelays()
+      .then((cache) => {
+        if (cancelled) return;
+        const entries = Object.entries(cache);
+        if (entries.length === 0) return;
+        let latest: string | null = null;
+        for (const [, entry] of entries) {
+          if (latest === null || entry.timestamp > latest) latest = entry.timestamp;
+        }
+        const latestTimestamp = latest;
+        if (latestTimestamp !== null) {
+          setLastDelayTestAt((prev) => (prev && prev > latestTimestamp ? prev : latestTimestamp));
+        }
+        setDelays((prev) => {
+          const next = { ...prev };
+          for (const [tag, entry] of entries) {
+            const current = next[tag];
+            if (current && current.status !== 'untested') continue;
+            next[tag] = {
+              tag,
+              status: 'ok',
+              delayMs: entry.delayMs,
+              hint: `上次测试 ${formatTestTimestamp(entry.timestamp)}`,
+              timestamp: entry.timestamp,
+            };
+          }
+          return next;
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [tab]);
 
   useEffect(() => {
     if (
@@ -1464,6 +1520,12 @@ export function App() {
                 </div>
               </div>
 
+              {lastDelayTestAt && (
+                <div className="last-test-line" title={formatTestTimestamp(lastDelayTestAt)}>
+                  上次测试 {formatTestTimestamp(lastDelayTestAt)}
+                </div>
+              )}
+
               <div className="table-wrap">
                 <div className="node-list-head">
                   <div style={{ textAlign: 'center' }}>状态</div>
@@ -1545,7 +1607,14 @@ export function App() {
                           <div className="node-cell-ellipsis" style={{ fontFamily: 'Consolas, monospace', fontSize: 12 }}>
                             {n.tag}
                           </div>
-                          <div className={delayClass} title={d?.hint || ''}>
+                          <div
+                            className={delayClass}
+                            title={
+                              d?.timestamp
+                                ? `上次测试 ${formatTestTimestamp(d.timestamp)}`
+                                : d?.hint || ''
+                            }
+                          >
                             {delayText}
                           </div>
                         </div>
