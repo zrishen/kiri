@@ -179,6 +179,15 @@ export interface ActionResponse {
   message: string;
 }
 
+export interface AppInfo {
+  version: string;
+  electron: string;
+  node: string;
+  chrome: string;
+  license: string;
+  logsPath: string;
+}
+
 export interface KiriApi {
   getDashboard(forceFull?: boolean): Promise<DashboardSnapshot>;
   startService(): Promise<ActionResponse>;
@@ -213,4 +222,7 @@ export interface KiriApi {
   installHelperService(): Promise<ActionResponse>;
   uninstallHelperService(): Promise<ActionResponse>;
   restartElevated(): Promise<ActionResponse>;
+  getAppInfo(): Promise<AppInfo>;
+  hideWindow(): void;
+  onCloseAttempt(listener: () => void): () => void;
 }
