@@ -138,6 +138,7 @@ export function App() {
   const [snap, setSnap] = useState<DashboardSnapshot | null>(null);
   const [lastUpdated, setLastUpdated] = useState('尚未刷新');
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [statusIsError, setStatusIsError] = useState(false);
   const [statusVisible, setStatusVisible] = useState(false);
@@ -160,6 +161,15 @@ export function App() {
   const autostartTimerRef = useRef<number | null>(null);
   const [delays, setDelays] = useState<Record<string, NodeDelayResult>>({});
   const [testingNodes, setTestingNodes] = useState(false);
+  const [delaySort, setDelaySort] = useState<'none' | 'asc' | 'desc'>('none');
+  const [testProgress, setTestProgress] = useState<{
+    done: number;
+    total: number;
+    startedAt: number;
+    lastAt: number;
+  } | null>(null);
+  const [nodeUndo, setNodeUndo] = useState<{ message: string; onUndo: () => void } | null>(null);
+  const nodeUndoTimerRef = useRef<number | null>(null);
   const cancelTestRef = useRef(false);
   const startupTestedRef = useRef(false);
   const actionEpochRef = useRef(0);
@@ -205,22 +215,43 @@ export function App() {
       window.clearTimeout(statusTimerRef.current);
       statusTimerRef.current = null;
     }
-    statusTimerRef.current = window.setTimeout(
-      () => {
+    // 成功提示自动消失；错误常驻，直到被下一条提示替换或手动关闭。
+    if (!isError) {
+      statusTimerRef.current = window.setTimeout(() => {
         setStatusVisible(false);
         statusTimerRef.current = null;
-      },
-      isError ? 5500 : 2400,
-    );
+      }, 2400);
+    }
   }, []);
 
-  const refresh = useCallback(async (forceFull = false) => {
+  const dismissStatus = useCallback(() => {
+    if (statusTimerRef.current !== null) {
+      window.clearTimeout(statusTimerRef.current);
+      statusTimerRef.current = null;
+    }
+    setStatusVisible(false);
+  }, []);
+
+  const copyText = useCallback(
+    async (text: string, successMessage = '已复制。') => {
+      try {
+        if (!navigator.clipboard) throw new Error('剪贴板不可用');
+        await navigator.clipboard.writeText(text);
+        showTransientStatus(successMessage, false);
+      } catch {
+        showTransientStatus('复制失败，请手动选择文本后复制。', true);
+      }
+    },
+    [showTransientStatus],
+  );
+
+  const refresh = useCallback(async (forceFull = false): Promise<boolean> => {
     const startEpoch = actionEpochRef.current;
     try {
       const next = await window.kiri.getDashboard(forceFull);
       // Drop stale background poll if a user action started or finished mid-flight
       if (startEpoch !== actionEpochRef.current || activeActionRef.current) {
-        return;
+        return false;
       }
       setSnap(next);
       setOptimisticProxyMode((prev) =>
@@ -256,10 +287,23 @@ export function App() {
         setSavedDomesticText(domText);
         editorsInitializedRef.current = true;
       }
+      return true;
     } catch (err) {
       showTransientStatus(`刷新状态失败：${err instanceof Error ? err.message : String(err)}`, true);
+      return false;
     }
   }, [showTransientStatus]);
+
+  const handleRefresh = useCallback(async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      const ok = await refresh(true);
+      if (ok) showTransientStatus('状态已刷新。', false);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [refresh, refreshing, showTransientStatus]);
 
   useEffect(() => {
     void refresh(true);
@@ -361,10 +405,34 @@ export function App() {
     });
   }, [snap?.catalog.nodes, regionFilter, searchQuery]);
 
+  const sortedNodes = useMemo(() => {
+    if (delaySort === 'none') return visibleNodes;
+    const delayOf = (node: { tag: string }): number | null => {
+      const result = delays[node.tag];
+      return result?.status === 'ok' && result.delayMs !== null ? result.delayMs : null;
+    };
+    return [...visibleNodes].sort((a, b) => {
+      const da = delayOf(a);
+      const db = delayOf(b);
+      if (da === null && db === null) return 0;
+      if (da === null) return 1;
+      if (db === null) return -1;
+      return delaySort === 'asc' ? da - db : db - da;
+    });
+  }, [visibleNodes, delays, delaySort]);
+
+  const testEtaSeconds = useMemo(() => {
+    if (!testProgress || testProgress.done === 0) return null;
+    const average = (testProgress.lastAt - testProgress.startedAt) / testProgress.done;
+    return Math.max(0, Math.ceil((average * (testProgress.total - testProgress.done)) / 1000));
+  }, [testProgress]);
+
   const runDelayTests = useCallback(async (targets: Array<{ tag: string }>) => {
     if (targets.length === 0) return [] as string[];
     cancelTestRef.current = false;
     setTestingNodes(true);
+    const startedAt = Date.now();
+    setTestProgress({ done: 0, total: targets.length, startedAt, lastAt: startedAt });
     setDelays((prev) => {
       const copy = { ...prev };
       for (const item of targets) {
@@ -374,8 +442,9 @@ export function App() {
     });
 
     let cursor = 0;
+    let done = 0;
     const failed: string[] = [];
-    const concurrency = Math.min(2, targets.length);
+    const concurrency = Math.min(4, targets.length);
     const workers = Array.from({ length: concurrency }, async () => {
       while (cursor < targets.length && !cancelTestRef.current) {
         const item = targets[cursor];
@@ -384,10 +453,14 @@ export function App() {
         if (!cancelTestRef.current && result.status !== 'ok') {
           failed.push(item.tag);
         }
+        done += 1;
+        setTestProgress((prev) =>
+          prev ? { ...prev, done: Math.min(prev.total, done), lastAt: Date.now() } : prev,
+        );
         setDelays((prev) => ({
           ...prev,
           [item.tag]: cancelTestRef.current
-            ? { tag: item.tag, status: 'untested', delayMs: null, hint: '测试已取消' }
+            ? { tag: item.tag, status: 'untested', delayMs: null, hint: '已取消' }
             : result,
         }));
       }
@@ -400,13 +473,14 @@ export function App() {
         const copy = { ...prev };
         for (const item of targets) {
           if (copy[item.tag]?.status === 'testing') {
-            copy[item.tag] = { tag: item.tag, status: 'untested', delayMs: null, hint: '测试已取消' };
+            copy[item.tag] = { tag: item.tag, status: 'untested', delayMs: null, hint: '已取消' };
           }
         }
         return copy;
       });
     }
     setTestingNodes(false);
+    setTestProgress(null);
     return failed;
   }, []);
 
@@ -445,7 +519,7 @@ export function App() {
 
   const activeNodeDetail = useMemo(() => {
     if (pendingTag) return '切换中…';
-    if (!snap) return '';
+    if (!snap?.node.tag) return '';
     const parts: string[] = [];
     if (snap.node.region && !activeNodeName.includes(snap.node.region)) {
       parts.push(snap.node.region);
@@ -457,6 +531,16 @@ export function App() {
     }
     return parts.join(' · ');
   }, [pendingTag, snap, activeNodeName]);
+
+  const nodeDotClass = useMemo(() => {
+    if (!snap?.node.tag) return 'muted';
+    if (!isServiceRunning) return 'muted';
+    const health = String(snap.node.health || '').toLowerCase();
+    if (!health) return 'muted';
+    if (health === 'healthy' || health === 'ok') return 'ok';
+    if (health === 'degraded' || health === 'low') return 'warn';
+    return 'danger';
+  }, [snap?.node.tag, snap?.node.health, isServiceRunning]);
 
   const domesticSummary = useMemo(() => {
     const dom = snap?.rules.domesticUpstream;
@@ -474,15 +558,42 @@ export function App() {
     return Math.min(100, Math.max(0, Math.round((used / total) * 100)));
   }, [snap?.subscription.usedBytes, snap?.subscription.totalBytes]);
 
+  const showNodeUndo = useCallback((message: string, onUndo: () => void) => {
+    if (nodeUndoTimerRef.current !== null) window.clearTimeout(nodeUndoTimerRef.current);
+    setNodeUndo({ message, onUndo });
+    nodeUndoTimerRef.current = window.setTimeout(() => {
+      nodeUndoTimerRef.current = null;
+      setNodeUndo(null);
+    }, 5000);
+  }, []);
+
   const handleRowSwitch = async (tag: string) => {
-    if (!canOperate || (tag === activeNodeTag && nodeMode === 'manual')) return;
+    if (!canOperate || tag === activeNodeTag) return;
+    const previous = {
+      tag: snap?.node.tag || null,
+      mode: snap?.node.selectionMode || nodeMode,
+      scope: snap?.node.selectionScope || autoScope,
+    };
+    const targetName = snap?.catalog.nodes.find((n) => n.tag === tag)?.name || tag;
     setPendingTag(tag);
     setNodeMode('manual');
-    try {
-      await runActionFast(() => window.kiri.selectNode(tag));
-    } finally {
-      setPendingTag(null);
-    }
+    const res = await runActionFast(() => window.kiri.selectNode(tag));
+    setPendingTag(null);
+    if (!res.ok || !previous.tag || previous.tag === tag) return;
+    showNodeUndo(`已切换到 ${targetName}`, () => {
+      if (nodeUndoTimerRef.current !== null) {
+        window.clearTimeout(nodeUndoTimerRef.current);
+        nodeUndoTimerRef.current = null;
+      }
+      setNodeUndo(null);
+      setNodeMode(previous.mode);
+      setAutoScope(previous.scope);
+      void runActionFast(() =>
+        previous.mode === 'auto'
+          ? window.kiri.applyAutoSelection(previous.scope, false)
+          : window.kiri.selectNode(previous.tag as string),
+      );
+    });
   };
 
   const handleSwitchToAuto = (scope: 'regions' | 'all' = autoScope, scanNow = false) => {
@@ -493,7 +604,7 @@ export function App() {
   };
 
   const handleSwitchToManual = () => {
-    if (!canOperate) return;
+    if (!canOperate || (snap?.catalog.nodes.length ?? 0) === 0) return;
     setNodeMode('manual');
     const target = activeNodeTag || snap?.catalog.nodes[0]?.tag;
     if (target) {
@@ -704,9 +815,9 @@ export function App() {
               <span className={`dot ${tunSwitching ? 'warn' : isServiceRunning ? 'ok' : snap?.service.phase === 'blocked' ? 'warn' : 'danger'}`} />
               <span>{tunSwitching ? '切换中' : isServiceRunning ? '运行中' : formatPhase(snap?.service.phase || '')}</span>
             </div>
-            <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>{formatProxyMode(currentProxyMode)}</span>
+            <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>{formatProxyMode(currentProxyMode)}</span>
           </div>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
             端口 {snap ? snap.ports.publicPort : 8799} · {tunEnabled ? 'TUN' : '本地代理'}
           </div>
         </div>
@@ -720,14 +831,37 @@ export function App() {
           </div>
           <div className="top-actions">
             <span className="updated-text">{isBusy ? `${busyAction}…` : lastUpdated}</span>
-            <button className="btn btn-secondary sm" disabled={isBusy} onClick={() => void refresh(true)}>
-              刷新状态
+            <button
+              className="btn btn-secondary sm"
+              disabled={isBusy || refreshing}
+              onClick={() => void handleRefresh()}
+            >
+              {refreshing ? '刷新中…' : '刷新状态'}
             </button>
           </div>
         </header>
 
         {showToast && statusMessage && (
-          <div className={`inline-notice ${statusIsError ? 'error' : ''}`}>{statusMessage}</div>
+          <div
+            className={`inline-notice ${statusIsError ? 'error' : ''}`}
+            role={statusIsError ? 'alert' : 'status'}
+          >
+            <span className="notice-text">{statusMessage}</span>
+            {statusIsError && (
+              <span className="notice-actions">
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => void copyText(statusMessage, '错误信息已复制。')}
+                >
+                  复制
+                </button>
+                <button type="button" className="link-btn" onClick={dismissStatus}>
+                  关闭
+                </button>
+              </span>
+            )}
+          </div>
         )}
 
         <div className={`content-wrap ${tab === 'nodes' || tab === 'rules' ? 'no-scroll' : ''}`}>
@@ -737,16 +871,16 @@ export function App() {
               <section className="card">
                 <div className="card-head">
                   <div className="card-title">代理模式</div>
-                  {snap?.node.name && (
-                    <button
-                      type="button"
-                      className="pill accent clickable"
-                      onClick={() => setTab('nodes')}
-                      title="点击切换节点"
-                    >
-                      国外节点：{activeNodeName}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="pill accent clickable node-pill"
+                    onClick={() => setTab('nodes')}
+                    title="查看并切换当前节点"
+                    aria-label={`当前节点：${activeNodeName}，前往节点页`}
+                  >
+                    <span className="node-pill-text">当前节点：{activeNodeName}</span>
+                    <span aria-hidden="true">→</span>
+                  </button>
                 </div>
 
                 <div className="mode-grid" role="radiogroup" aria-label="代理模式">
@@ -773,6 +907,8 @@ export function App() {
                     <button
                       key={modeKey}
                       type="button"
+                      role="radio"
+                      aria-checked={currentProxyMode === modeKey}
                       className={`mode-card-btn ${currentProxyMode === modeKey ? 'active' : ''}`}
                       disabled={!canOperate || disabled}
                       title={tip}
@@ -827,6 +963,7 @@ export function App() {
                       type="button"
                       role="switch"
                       aria-checked={systemProxyOn}
+                      aria-label="系统代理"
                       className={`toggle-switch ${systemProxyOn ? 'on' : ''}`}
                       disabled={!canOperate}
                       onClick={() => {
@@ -863,6 +1000,7 @@ export function App() {
                       type="button"
                       role="switch"
                       aria-checked={tunEnabled}
+                      aria-label="TUN 模式"
                       className={`toggle-switch ${tunEnabled ? 'on' : ''}`}
                       disabled={!canOperate || tunSwitching}
                       onClick={() => {
@@ -904,13 +1042,27 @@ export function App() {
                   </div>
 
                   <div className="stat-tiles">
-                    <button type="button" className="stat-tile" onClick={() => setTab('upstreams')}>
+                    <button
+                      type="button"
+                      className="stat-tile"
+                      onClick={() => setTab('upstreams')}
+                      title="前往线路配置"
+                      aria-label="国外节点，前往线路配置"
+                    >
+                      <span className="stat-tile-arrow" aria-hidden="true">→</span>
                       <div className="stat-tile-label">国外节点</div>
                       <div className="stat-tile-value">
                         {snap?.subscription.count ? `${snap.subscription.count} 个可用` : '尚未导入'}
                       </div>
                     </button>
-                    <button type="button" className="stat-tile" onClick={() => setTab('upstreams')}>
+                    <button
+                      type="button"
+                      className="stat-tile"
+                      onClick={() => setTab('upstreams')}
+                      title="前往线路配置"
+                      aria-label="国内代理，前往线路配置"
+                    >
+                      <span className="stat-tile-arrow" aria-hidden="true">→</span>
                       <div className="stat-tile-label">国内代理</div>
                       <div
                         className="stat-tile-value"
@@ -919,14 +1071,28 @@ export function App() {
                         {snap?.mode.domesticConfigured ? '已配置' : '去配置 →'}
                       </div>
                     </button>
-                    <button type="button" className="stat-tile" onClick={() => setTab('rules')}>
+                    <button
+                      type="button"
+                      className="stat-tile"
+                      onClick={() => setTab('rules')}
+                      title="前往分流规则"
+                      aria-label="分流白名单，前往分流规则"
+                    >
+                      <span className="stat-tile-arrow" aria-hidden="true">→</span>
                       <div className="stat-tile-label">分流白名单</div>
                       <div className="stat-tile-value">
                         直 {snap?.mode.directDomains ?? 0} · 内 {snap?.mode.domesticDomains ?? 0} · 外{' '}
                         {snap?.mode.foreignDomains ?? 0}
                       </div>
                     </button>
-                    <button type="button" className="stat-tile" onClick={() => setTab('rules')}>
+                    <button
+                      type="button"
+                      className="stat-tile"
+                      onClick={() => setTab('rules')}
+                      title="前往分流规则"
+                      aria-label="默认兜底，前往分流规则"
+                    >
+                      <span className="stat-tile-arrow" aria-hidden="true">→</span>
                       <div className="stat-tile-label">默认兜底</div>
                       <div className="stat-tile-value">{formatDefaultRoute(snap?.mode.defaultRoute)}</div>
                     </button>
@@ -957,15 +1123,15 @@ export function App() {
             <div className="nodes-page">
               <div className="pinned-node-card">
                 <div className="row-gap" style={{ minWidth: 0 }}>
-                  <span className="dot ok" />
-                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>当前国外节点</span>
+                  <span className={`dot ${nodeDotClass}`} />
+                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>当前节点</span>
                   <strong style={{ fontSize: 14, color: 'var(--text-primary)' }}>{activeNodeName}</strong>
                   <span className={`pill ${nodeMode === 'manual' ? 'accent' : ''}`}>
                     {nodeMode === 'manual' ? '手动固定' : '自动选线'}
                   </span>
                 </div>
                 <span style={{ fontSize: 12, color: 'var(--text-secondary)' }} title={snap?.node.reasons}>
-                  {activeNodeDetail}
+                  {!isServiceRunning ? '服务未运行' : activeNodeDetail}
                 </span>
               </div>
 
@@ -974,6 +1140,7 @@ export function App() {
                   <select
                     className="select"
                     style={{ width: 180 }}
+                    aria-label="地区筛选"
                     value={regionFilter}
                     onChange={(e) => setRegionFilter(e.target.value)}
                   >
@@ -987,6 +1154,7 @@ export function App() {
                   <input
                     className="input"
                     style={{ flex: 1 }}
+                    aria-label="搜索节点"
                     placeholder="搜索节点名称、标签或地区…"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
@@ -994,6 +1162,12 @@ export function App() {
                 </div>
 
                 <div className="row-gap">
+                  {testingNodes && testProgress && (
+                    <span className="test-progress" role="status">
+                      已测 {testProgress.done}/{testProgress.total}
+                      {testEtaSeconds !== null ? ` · 预计剩余 ${testEtaSeconds}s` : ' · 估算中…'}
+                    </span>
+                  )}
                   <button
                     className="btn btn-secondary sm"
                     disabled={!canOperate || testingNodes || visibleNodes.length === 0}
@@ -1020,15 +1194,38 @@ export function App() {
                   <div>节点名称</div>
                   <div>地区</div>
                   <div>标签</div>
-                  <div>延迟</div>
+                  <div>
+                    <button
+                      type="button"
+                      className="head-sort"
+                      aria-label="按延迟排序"
+                      onClick={() =>
+                        setDelaySort((prev) => (prev === 'none' ? 'asc' : prev === 'asc' ? 'desc' : 'none'))
+                      }
+                    >
+                      延迟
+                      <span className="sort-mark" aria-hidden="true">
+                        {delaySort === 'asc' ? '↑' : delaySort === 'desc' ? '↓' : '↕'}
+                      </span>
+                    </button>
+                  </div>
                 </div>
                 <div className="node-list-body">
                   {visibleNodes.length === 0 ? (
                     <div className="node-empty">
-                      暂无可展示节点，请先前往「线路配置」导入订阅
+                      {(snap?.catalog.nodes.length ?? 0) === 0 ? (
+                        <>
+                          <span>暂无可展示节点，请先前往「线路配置」导入订阅</span>
+                          <button type="button" className="link-btn" onClick={() => setTab('upstreams')}>
+                            前往线路配置
+                          </button>
+                        </>
+                      ) : (
+                        <span>没有匹配的节点，请调整地区筛选或搜索关键词。</span>
+                      )}
                     </div>
                   ) : (
-                    visibleNodes.map((n) => {
+                    sortedNodes.map((n) => {
                       const isCurr = n.tag === activeNodeTag;
                       const d = delays[n.tag];
                       let delayText = '—';
@@ -1045,13 +1242,26 @@ export function App() {
                       } else if (d?.status === 'error') {
                         delayText = '失败';
                         delayClass = 'delay-err';
+                      } else if (d?.status === 'untested' && d.hint === '已取消') {
+                        delayText = '已取消';
+                        delayClass = 'delay-muted';
                       }
 
                       return (
                         <div
                           key={n.tag}
                           className={`node-list-row ${isCurr ? 'selected' : ''}`}
+                          role="button"
+                          tabIndex={0}
+                          aria-pressed={isCurr}
+                          aria-label={isCurr ? `当前节点 ${n.name}` : `切换到 ${n.name}`}
                           onClick={() => void handleRowSwitch(n.tag)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              void handleRowSwitch(n.tag);
+                            }
+                          }}
                         >
                           <div style={{ textAlign: 'center' }}>{isCurr && <span className="dot accent" />}</div>
                           <div className="node-cell-ellipsis" title={n.name}>{n.name}</div>
@@ -1074,6 +1284,8 @@ export function App() {
                   <div className="seg-group" role="tablist" aria-label="选线方式">
                     <button
                       type="button"
+                      role="tab"
+                      aria-selected={nodeMode === 'auto'}
                       className={`seg-btn ${nodeMode === 'auto' ? 'active' : ''}`}
                       disabled={!canOperate}
                       onClick={() => handleSwitchToAuto(autoScope, false)}
@@ -1082,8 +1294,10 @@ export function App() {
                     </button>
                     <button
                       type="button"
+                      role="tab"
+                      aria-selected={nodeMode === 'manual'}
                       className={`seg-btn ${nodeMode === 'manual' ? 'active' : ''}`}
-                      disabled={!canOperate}
+                      disabled={!canOperate || (snap?.catalog.nodes.length ?? 0) === 0}
                       onClick={handleSwitchToManual}
                     >
                       手动固定
@@ -1094,6 +1308,8 @@ export function App() {
                     <div className="seg-group" role="tablist" aria-label="自动范围">
                       <button
                         type="button"
+                        role="tab"
+                        aria-selected={autoScope === 'regions'}
                         className={`seg-btn ${autoScope === 'regions' ? 'active' : ''}`}
                         disabled={!canOperate}
                         onClick={() => handleSwitchToAuto('regions', false)}
@@ -1102,6 +1318,8 @@ export function App() {
                       </button>
                       <button
                         type="button"
+                        role="tab"
+                        aria-selected={autoScope === 'all'}
                         className={`seg-btn ${autoScope === 'all' ? 'active' : ''}`}
                         disabled={!canOperate}
                         onClick={() => handleSwitchToAuto('all', false)}
@@ -1116,7 +1334,7 @@ export function App() {
                   <button
                     type="button"
                     className="btn btn-primary sm"
-                    disabled={!canOperate}
+                    disabled={!canOperate || (snap?.catalog.nodes.length ?? 0) === 0}
                     onClick={() => handleSwitchToAuto(autoScope, true)}
                   >
                     立即优选
@@ -1364,6 +1582,15 @@ export function App() {
           )}
         </div>
       </main>
+
+      {nodeUndo && (
+        <div className="undo-toast" role="status">
+          <span>{nodeUndo.message}</span>
+          <button type="button" className="btn btn-secondary sm" onClick={nodeUndo.onUndo}>
+            撤销切换
+          </button>
+        </div>
+      )}
 
       {confirmState && (
         <div className="modal-backdrop" onClick={() => setConfirmState(null)}>
