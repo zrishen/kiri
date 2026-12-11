@@ -1208,19 +1208,29 @@ export async function selectKiriManualNode(root: string, tag: string): Promise<A
   saveSelectionState(root, 'manual', currentSel.scope, tag);
 
   const secret = readTextSafe(path.join(root, 'state', 'controller-secret.txt'), '').trim();
-  if (secret) {
+  let applied = false;
+  let error = '';
+  if (!secret) {
+    error = '控制器密钥不可用，服务可能未运行';
+  } else {
     const ctrl = new ControllerClient(settings.ControllerPort, secret);
     try {
-      await ctrl.setSelector(groupTag, tag, 3000);
-      await ctrl.setSelector('sakura', groupTag, 3000);
-    } catch {
-      // Service may be stopped; persisted to node-selection.json
+      const groupOk = await ctrl.setSelector(groupTag, tag, 3000);
+      if (!groupOk) {
+        error = `设置节点组 ${groupTag} 失败`;
+      } else {
+        const sakuraOk = await ctrl.setSelector('sakura', groupTag, 3000);
+        if (!sakuraOk) error = '设置 sakura 选择器失败';
+        else applied = true;
+      }
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
     }
   }
 
   const nodeName = runtimeName || outbounds.names?.[tag] || tag;
   writeJsonAtomic(path.join(root, 'state', 'sakura-selection.json'), {
-    ok: true,
+    ok: applied,
     selection_mode: 'manual',
     auto_scope: currentSel.scope,
     regions: settings.SakuraSelectionRegions,
@@ -1230,10 +1240,14 @@ export async function selectKiriManualNode(root: string, tag: string): Promise<A
     active_tag: tag,
     name: nodeName,
     manual: true,
-    applied: true,
+    applied,
+    ...(applied ? {} : { error }),
     tested_at: new Date().toISOString(),
   });
 
+  if (!applied) {
+    return { ok: false, message: `已保存手动节点 ${nodeName}，但应用到核心失败：${error}。` };
+  }
   return { ok: true, message: `已切换到节点：${nodeName}` };
 }
 
