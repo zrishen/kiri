@@ -220,7 +220,6 @@ export function App() {
   const [nodeUndo, setNodeUndo] = useState<{ message: string; onUndo: () => void } | null>(null);
   const nodeUndoTimerRef = useRef<number | null>(null);
   const cancelTestRef = useRef(false);
-  const startupTestedRef = useRef(false);
   const actionEpochRef = useRef(0);
   const activeActionRef = useRef(false);
 
@@ -622,31 +621,6 @@ export function App() {
       cancelled = true;
     };
   }, [tab]);
-
-  useEffect(() => {
-    if (
-      tab === 'nodes' &&
-      !startupTestedRef.current &&
-      snap &&
-      snap.service.phase === 'running' &&
-      snap.ports.publicOpen &&
-      snap.ports.controllerOpen &&
-      (!tunEnabled || snap.network.tunUp) &&
-      snap.catalog.nodes.length > 0 &&
-      !testingNodes
-    ) {
-      startupTestedRef.current = true;
-      const timer = window.setTimeout(() => {
-        void runDelayTests(snap.catalog.nodes).then((failed) => {
-          if (failed.length === 0) return;
-          window.setTimeout(() => {
-            void runDelayTests(failed.map((tag) => ({ tag })));
-          }, 5000);
-        });
-      }, 2500);
-      return () => window.clearTimeout(timer);
-    }
-  }, [tab, snap, testingNodes, runDelayTests, tunEnabled]);
 
   const activeNodeTag = pendingTag || snap?.node.tag || null;
   const activeNodeName = useMemo(() => {
