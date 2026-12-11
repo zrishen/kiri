@@ -606,12 +606,12 @@ export async function installKiriHelperService(root: string): Promise<ActionResp
     const ping = await pingHelper(root, 400);
     if (ping.running) {
       cachedHelperInstalled = true;
-      return { ok: true, message: '后台特权通道已就绪，后续免管理员操作。' };
+      return { ok: true, message: '后台服务已就绪，后续免管理员操作。' };
     }
     await new Promise((r) => setTimeout(r, 350));
   }
 
-  return { ok: false, message: '后台服务已注册但未能及时就绪，请检查 logs/helper.log。' };
+  return { ok: false, message: '后台服务已注册但未能及时就绪，请重新安装后台服务。' };
 }
 
 async function ensurePrivilegedOrHelper(
@@ -830,7 +830,7 @@ export async function stopKiriService(root: string): Promise<ActionResponse> {
     }
     await new Promise((r) => setTimeout(r, 400));
   }
-  return { ok: false, message: '等待服务停止超时，请检查 logs/service.log。' };
+  return { ok: false, message: '等待服务停止超时，请稍后重试。' };
 }
 
 export async function restartKiriService(root: string): Promise<ActionResponse> {
@@ -909,7 +909,7 @@ export async function restartKiriService(root: string): Promise<ActionResponse> 
     await new Promise((r) => setTimeout(r, 600));
   }
 
-  const timeoutMsg = '等待服务恢复运行超时，请检查 logs/service.log。';
+  const timeoutMsg = '等待服务恢复运行超时，请稍后重试。';
   writeJsonAtomic(restartFile, {
     Ok: false,
     Phase: 'failed',
@@ -979,7 +979,7 @@ export async function setKiriProxyMode(root: string, mode: ProxyMode): Promise<A
   const domesticDomainsList = Array.isArray(settings.DomesticDomains) ? settings.DomesticDomains : [];
   const effectiveDefaultRoute = normalizeDefaultRoute(settings.DefaultRoute, domesticConfigured);
   if (mode === 'Domestic' && !domesticConfigured) {
-    return { ok: false, message: '尚未配置国内代理出站（DomesticUpstream），请先在「规则」页填写。' };
+    return { ok: false, message: '请先在线路配置中填写国内代理。' };
   }
 
   writeTextAtomic(path.join(root, 'state', 'proxy-mode.txt'), `${mode}\n`);
@@ -1061,7 +1061,7 @@ export async function setKiriTunEnabled(root: string, enabled: boolean): Promise
 
   return {
     ok: true,
-    message: '已关闭 TUN 模式（现在普通权限即可直接启动本地 8799 代理）。',
+    message: '已关闭 TUN 模式，现在普通权限即可启动本地代理。',
   };
 }
 
@@ -1152,7 +1152,7 @@ export async function importKiriSubscription(root: string, url: string): Promise
   try {
     const res = await importSubscriptionUrl(root, url);
     appendRotatingLog(path.join(root, 'logs', 'gui.log'), `Subscription imported: ${res.count} nodes`);
-    return { ok: true, message: `订阅已导入，共解析 ${res.count} 个可用节点。` };
+    return { ok: true, message: `订阅已导入，共 ${res.count} 个可用节点。` };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     appendRotatingLog(path.join(root, 'logs', 'gui.log'), `Subscription import failed: ${msg}`);
@@ -1300,11 +1300,11 @@ export function saveKiriRules(
     }
     if (domesticUpstream !== undefined) {
       if (typeof domesticUpstream !== 'object' || domesticUpstream === null || Array.isArray(domesticUpstream)) {
-        throw new Error('DomesticUpstream 必须是 JSON 对象。');
+        throw new Error('国内代理配置格式无效。');
       }
       const typeVal = String(domesticUpstream.type || '').trim();
       if (typeVal === 'selector' || typeVal === 'urltest') {
-        throw new Error('DomesticUpstream 必须是单条出站对象，不能为 selector 或 urltest。');
+        throw new Error('国内代理只支持单条服务器配置。');
       }
       patch.DomesticUpstream = domesticUpstream;
     }
@@ -1378,12 +1378,12 @@ export async function testDomesticUpstreamConnectivity(
     return { ok: false, message: '请先填写国内代理配置后再测试。' };
   }
   if (typeVal === 'selector' || typeVal === 'urltest') {
-    return { ok: false, message: 'DomesticUpstream 必须是单条出站对象，不能为 selector 或 urltest。' };
+    return { ok: false, message: '国内代理只支持单条服务器配置。' };
   }
 
   const singBox = resolveSingBoxBinary(root);
   if (!fs.existsSync(singBox)) {
-    return { ok: false, message: `未找到 sing-box 核心文件：${singBox}` };
+    return { ok: false, message: '未找到核心组件，请重新安装 Kiri。' };
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-dom-test-'));
@@ -1411,24 +1411,14 @@ export async function testDomesticUpstreamConnectivity(
         windowsHide: true,
         timeout: 8000,
       });
-    } catch (err) {
-      const stderr =
-        err && typeof err === 'object' && 'stderr' in err && Buffer.isBuffer((err as { stderr?: unknown }).stderr)
-          ? ((err as { stderr: Buffer }).stderr.toString('utf-8').trim().split(/\r?\n/).pop() || '')
-          : err instanceof Error
-            ? err.message
-            : String(err);
-      return { ok: false, message: `配置校验未通过：${stderr || 'sing-box check 失败'}` };
+    } catch {
+      return { ok: false, message: '国内代理配置校验未通过，请检查填写内容。' };
     }
 
     // 2. End-to-end proxy handshake probe over isolated local mixed port
     child = spawn(singBox, ['run', '-c', cfgPath], {
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: ['ignore', 'ignore', 'ignore'],
       windowsHide: true,
-    });
-    let stderrBuf = '';
-    child.stderr?.on('data', (d: Buffer) => {
-      if (stderrBuf.length < 2048) stderrBuf += d.toString('utf-8');
     });
 
     let listening = false;
@@ -1441,7 +1431,7 @@ export async function testDomesticUpstreamConnectivity(
       await new Promise((r) => setTimeout(r, 100));
     }
     if (!listening) {
-      return { ok: false, message: `临时测试核心启动失败：${stderrBuf.trim() || '端口未就绪'}` };
+      return { ok: false, message: '国内代理测试启动失败，请稍后重试。' };
     }
 
     const started = Date.now();
@@ -1470,17 +1460,20 @@ export async function testDomesticUpstreamConnectivity(
     if (statusCode >= 200 && statusCode < 500) {
       return {
         ok: true,
-        message: `国内代理连通正常（sing-box 校验通过，隧道实测 HTTP ${statusCode}，耗时 ${elapsedMs} ms）。`,
+        message: `国内代理连通正常，耗时 ${elapsedMs} ms。`,
       };
     }
     return {
       ok: false,
-      message: `国内代理返回异常状态（HTTP ${statusCode}，耗时 ${elapsedMs} ms），请检查服务端配置。`,
+      message: '国内代理返回异常响应，请检查服务端配置。',
     };
   } catch (err) {
     return {
       ok: false,
-      message: `国内代理连通测试失败：${err instanceof Error ? err.message : String(err)}`,
+      message:
+        err instanceof Error && err.message.includes('超时')
+          ? '国内代理连接超时，请检查服务器、端口和凭据。'
+          : '国内代理连通测试失败，请检查服务器、端口和凭据。',
     };
   } finally {
     if (child && child.exitCode === null) {
