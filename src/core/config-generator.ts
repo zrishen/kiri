@@ -87,7 +87,7 @@ export async function generateSingBoxConfig(
   const domesticRaw = settings.DomesticUpstream || {};
   const domesticType = String(domesticRaw.type || '').trim();
   if (domesticType === 'selector' || domesticType === 'urltest') {
-    throw new Error('DomesticUpstream 必须是单条出站对象，不能为 selector 或 urltest。');
+    throw new Error('国内代理只支持单条服务器配置。');
   }
   const hasDomestic = Boolean(domesticType);
   const effectiveDefaultRoute = normalizeDefaultRoute(settings.DefaultRoute, hasDomestic);
@@ -224,7 +224,7 @@ export async function generateSingBoxConfig(
 
   if (hasDomestic) {
     if (outbounds.some((o) => String(o.tag || '') === 'domestic')) {
-      throw new Error('DomesticUpstream tag 与现有出站冲突：domestic');
+      throw new Error('国内代理配置与现有节点冲突。');
     }
     const domestic: Record<string, unknown> = {
       ...structuredClone(domesticRaw),

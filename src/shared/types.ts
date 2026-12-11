@@ -182,11 +182,7 @@ export interface ActionResponse {
 
 export interface AppInfo {
   version: string;
-  electron: string;
-  node: string;
-  chrome: string;
   license: string;
-  logsPath: string;
 }
 
 export interface KiriApi {

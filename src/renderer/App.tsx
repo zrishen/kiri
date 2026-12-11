@@ -164,24 +164,6 @@ interface RuleError {
 type RuleField = 'direct' | 'domestic' | 'foreign';
 type RuleErrors = Partial<Record<RuleField, RuleError>>;
 
-const TRAY_HINT_STORAGE_KEY = 'kiri.tray-close-hint';
-
-function readTrayHintEnabled(): boolean {
-  try {
-    return window.localStorage.getItem(TRAY_HINT_STORAGE_KEY) !== 'off';
-  } catch {
-    return true;
-  }
-}
-
-function persistTrayHintEnabled(enabled: boolean): void {
-  try {
-    window.localStorage.setItem(TRAY_HINT_STORAGE_KEY, enabled ? 'on' : 'off');
-  } catch {
-    // 本地偏好写入失败时只影响下次启动的默认提示。
-  }
-}
-
 function toRuleError(error: string | undefined): RuleError {
   const message = error || '名单格式无效';
   const match = message.match(/第\s*(\d+)\s*行/);
@@ -259,10 +241,7 @@ export function App() {
   const [ruleErrors, setRuleErrors] = useState<RuleErrors>({});
   const editorsInitializedRef = useRef(false);
 
-  // 托盘关闭提示与关于信息
-  const [trayHintEnabled, setTrayHintEnabled] = useState(readTrayHintEnabled);
-  const [closeHintOpen, setCloseHintOpen] = useState(false);
-  const [closeHintDontAsk, setCloseHintDontAsk] = useState(false);
+  // 关于信息
   const [aboutOpen, setAboutOpen] = useState(false);
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [appInfoError, setAppInfoError] = useState('');
@@ -413,16 +392,7 @@ export function App() {
       .catch(() => undefined);
   }, []);
 
-  useEffect(() => {
-    return window.kiri.onCloseAttempt(() => {
-      if (!trayHintEnabled) {
-        window.kiri.hideWindow();
-        return;
-      }
-      setCloseHintDontAsk(false);
-      setCloseHintOpen(true);
-    });
-  }, [trayHintEnabled]);
+  useEffect(() => window.kiri.onCloseAttempt(() => window.kiri.hideWindow()), []);
 
   useEffect(
     () => () => {
@@ -887,7 +857,7 @@ export function App() {
     return { ok: true, value: parsed.value ?? {} };
   };
 
-  const handleSaveDomestic = async (applyAfter: boolean) => {
+  const handleSaveDomestic = () => {
     const collected = collectDomesticOutbound();
     if (!collected.ok) return;
     const currentDirect = snap?.rules.directDomains ?? [];
@@ -898,22 +868,14 @@ export function App() {
     const prettyText = Object.keys(cleanObj).length > 0 ? JSON.stringify(cleanObj, null, 2) : '';
 
     const execute = () => {
-      void runAction(applyAfter ? '保存并应用国内代理' : '保存国内代理配置', () =>
-        applyAfter
-          ? window.kiri.saveAndApplyRules(
-              currentDirect,
-              currentForeign,
-              cleanObj,
-              currentDomesticDomains,
-              currentDefault,
-            )
-          : window.kiri.saveRules(
-              currentDirect,
-              currentForeign,
-              cleanObj,
-              currentDomesticDomains,
-              currentDefault,
-            ),
+      void runAction('应用国内代理', () =>
+        window.kiri.saveAndApplyRules(
+          currentDirect,
+          currentForeign,
+          cleanObj,
+          currentDomesticDomains,
+          currentDefault,
+        ),
       ).then((res) => {
         if (!res.ok) return;
         setDomesticText(prettyText);
@@ -923,11 +885,7 @@ export function App() {
       });
     };
 
-    if (applyAfter) {
-      askConfirm('保存并应用会重载内核，期间的连接会短暂中断。继续？', execute, false, '保存并应用');
-    } else {
-      execute();
-    }
+    askConfirm('应用会短暂中断现有连接。继续？', execute, false, '应用');
   };
 
   const handleTestDomestic = async () => {
@@ -949,23 +907,6 @@ export function App() {
     }
   };
 
-  const revertDomestic = () => {
-    setDomesticText(savedDomesticText);
-    setDomesticFieldErrors({});
-    setDomesticJsonError(null);
-    setDomesticTest(null);
-    const parsed = parseDomesticUpstreamJson(savedDomesticText);
-    if (parsed.ok) {
-      const formRes = parseDomesticForm(parsed.value ?? {});
-      if (formRes.ok) {
-        setDomesticForm(formRes.form);
-        setDomesticMode('form');
-        return;
-      }
-    }
-    setDomesticMode('json');
-  };
-
   const clearDomestic = () => {
     setDomesticForm(emptyDomesticForm());
     setDomesticText('');
@@ -983,23 +924,7 @@ export function App() {
     const obj = domRes.value ?? {};
     setDomesticText(Object.keys(obj).length > 0 ? JSON.stringify(obj, null, 2) : '');
     setDomesticJsonError(null);
-    showTransientStatus('已自动去壳并格式化 JSON。', false);
-  };
-
-  const handleTrayHintToggle = () => {
-    const next = !trayHintEnabled;
-    setTrayHintEnabled(next);
-    persistTrayHintEnabled(next);
-  };
-
-  const handleCloseHintConfirm = () => {
-    if (closeHintDontAsk) {
-      setTrayHintEnabled(false);
-      persistTrayHintEnabled(false);
-    }
-    setCloseHintOpen(false);
-    setCloseHintDontAsk(false);
-    window.kiri.hideWindow();
+    showTransientStatus('已格式化 JSON。', false);
   };
 
   const openAbout = () => {
@@ -1040,13 +965,10 @@ export function App() {
     }
   };
 
-  const aboutText = appInfo
-    ? `Kiri ${appInfo.version}\nElectron ${appInfo.electron} · Node ${appInfo.node} · Chromium ${appInfo.chrome}\n许可证：${appInfo.license}\n日志目录：${appInfo.logsPath}`
-    : '';
   const helperStatusText = !snap
     ? '读取中…'
     : snap.helper.running
-      ? `运行中${snap.helper.pid ? ` · PID ${snap.helper.pid}` : ''}`
+      ? '运行中'
       : snap.helper.installed
         ? '已安装，未运行'
         : '未安装';
@@ -1099,7 +1021,7 @@ export function App() {
             <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>{formatProxyMode(currentProxyMode)}</span>
           </div>
           <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            端口 {snap ? snap.ports.publicPort : 8799} · {tunEnabled ? 'TUN' : '本地代理'}
+            {tunEnabled ? 'TUN 模式' : '本地代理'}
           </div>
         </div>
       </aside>
@@ -1235,7 +1157,7 @@ export function App() {
                       {(systemProxyOn || snap?.systemProxy.enabled) && (
                         <div className="switch-desc">
                           {systemProxyOn
-                            ? `已接管 127.0.0.1:${snap?.ports.publicPort ?? 8799}`
+                            ? '已由 Kiri 接管'
                             : `当前为 ${snap?.systemProxy.server || '其他代理'}`}
                         </div>
                       )}
@@ -1297,7 +1219,7 @@ export function App() {
                           tunSwitchTargetRef.current = null;
                           setTunSwitching(false);
                           setOptimisticTun(null);
-                          showTransientStatus('TUN 切换超时，请查看服务日志。', true);
+                          showTransientStatus('TUN 切换超时，请稍后重试。', true);
                           void refresh(true);
                         }, 60000);
                         void runActionFast(() => window.kiri.setTunEnabled(next)).then((res) => {
@@ -1408,10 +1330,10 @@ export function App() {
 
                   <div className="settings-row">
                     <div className="settings-copy">
-                      <div className="settings-title">后台服务（Helper）</div>
+                      <div className="settings-title">后台服务</div>
                       <div className="settings-desc">
                         {snap?.helper.running
-                          ? '后台特权通道已就绪，后续免管理员操作。'
+                          ? '后台服务已就绪，后续免管理员操作。'
                           : '用于 TUN、开机自启等需要管理员权限的操作，安装时会请求授权。'}
                       </div>
                     </div>
@@ -1452,26 +1374,13 @@ export function App() {
                         关闭窗口会隐藏到托盘，Kiri 继续运行；在托盘菜单选择「退出 Kiri」才会停止服务。
                       </div>
                     </div>
-                    <div className="settings-inline">
-                      <span className="settings-inline-label">关闭时提示</span>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={trayHintEnabled}
-                        aria-label="关闭窗口时显示托盘提示"
-                        className={`toggle-switch ${trayHintEnabled ? 'on' : ''}`}
-                        onClick={handleTrayHintToggle}
-                      >
-                        <span className="toggle-knob" />
-                      </button>
-                    </div>
                   </div>
 
                   <div className="settings-row">
                     <div className="settings-copy">
                       <div className="settings-title">关于</div>
                       <div className="settings-desc">
-                        Kiri {appInfo?.version ?? '—'} · GPL-3.0-or-later · 日志位于应用数据目录 logs/
+                        Kiri {appInfo?.version ?? '—'} · GPL-3.0-or-later
                       </div>
                     </div>
                     <button type="button" className="btn btn-secondary sm" onClick={openAbout}>
@@ -1907,7 +1816,7 @@ export function App() {
                         <label className="field-label" htmlFor="domestic-credential">
                           {domesticForm.protocol === 'vless' ? 'UUID' : '密码'}
                         </label>
-                        <div className="field-inline">
+                        <div className="field-control">
                           <input
                             id="domestic-credential"
                             className={`input ${domesticFieldErrors.credential ? 'input-invalid' : ''}`}
@@ -1924,10 +1833,37 @@ export function App() {
                           />
                           <button
                             type="button"
-                            className="link-btn"
+                            className="input-action"
+                            aria-label={`${showCredential ? '隐藏' : '显示'}${
+                              domesticForm.protocol === 'vless' ? ' UUID' : '密码'
+                            }`}
+                            title={`${showCredential ? '隐藏' : '显示'}${
+                              domesticForm.protocol === 'vless' ? ' UUID' : '密码'
+                            }`}
+                            aria-pressed={showCredential}
                             onClick={() => setShowCredential((prev) => !prev)}
                           >
-                            {showCredential ? '隐藏' : '显示'}
+                            {showCredential ? (
+                              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                <path
+                                  d="M3 3l18 18M10.6 5.8c.5-.1 1-.2 1.4-.2 6 0 9.5 6.4 9.5 6.4a17.6 17.6 0 0 1-2.8 3.7M6.2 6.9A18 18 0 0 0 2.5 12S6 18.4 12 18.4c1.2 0 2.3-.3 3.4-.7M9.9 9.9a3 3 0 0 0 4.2 4.2"
+                                  stroke="currentColor"
+                                  strokeWidth="1.8"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                />
+                              </svg>
+                            ) : (
+                              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                <path
+                                  d="M2.5 12S6 5.6 12 5.6 21.5 12 21.5 12 18 18.4 12 18.4 2.5 12 2.5 12Z"
+                                  stroke="currentColor"
+                                  strokeWidth="1.8"
+                                  strokeLinejoin="round"
+                                />
+                                <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="1.8" />
+                              </svg>
+                            )}
                           </button>
                         </div>
                         {domesticFieldErrors.credential && (
@@ -2103,7 +2039,7 @@ export function App() {
                         setDomesticTest(null);
                       }}
                       placeholder={
-                        '粘贴 VLESS / Trojan / Shadowsocks 单条出站 JSON，例如：\n{\n  "type": "vless",\n  "server": "1.2.3.4",\n  "server_port": 443,\n  "uuid": "..."\n}'
+                        '粘贴 VLESS / Trojan / Shadowsocks 单条 JSON 配置，例如：\n{\n  "type": "vless",\n  "server": "1.2.3.4",\n  "server_port": 443,\n  "uuid": "..."\n}'
                       }
                     />
                   </div>
@@ -2169,34 +2105,13 @@ export function App() {
                     </button>
                     <button
                       type="button"
-                      className="btn btn-secondary sm"
-                      disabled={!canOperate || !isDomesticDirty}
-                      onClick={revertDomestic}
-                    >
-                      撤销
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      disabled={!canOperate || !isDomesticDirty}
-                      onClick={() => void handleSaveDomestic(false)}
-                      title="仅写入配置文件，不重载内核"
-                    >
-                      保存配置
-                    </button>
-                    <button
-                      type="button"
                       className="btn btn-primary"
                       disabled={!canOperate || !isDomesticDirty}
-                      onClick={() => void handleSaveDomestic(true)}
-                      title="写入配置并重载内核，会短暂中断连接"
+                      onClick={() => void handleSaveDomestic()}
                     >
-                      保存并应用
+                      应用
                     </button>
                   </div>
-                </div>
-                <div className="card-hint" style={{ marginTop: 8, textAlign: 'right' }}>
-                  「保存配置」只写入配置；「保存并应用」会重载内核并短暂中断现有连接。
                 </div>
               </section>
             </div>
@@ -2235,7 +2150,7 @@ export function App() {
                     ))}
                   </div>
                 </div>
-                <span className="card-hint">修改后自动保存并应用；非法行会就地提示。</span>
+                <span className="card-hint">修改后自动保存并应用；格式有误会就地提示。</span>
               </div>
 
               <div className="rules-columns">
@@ -2265,7 +2180,7 @@ export function App() {
                   exportName="kiri-domestic-domains.txt"
                   badge={
                     !snap?.mode.domesticConfigured ? (
-                      <span className="pill warn">未配置出站</span>
+                      <span className="pill warn">未配置代理</span>
                     ) : undefined
                   }
                   onChange={(next) => {
@@ -2324,30 +2239,6 @@ export function App() {
         </ModalShell>
       )}
 
-      {closeHintOpen && (
-        <ModalShell title="Kiri 仍在后台运行" onClose={() => setCloseHintOpen(false)}>
-          <div className="modal-body">
-            窗口会隐藏到托盘，网关和代理继续工作。需要彻底退出时，请右键点击托盘图标并选择「退出 Kiri」。
-          </div>
-          <label className="modal-checkbox">
-            <input
-              type="checkbox"
-              checked={closeHintDontAsk}
-              onChange={(e) => setCloseHintDontAsk(e.target.checked)}
-            />
-            <span>不再提示</span>
-          </label>
-          <div className="modal-actions">
-            <button className="btn btn-secondary" onClick={() => setCloseHintOpen(false)}>
-              继续使用
-            </button>
-            <button className="btn btn-primary" autoFocus onClick={handleCloseHintConfirm}>
-              隐藏到托盘
-            </button>
-          </div>
-        </ModalShell>
-      )}
-
       {aboutOpen && (
         <ModalShell title="关于 Kiri" onClose={() => setAboutOpen(false)}>
           {appInfoError ? (
@@ -2359,37 +2250,14 @@ export function App() {
                 <strong>{appInfo.version}</strong>
               </div>
               <div className="about-row">
-                <span>Electron</span>
-                <strong>{appInfo.electron || '—'}</strong>
-              </div>
-              <div className="about-row">
-                <span>Node.js</span>
-                <strong>{appInfo.node}</strong>
-              </div>
-              <div className="about-row">
-                <span>Chromium</span>
-                <strong>{appInfo.chrome || '—'}</strong>
-              </div>
-              <div className="about-row">
                 <span>许可证</span>
                 <strong>{appInfo.license}</strong>
-              </div>
-              <div className="about-row about-path">
-                <span>日志目录</span>
-                <code>{appInfo.logsPath}</code>
               </div>
             </div>
           ) : (
             <div className="modal-body">正在读取版本信息…</div>
           )}
           <div className="modal-actions">
-            <button
-              className="btn btn-secondary"
-              disabled={!appInfo}
-              onClick={() => void copyText(aboutText, '关于信息已复制。')}
-            >
-              复制诊断信息
-            </button>
             <button className="btn btn-primary" autoFocus onClick={() => setAboutOpen(false)}>
               关闭
             </button>
