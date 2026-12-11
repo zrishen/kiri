@@ -23,7 +23,6 @@ export interface GatewaySettings {
   SakuraManualNode: string;
   SakuraSelectionRegions: string[];
   SakuraCrossRegionFallback: boolean;
-  SakuraFailoverOnly: boolean;
   SakuraFallbackRegions: string[];
   SakuraPreferredFallbackNodes: string[];
   SakuraLatencyIntervalMinutes: number;

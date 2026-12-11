@@ -24,7 +24,7 @@ npm run pack:exe        # 打包便携单文件版：work/release/Kiri.exe
 
 - **订阅更新**：通过控制台「订阅」页导入或强制刷新，由 `src/core/subscription.ts` 执行（支持 `gzip` 解压与 8 MiB 上限校验），产物写入 `state/sakura-outbounds.json` 与 `state/sakura-subscription.json`。刷新失败时会保留原有可用节点与计数。
 - **节点选择模式**：状态保存在 `state/node-selection.json`，支持手动固定（`manual`）与自动选择（`auto`，范围为地区池 `regions` 或全部地区 `all`）。
-- **默认故障回退模式（`SakuraFailoverOnly=true`）**：当前节点每 5 分钟执行健康检查，健康或仅低速时保持不变；仅在连续两次断流或 ChatGPT 不可达时触发定向恢复，按 `60 / 120 / 300 / 600 / 1200 / 1800` 秒指数退避，并在两轮观察后执行回滚验证。
+- **自动模式节奏**：启动时与每 60 分钟执行完整测速优选；当前节点每 5 分钟执行健康检查，仅 `healthy` 保持不变，`low`、`blocked` 或断流时触发定向恢复与切换。恢复失败按 `60 / 120 / 300 / 600 / 1200 / 1800` 秒指数退避，切换后在两轮观察无改善时执行回滚验证。
 - **入口目录**：`state/sakura-endpoints.json` 记录各节点域名解析得到的入口 IP 及 TCP/TLS 探测历史；运行时每个节点最多取前 3 个健康入口生成入口级 `urltest`；成功入口保留 30 天、失败入口与墓碑保留 7 天、每域名最多保留 24 条。
 - **安全配置重载**：`supervisor.ts` 定期刷新订阅与入口目录并生成新配置，但不会立即中断健康的 `sing-box`；仅当 `src/core/core-refresh.ts` 判定 15 分钟内存在新鲜故障健康记录且无待观察切换时才触发核心重载。
 

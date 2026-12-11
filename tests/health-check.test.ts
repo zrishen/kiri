@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -65,6 +65,7 @@ async function listen(server: http.Server): Promise<number> {
 }
 
 afterEach(async () => {
+  vi.useRealTimers();
   for (const server of servers.splice(0)) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -152,7 +153,6 @@ describe('health check routing', () => {
       DnsPort: 52563,
       ControllerPort: controllerPort,
       TunEnabled: false,
-      SakuraFailoverOnly: true,
       SakuraProbeTimeoutSeconds: 2,
     });
     fs.writeFileSync(path.join(root, 'state', 'controller-secret.txt'), 'test-secret\n', 'utf-8');
@@ -167,5 +167,51 @@ describe('health check routing', () => {
     expect(record).not.toBeNull();
     expect(record?.tag).toBe('sakura-000');
     expect(connects).toContain(`${HEALTH_CHECK_DOWNLOAD_DOMAIN}:443`);
+  });
+
+  it('runs a full scan at startup and on its own interval regardless of the removed failover-only setting', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+
+    const root = makeRoot();
+    writeJsonAtomic(path.join(root, 'config', 'settings.json'), {
+      PublicPort: 58802,
+      MixedPort: 52564,
+      DnsPort: 52565,
+      ControllerPort: 52566,
+      TunEnabled: false,
+      SakuraLatencyIntervalMinutes: 1,
+      SakuraHealthCheckMinutes: 1,
+      SakuraFailoverOnly: true,
+    });
+
+    const selector = new LatencySelector(root, loadSettings(root, false));
+    let scans = 0;
+    let checks = 0;
+    vi.spyOn(selector, 'selectOnce').mockImplementation(async () => {
+      scans += 1;
+      (selector as unknown as { lastFullScanAt: number }).lastFullScanAt = Date.now();
+      return null;
+    });
+    vi.spyOn(selector, 'healthCheckOnce').mockImplementation(async () => {
+      checks += 1;
+      (selector as unknown as { lastHealthCheckAt: number }).lastHealthCheckAt = Date.now();
+      return null;
+    });
+
+    selector.start();
+    try {
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(scans).toBe(1);
+      expect(checks).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(checks).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(scans).toBe(2);
+    } finally {
+      selector.stop();
+    }
   });
 });

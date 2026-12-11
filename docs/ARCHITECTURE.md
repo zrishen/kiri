@@ -78,7 +78,7 @@ Kiri 复用自身的 `Kiri.exe`（通过 `ELECTRON_RUN_AS_NODE=1` 运行纯 Node
 节点选择分为手动和自动，状态保存在 `state/node-selection.json`：
 
 - 订阅中的节点先组成 `sakura → 地区组 → 节点`。若节点有多个健康入口，节点本身会变成入口级 `urltest`（最多 3 个健康入口）。
-- 默认 `SakuraFailoverOnly=true`，运行期间仅在连续断流或不可达时触发定向恢复，不打扰健康连接；设为 `false` 时恢复每 60 分钟完整测速优选。
+- 自动模式在启动时和每 60 分钟执行一次完整测速优选；运行期间每 5 分钟执行健康检查，仅 `healthy` 保持当前节点，`low`、`blocked` 或断流时触发定向恢复与切换。
 - 完整测速使用 `isolated-probes.ts` 启动临时无 TUN 核心隔离测速，不改变主路由；切入主路由后经历两轮健康观察与回滚保护。
 - 入口目录默认每 60 分钟刷新 DNS 与 TCP/TLS 探测，新配置仅暂存，由 `core-refresh.ts` 在安全时机决定是否重载。
 
