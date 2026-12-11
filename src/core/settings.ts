@@ -12,6 +12,7 @@ export const DEFAULT_SETTINGS: GatewaySettings = {
   ControllerPort: 12540,
   TunName: 'tun',
   TunEnabled: false,
+  TunExcludeAddress: [],
   DirectDomains: [],
   DomesticDomains: [],
   ForeignDomains: [
@@ -182,6 +183,13 @@ export function loadSettings(root: string, autoDetectInterface = true): GatewayS
   };
 
   if (!Array.isArray(merged.DirectDomains)) merged.DirectDomains = [];
+  if (!Array.isArray(merged.TunExcludeAddress)) {
+    merged.TunExcludeAddress = [];
+  } else {
+    merged.TunExcludeAddress = merged.TunExcludeAddress
+      .filter((item) => typeof item === 'string' && item.trim().length > 0)
+      .map((item) => item.trim());
+  }
   if (!Array.isArray(merged.ForeignDomains)) merged.ForeignDomains = [...DEFAULT_SETTINGS.ForeignDomains];
   if (!merged.DomesticUpstream || typeof merged.DomesticUpstream !== 'object' || Array.isArray(merged.DomesticUpstream)) {
     merged.DomesticUpstream = {};

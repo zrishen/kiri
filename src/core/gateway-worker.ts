@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { appendRotatingLog } from './atomic-fs';
+import { CodexRouterHandle, startCodexRouterService } from './codex/service';
 import { GatewayServerHandle, startGatewayServer } from './gateway-server';
 import { LatencySelector } from './latency-selector';
 import { loadSettings, resolveDataRoot } from './settings';
@@ -49,9 +50,15 @@ export async function runGatewayWorker(options: {
 
   appendRotatingLog(logPath, `Kiri local HTTP/SOCKS gateway listening on 127.0.0.1:${serverHandle.port}`);
 
+  const codexRouter: CodexRouterHandle | null = await startCodexRouterService({
+    root: options.root,
+    logPath,
+  });
+
   const stop = async () => {
     monitor.stop();
     selector?.stop();
+    await codexRouter?.close();
     await serverHandle.close();
   };
 

@@ -8,6 +8,7 @@ export interface GatewaySettings {
   ControllerPort: number;
   TunName: string;
   TunEnabled?: boolean;
+  TunExcludeAddress?: string[];
   DirectDomains: string[];
   DomesticDomains?: string[];
   ForeignDomains: string[];

@@ -228,7 +228,7 @@ export async function generateSingBoxConfig(
 
   const runtimeOutbounds = loadRuntimeOutbounds(root);
   const renderedOutbounds = runtimeOutbounds
-    ? mergeRuntimeOutbounds(outbounds, runtimeOutbounds)
+    ? mergeRuntimeOutbounds(outbounds, runtimeOutbounds, 'china-dns', bindIface)
     : outbounds;
 
   const finalOutbound =
@@ -245,6 +245,13 @@ export async function generateSingBoxConfig(
         : directDnsServer;
   const savedProxyMode = readTextSafe(path.join(root, 'state', 'proxy-mode.txt'), '').trim();
   const defaultMode = normalizeProxyMode(savedProxyMode);
+
+  const extraTunExcludeAddress = Array.isArray(settings.TunExcludeAddress)
+    ? settings.TunExcludeAddress
+        .filter((item) => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim())
+    : [];
+  const tunExcludeAddress = Array.from(new Set(['127.0.0.0/8', '::1/128', ...extraTunExcludeAddress]));
 
   const inbounds: Array<Record<string, unknown>> = [
     { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: Number(settings.MixedPort) },
@@ -265,7 +272,7 @@ export async function generateSingBoxConfig(
       strict_route: false,
       dns_mode: 'native',
       stack: 'mixed',
-      route_exclude_address: ['127.0.0.0/8', '::1/128'],
+      route_exclude_address: tunExcludeAddress,
     });
   }
 

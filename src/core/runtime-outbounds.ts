@@ -84,6 +84,7 @@ export function mergeRuntimeOutbounds(
   outbounds: Array<Record<string, unknown>>,
   runtime: RuntimeOutboundsPayload,
   domainResolver = 'china-dns',
+  bindIface = '',
 ): Array<Record<string, unknown>> {
   const groupTag = runtime.group || RUNTIME_GROUP_TAG;
   if (outbounds.some((item) => String(item.tag || '') === groupTag)) {
@@ -93,6 +94,7 @@ export function mergeRuntimeOutbounds(
   const runtimeOutbounds = runtime.nodes.map((node) => ({
     ...structuredClone(node),
     domain_resolver: { server: domainResolver },
+    ...(bindIface ? { bind_interface: bindIface } : {}),
   }));
 
   const selector = {
