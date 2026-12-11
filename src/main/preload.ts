@@ -32,6 +32,15 @@ const api: KiriApi = {
   installHelperService: () => ipcRenderer.invoke('kiri:install-helper'),
   uninstallHelperService: () => ipcRenderer.invoke('kiri:uninstall-helper'),
   restartElevated: () => ipcRenderer.invoke('kiri:restart-elevated'),
+  getAppInfo: () => ipcRenderer.invoke('kiri:get-app-info'),
+  hideWindow: () => ipcRenderer.send('kiri:hide-window'),
+  onCloseAttempt: (listener) => {
+    const wrapped = () => listener();
+    ipcRenderer.on('kiri:close-attempt', wrapped);
+    return () => {
+      ipcRenderer.removeListener('kiri:close-attempt', wrapped);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld('kiri', api);

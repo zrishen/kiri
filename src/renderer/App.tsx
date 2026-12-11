@@ -1,7 +1,29 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import kiriIconUrl from './kiri-icon.png';
-import { countActiveLines, parseDomesticUpstreamJson, parseDomainLines } from '../shared/domains';
-import { ActionResponse, DashboardSnapshot, DefaultRoute, KiriApi, NodeDelayResult, ProxyMode } from '../shared/types';
+import {
+  countActiveLines,
+  normalizeSingleDomain,
+  parseDomesticUpstreamJson,
+  parseDomainLines,
+} from '../shared/domains';
+import {
+  buildDomesticOutbound,
+  DOMESTIC_PROTOCOLS,
+  DomesticFormErrors,
+  DomesticFormState,
+  emptyDomesticForm,
+  parseDomesticForm,
+  SHADOWSOCKS_METHODS,
+} from '../shared/domestic-form';
+import {
+  ActionResponse,
+  AppInfo,
+  DashboardSnapshot,
+  DefaultRoute,
+  KiriApi,
+  NodeDelayResult,
+  ProxyMode,
+} from '../shared/types';
 
 declare global {
   interface Window {
@@ -129,8 +151,41 @@ function formatTimeShort(iso: string | null): string {
 
 interface ConfirmState {
   message: string;
+  confirmLabel?: string;
   danger?: boolean;
   onConfirm: () => void;
+}
+
+interface RuleError {
+  message: string;
+  line?: number;
+}
+
+type RuleField = 'direct' | 'domestic' | 'foreign';
+type RuleErrors = Partial<Record<RuleField, RuleError>>;
+
+const TRAY_HINT_STORAGE_KEY = 'kiri.tray-close-hint';
+
+function readTrayHintEnabled(): boolean {
+  try {
+    return window.localStorage.getItem(TRAY_HINT_STORAGE_KEY) !== 'off';
+  } catch {
+    return true;
+  }
+}
+
+function persistTrayHintEnabled(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(TRAY_HINT_STORAGE_KEY, enabled ? 'on' : 'off');
+  } catch {
+    // 本地偏好写入失败时只影响下次启动的默认提示。
+  }
+}
+
+function toRuleError(error: string | undefined): RuleError {
+  const message = error || '名单格式无效';
+  const match = message.match(/第\s*(\d+)\s*行/);
+  return { message, line: match ? Number(match[1]) : undefined };
 }
 
 export function App() {
@@ -138,10 +193,12 @@ export function App() {
   const [snap, setSnap] = useState<DashboardSnapshot | null>(null);
   const [lastUpdated, setLastUpdated] = useState('尚未刷新');
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [statusIsError, setStatusIsError] = useState(false);
   const [statusVisible, setStatusVisible] = useState(false);
   const statusTimerRef = useRef<number | null>(null);
+  const dismissedStatusRef = useRef<string | null>(null);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
 
   // Nodes page state
@@ -160,6 +217,16 @@ export function App() {
   const autostartTimerRef = useRef<number | null>(null);
   const [delays, setDelays] = useState<Record<string, NodeDelayResult>>({});
   const [testingNodes, setTestingNodes] = useState(false);
+  const [delaySort, setDelaySort] = useState<'none' | 'asc' | 'desc'>('none');
+  const [testProgress, setTestProgress] = useState<{
+    done: number;
+    total: number;
+    startedAt: number;
+    lastAt: number;
+    finished: boolean;
+  } | null>(null);
+  const [nodeUndo, setNodeUndo] = useState<{ message: string; onUndo: () => void } | null>(null);
+  const nodeUndoTimerRef = useRef<number | null>(null);
   const cancelTestRef = useRef(false);
   const startupTestedRef = useRef(false);
   const actionEpochRef = useRef(0);
@@ -167,8 +234,18 @@ export function App() {
 
   // Upstreams page state (Subscription + Domestic VPS)
   const [importUrl, setImportUrl] = useState('');
+  const [importError, setImportError] = useState<string | null>(null);
   const [domesticText, setDomesticText] = useState('{}');
   const [savedDomesticText, setSavedDomesticText] = useState('{}');
+  const [domesticMode, setDomesticMode] = useState<'form' | 'json'>('form');
+  const [domesticForm, setDomesticForm] = useState<DomesticFormState>(emptyDomesticForm);
+  const [domesticFieldErrors, setDomesticFieldErrors] = useState<DomesticFormErrors>({});
+  const [domesticJsonError, setDomesticJsonError] = useState<string | null>(null);
+  const [domesticTest, setDomesticTest] = useState<{
+    status: 'testing' | 'ok' | 'error';
+    message: string;
+  } | null>(null);
+  const [showCredential, setShowCredential] = useState(false);
 
   // Rules page state (3 whitelists + selectable fallback route)
   const [directText, setDirectText] = useState('');
@@ -179,7 +256,16 @@ export function App() {
   const [savedDomesticDomainsText, setSavedDomesticDomainsText] = useState('');
   const [savedForeignText, setSavedForeignText] = useState('');
   const [savedDefaultRoute, setSavedDefaultRoute] = useState<DefaultRoute>('direct');
+  const [ruleErrors, setRuleErrors] = useState<RuleErrors>({});
   const editorsInitializedRef = useRef(false);
+
+  // 托盘关闭提示与关于信息
+  const [trayHintEnabled, setTrayHintEnabled] = useState(readTrayHintEnabled);
+  const [closeHintOpen, setCloseHintOpen] = useState(false);
+  const [closeHintDontAsk, setCloseHintDontAsk] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [appInfoError, setAppInfoError] = useState('');
 
   const isBusy = busyAction !== null;
   const tunEnabled = optimisticTun ?? Boolean(snap?.network.tunEnabled);
@@ -198,6 +284,9 @@ export function App() {
   const isDomesticDirty = domesticText !== savedDomesticText;
 
   const showTransientStatus = useCallback((message: string, isError: boolean) => {
+    // 用户已关闭过的同类错误不再被后台轮询反复弹回；有新的用户操作时重置。
+    if (isError && dismissedStatusRef.current === message) return;
+    if (!isError) dismissedStatusRef.current = null;
     setStatusIsError(isError);
     setStatusMessage(message);
     setStatusVisible(true);
@@ -205,22 +294,44 @@ export function App() {
       window.clearTimeout(statusTimerRef.current);
       statusTimerRef.current = null;
     }
-    statusTimerRef.current = window.setTimeout(
-      () => {
+    // 成功提示自动消失；错误常驻，直到被下一条提示替换或手动关闭。
+    if (!isError) {
+      statusTimerRef.current = window.setTimeout(() => {
         setStatusVisible(false);
         statusTimerRef.current = null;
-      },
-      isError ? 5500 : 2400,
-    );
+      }, 2400);
+    }
   }, []);
 
-  const refresh = useCallback(async (forceFull = false) => {
+  const dismissStatus = useCallback(() => {
+    if (statusTimerRef.current !== null) {
+      window.clearTimeout(statusTimerRef.current);
+      statusTimerRef.current = null;
+    }
+    dismissedStatusRef.current = statusIsError ? statusMessage : null;
+    setStatusVisible(false);
+  }, [statusIsError, statusMessage]);
+
+  const copyText = useCallback(
+    async (text: string, successMessage = '已复制。') => {
+      try {
+        if (!navigator.clipboard) throw new Error('剪贴板不可用');
+        await navigator.clipboard.writeText(text);
+        showTransientStatus(successMessage, false);
+      } catch {
+        showTransientStatus('复制失败，请手动选择文本后复制。', true);
+      }
+    },
+    [showTransientStatus],
+  );
+
+  const refresh = useCallback(async (forceFull = false): Promise<boolean> => {
     const startEpoch = actionEpochRef.current;
     try {
       const next = await window.kiri.getDashboard(forceFull);
       // Drop stale background poll if a user action started or finished mid-flight
       if (startEpoch !== actionEpochRef.current || activeActionRef.current) {
-        return;
+        return false;
       }
       setSnap(next);
       setOptimisticProxyMode((prev) =>
@@ -254,12 +365,35 @@ export function App() {
         setSavedDefaultRoute(defRoute);
         setDomesticText(domText);
         setSavedDomesticText(domText);
+        const domFormRes = parseDomesticForm(domObj);
+        if (domFormRes.ok) {
+          setDomesticForm(domFormRes.form);
+          setDomesticMode('form');
+        } else {
+          setDomesticForm(emptyDomesticForm());
+          setDomesticMode('json');
+          setDomesticJsonError(domFormRes.error);
+        }
         editorsInitializedRef.current = true;
       }
+      return true;
     } catch (err) {
       showTransientStatus(`刷新状态失败：${err instanceof Error ? err.message : String(err)}`, true);
+      return false;
     }
   }, [showTransientStatus]);
+
+  const handleRefresh = useCallback(async () => {
+    if (refreshing) return;
+    dismissedStatusRef.current = null;
+    setRefreshing(true);
+    try {
+      const ok = await refresh(true);
+      if (ok) showTransientStatus('状态已刷新。', false);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [refresh, refreshing, showTransientStatus]);
 
   useEffect(() => {
     void refresh(true);
@@ -272,8 +406,34 @@ export function App() {
     return () => window.clearInterval(id);
   }, [refresh]);
 
+  useEffect(() => {
+    void window.kiri
+      .getAppInfo()
+      .then(setAppInfo)
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    return window.kiri.onCloseAttempt(() => {
+      if (!trayHintEnabled) {
+        window.kiri.hideWindow();
+        return;
+      }
+      setCloseHintDontAsk(false);
+      setCloseHintOpen(true);
+    });
+  }, [trayHintEnabled]);
+
+  useEffect(
+    () => () => {
+      if (nodeUndoTimerRef.current !== null) window.clearTimeout(nodeUndoTimerRef.current);
+    },
+    [],
+  );
+
   const runAction = useCallback(
     async (label: string, fn: () => Promise<ActionResponse>) => {
+      dismissedStatusRef.current = null;
       actionEpochRef.current += 1;
       activeActionRef.current = true;
       setBusyAction(label);
@@ -300,6 +460,7 @@ export function App() {
 
   const runActionFast = useCallback(
     async (fn: () => Promise<ActionResponse>) => {
+      dismissedStatusRef.current = null;
       actionEpochRef.current += 1;
       try {
         const res = await fn();
@@ -341,8 +502,13 @@ export function App() {
     });
   };
 
-  const askConfirm = (message: string, onConfirm: () => void, danger = false) => {
-    setConfirmState({ message, onConfirm, danger });
+  const askConfirm = (
+    message: string,
+    onConfirm: () => void,
+    danger = false,
+    confirmLabel = '确认继续',
+  ) => {
+    setConfirmState({ message, onConfirm, danger, confirmLabel });
   };
 
   // Filtered nodes list
@@ -361,10 +527,34 @@ export function App() {
     });
   }, [snap?.catalog.nodes, regionFilter, searchQuery]);
 
+  const sortedNodes = useMemo(() => {
+    if (delaySort === 'none') return visibleNodes;
+    const delayOf = (node: { tag: string }): number | null => {
+      const result = delays[node.tag];
+      return result?.status === 'ok' && result.delayMs !== null ? result.delayMs : null;
+    };
+    return [...visibleNodes].sort((a, b) => {
+      const da = delayOf(a);
+      const db = delayOf(b);
+      if (da === null && db === null) return 0;
+      if (da === null) return 1;
+      if (db === null) return -1;
+      return delaySort === 'asc' ? da - db : db - da;
+    });
+  }, [visibleNodes, delays, delaySort]);
+
+  const testEtaSeconds = useMemo(() => {
+    if (!testProgress || testProgress.done === 0) return null;
+    const average = (testProgress.lastAt - testProgress.startedAt) / testProgress.done;
+    return Math.max(0, Math.ceil((average * (testProgress.total - testProgress.done)) / 1000));
+  }, [testProgress]);
+
   const runDelayTests = useCallback(async (targets: Array<{ tag: string }>) => {
     if (targets.length === 0) return [] as string[];
     cancelTestRef.current = false;
     setTestingNodes(true);
+    const startedAt = Date.now();
+    setTestProgress({ done: 0, total: targets.length, startedAt, lastAt: startedAt, finished: false });
     setDelays((prev) => {
       const copy = { ...prev };
       for (const item of targets) {
@@ -374,8 +564,9 @@ export function App() {
     });
 
     let cursor = 0;
+    let done = 0;
     const failed: string[] = [];
-    const concurrency = Math.min(2, targets.length);
+    const concurrency = Math.min(4, targets.length);
     const workers = Array.from({ length: concurrency }, async () => {
       while (cursor < targets.length && !cancelTestRef.current) {
         const item = targets[cursor];
@@ -384,10 +575,14 @@ export function App() {
         if (!cancelTestRef.current && result.status !== 'ok') {
           failed.push(item.tag);
         }
+        done += 1;
+        setTestProgress((prev) =>
+          prev ? { ...prev, done: Math.min(prev.total, done), lastAt: Date.now() } : prev,
+        );
         setDelays((prev) => ({
           ...prev,
           [item.tag]: cancelTestRef.current
-            ? { tag: item.tag, status: 'untested', delayMs: null, hint: '测试已取消' }
+            ? { tag: item.tag, status: 'untested', delayMs: null, hint: '已取消' }
             : result,
         }));
       }
@@ -400,11 +595,16 @@ export function App() {
         const copy = { ...prev };
         for (const item of targets) {
           if (copy[item.tag]?.status === 'testing') {
-            copy[item.tag] = { tag: item.tag, status: 'untested', delayMs: null, hint: '测试已取消' };
+            copy[item.tag] = { tag: item.tag, status: 'untested', delayMs: null, hint: '已取消' };
           }
         }
         return copy;
       });
+      setTestProgress(null);
+    } else {
+      setTestProgress((prev) =>
+        prev ? { ...prev, done: prev.total, lastAt: Date.now(), finished: true } : prev,
+      );
     }
     setTestingNodes(false);
     return failed;
@@ -445,7 +645,7 @@ export function App() {
 
   const activeNodeDetail = useMemo(() => {
     if (pendingTag) return '切换中…';
-    if (!snap) return '';
+    if (!snap?.node.tag) return '';
     const parts: string[] = [];
     if (snap.node.region && !activeNodeName.includes(snap.node.region)) {
       parts.push(snap.node.region);
@@ -457,6 +657,16 @@ export function App() {
     }
     return parts.join(' · ');
   }, [pendingTag, snap, activeNodeName]);
+
+  const nodeDotClass = useMemo(() => {
+    if (!snap?.node.tag) return 'muted';
+    if (!isServiceRunning) return 'muted';
+    const health = String(snap.node.health || '').toLowerCase();
+    if (!health) return 'muted';
+    if (health === 'healthy' || health === 'ok') return 'ok';
+    if (health === 'degraded' || health === 'low') return 'warn';
+    return 'danger';
+  }, [snap?.node.tag, snap?.node.health, isServiceRunning]);
 
   const domesticSummary = useMemo(() => {
     const dom = snap?.rules.domesticUpstream;
@@ -474,15 +684,42 @@ export function App() {
     return Math.min(100, Math.max(0, Math.round((used / total) * 100)));
   }, [snap?.subscription.usedBytes, snap?.subscription.totalBytes]);
 
+  const showNodeUndo = useCallback((message: string, onUndo: () => void) => {
+    if (nodeUndoTimerRef.current !== null) window.clearTimeout(nodeUndoTimerRef.current);
+    setNodeUndo({ message, onUndo });
+    nodeUndoTimerRef.current = window.setTimeout(() => {
+      nodeUndoTimerRef.current = null;
+      setNodeUndo(null);
+    }, 5000);
+  }, []);
+
   const handleRowSwitch = async (tag: string) => {
-    if (!canOperate || (tag === activeNodeTag && nodeMode === 'manual')) return;
+    if (!canOperate || tag === activeNodeTag) return;
+    const previous = {
+      tag: snap?.node.tag || null,
+      mode: snap?.node.selectionMode || nodeMode,
+      scope: snap?.node.selectionScope || autoScope,
+    };
+    const targetName = snap?.catalog.nodes.find((n) => n.tag === tag)?.name || tag;
     setPendingTag(tag);
     setNodeMode('manual');
-    try {
-      await runActionFast(() => window.kiri.selectNode(tag));
-    } finally {
-      setPendingTag(null);
-    }
+    const res = await runActionFast(() => window.kiri.selectNode(tag));
+    setPendingTag(null);
+    if (!res.ok || !previous.tag || previous.tag === tag) return;
+    showNodeUndo(`已切换到 ${targetName}`, () => {
+      if (nodeUndoTimerRef.current !== null) {
+        window.clearTimeout(nodeUndoTimerRef.current);
+        nodeUndoTimerRef.current = null;
+      }
+      setNodeUndo(null);
+      setNodeMode(previous.mode);
+      setAutoScope(previous.scope);
+      void runActionFast(() =>
+        previous.mode === 'auto'
+          ? window.kiri.applyAutoSelection(previous.scope, false)
+          : window.kiri.selectNode(previous.tag as string),
+      );
+    });
   };
 
   const handleSwitchToAuto = (scope: 'regions' | 'all' = autoScope, scanNow = false) => {
@@ -493,7 +730,7 @@ export function App() {
   };
 
   const handleSwitchToManual = () => {
-    if (!canOperate) return;
+    if (!canOperate || (snap?.catalog.nodes.length ?? 0) === 0) return;
     setNodeMode('manual');
     const target = activeNodeTag || snap?.catalog.nodes[0]?.tag;
     if (target) {
@@ -507,37 +744,48 @@ export function App() {
   const handleImportSubscription = () => {
     const trimmed = importUrl.trim();
     if (!/^https?:\/\//i.test(trimmed)) {
-      showTransientStatus('请输入以 http:// 或 https:// 开头的订阅地址。', true);
+      setImportError('请输入以 http:// 或 https:// 开头的订阅地址。');
       return;
     }
+    setImportError(null);
     const exec = () => {
       void runAction('导入订阅', () => window.kiri.importSubscription(trimmed)).then((res) => {
-        if (res.ok) setImportUrl('');
+        if (res.ok) {
+          setImportUrl('');
+          setImportError(null);
+        } else {
+          setImportError(res.message);
+        }
       });
     };
     if (snap?.subscription.urlConfigured) {
-      askConfirm('导入新订阅会覆盖当前订阅和节点列表，确认继续？', exec);
+      askConfirm('导入新订阅会覆盖当前订阅和节点列表，确认覆盖并导入？', exec, true, '覆盖并导入');
     } else {
       exec();
     }
   };
 
+  const clearRuleError = (field: RuleField) => {
+    setRuleErrors((prev) => {
+      if (!prev[field]) return prev;
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
+  };
+
   const persistRules = useCallback(async () => {
     const directRes = parseDomainLines(directText, '直连白名单');
-    if (!directRes.ok) {
-      showTransientStatus(directRes.error || '直连白名单格式无效', true);
-      return;
-    }
     const domesticRes = parseDomainLines(domesticDomainsText, '国内代理白名单');
-    if (!domesticRes.ok) {
-      showTransientStatus(domesticRes.error || '国内代理白名单格式无效', true);
-      return;
-    }
     const foreignRes = parseDomainLines(foreignText, '国外代理白名单');
-    if (!foreignRes.ok) {
-      showTransientStatus(foreignRes.error || '国外代理白名单格式无效', true);
-      return;
-    }
+    const nextErrors: RuleErrors = {};
+    if (!directRes.ok) nextErrors.direct = toRuleError(directRes.error);
+    if (!domesticRes.ok) nextErrors.domestic = toRuleError(domesticRes.error);
+    if (!foreignRes.ok) nextErrors.foreign = toRuleError(foreignRes.error);
+    setRuleErrors(nextErrors);
+    // 名单存在非法行时只做本地校验，不调用后端。
+    if (Object.keys(nextErrors).length > 0) return;
+
     const res = await runActionFast(() =>
       window.kiri.saveAndApplyRules(
         directRes.domains,
@@ -558,15 +806,9 @@ export function App() {
       setSavedDomesticDomainsText(normDm);
       setSavedForeignText(normF);
       setSavedDefaultRoute(defaultRoute);
+      setRuleErrors({});
     }
-  }, [
-    directText,
-    domesticDomainsText,
-    foreignText,
-    defaultRoute,
-    runActionFast,
-    showTransientStatus,
-  ]);
+  }, [directText, domesticDomainsText, foreignText, defaultRoute, runActionFast]);
 
   useEffect(() => {
     if (!editorsInitializedRef.current || !isRulesDirty) return;
@@ -598,67 +840,217 @@ export function App() {
     setDefaultRoute(nextRoute);
   };
 
-  const handleSaveDomestic = async (applyAfter: boolean) => {
-    const domRes = parseDomesticUpstreamJson(domesticText);
-    if (!domRes.ok) {
-      showTransientStatus(domRes.error || '国内代理 JSON 格式无效', true);
-      return;
+  const updateDomesticForm = (patch: Partial<DomesticFormState>) => {
+    const next = { ...domesticForm, ...patch };
+    setDomesticForm(next);
+    setDomesticFieldErrors({});
+    setDomesticJsonError(null);
+    setDomesticTest(null);
+    const built = buildDomesticOutbound(next);
+    setDomesticText(JSON.stringify(built.value, null, 2));
+  };
+
+  const switchDomesticMode = (next: 'form' | 'json') => {
+    if (next === domesticMode) return;
+    if (next === 'form') {
+      const parsed = parseDomesticUpstreamJson(domesticText);
+      if (!parsed.ok) {
+        setDomesticJsonError(parsed.error || '国内代理 JSON 格式无效');
+        return;
+      }
+      const formRes = parseDomesticForm(parsed.value ?? {});
+      if (!formRes.ok) {
+        setDomesticJsonError(formRes.error);
+        return;
+      }
+      setDomesticForm(formRes.form);
+      setDomesticFieldErrors({});
+      setDomesticJsonError(null);
     }
+    setDomesticMode(next);
+  };
+
+  const collectDomesticOutbound = (): { ok: boolean; value: Record<string, unknown> } => {
+    if (domesticMode === 'form') {
+      const built = buildDomesticOutbound(domesticForm);
+      setDomesticFieldErrors(built.errors);
+      setDomesticJsonError(null);
+      if (Object.keys(built.errors).length > 0) return { ok: false, value: {} };
+      return { ok: true, value: built.value };
+    }
+    const parsed = parseDomesticUpstreamJson(domesticText);
+    if (!parsed.ok) {
+      setDomesticJsonError(parsed.error || '国内代理 JSON 格式无效');
+      return { ok: false, value: {} };
+    }
+    setDomesticJsonError(null);
+    return { ok: true, value: parsed.value ?? {} };
+  };
+
+  const handleSaveDomestic = async (applyAfter: boolean) => {
+    const collected = collectDomesticOutbound();
+    if (!collected.ok) return;
     const currentDirect = snap?.rules.directDomains ?? [];
     const currentDomesticDomains = snap?.rules.domesticDomains ?? [];
     const currentForeign = snap?.rules.foreignDomains ?? [];
     const currentDefault = snap?.rules.defaultRoute ?? 'direct';
-    const cleanObj = domRes.value ?? {};
+    const cleanObj = collected.value;
     const prettyText = Object.keys(cleanObj).length > 0 ? JSON.stringify(cleanObj, null, 2) : '';
 
-    const res = await runAction(applyAfter ? '保存并应用国内代理' : '保存国内代理配置', () =>
-      applyAfter
-        ? window.kiri.saveAndApplyRules(
-            currentDirect,
-            currentForeign,
-            cleanObj,
-            currentDomesticDomains,
-            currentDefault,
-          )
-        : window.kiri.saveRules(
-            currentDirect,
-            currentForeign,
-            cleanObj,
-            currentDomesticDomains,
-            currentDefault,
-          ),
-    );
-    if (res.ok) {
-      setDomesticText(prettyText);
-      setSavedDomesticText(prettyText);
+    const execute = () => {
+      void runAction(applyAfter ? '保存并应用国内代理' : '保存国内代理配置', () =>
+        applyAfter
+          ? window.kiri.saveAndApplyRules(
+              currentDirect,
+              currentForeign,
+              cleanObj,
+              currentDomesticDomains,
+              currentDefault,
+            )
+          : window.kiri.saveRules(
+              currentDirect,
+              currentForeign,
+              cleanObj,
+              currentDomesticDomains,
+              currentDefault,
+            ),
+      ).then((res) => {
+        if (!res.ok) return;
+        setDomesticText(prettyText);
+        setSavedDomesticText(prettyText);
+        setDomesticFieldErrors({});
+        setDomesticJsonError(null);
+      });
+    };
+
+    if (applyAfter) {
+      askConfirm('保存并应用会重载内核，期间的连接会短暂中断。继续？', execute, false, '保存并应用');
+    } else {
+      execute();
     }
   };
 
-  const handleTestDomestic = () => {
-    const domRes = parseDomesticUpstreamJson(domesticText);
-    if (!domRes.ok) {
-      showTransientStatus(domRes.error || '国内代理 JSON 格式无效', true);
+  const handleTestDomestic = async () => {
+    const collected = collectDomesticOutbound();
+    if (!collected.ok) return;
+    if (Object.keys(collected.value).length === 0) {
+      setDomesticTest({ status: 'error', message: '请先填写国内代理配置后再测试。' });
       return;
     }
-    if (!domRes.value || Object.keys(domRes.value).length === 0) {
-      showTransientStatus('请先粘贴国内代理出站 JSON 后再测试。', true);
-      return;
+    setDomesticTest({ status: 'testing', message: '正在测试连通性…' });
+    try {
+      const res = await window.kiri.testDomesticUpstream(collected.value);
+      setDomesticTest({ status: res.ok ? 'ok' : 'error', message: res.message });
+    } catch (err) {
+      setDomesticTest({
+        status: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
     }
-    const pretty = JSON.stringify(domRes.value, null, 2);
-    if (pretty !== domesticText) setDomesticText(pretty);
-    void runAction('测试国内代理连通性', () => window.kiri.testDomesticUpstream(domRes.value!));
+  };
+
+  const revertDomestic = () => {
+    setDomesticText(savedDomesticText);
+    setDomesticFieldErrors({});
+    setDomesticJsonError(null);
+    setDomesticTest(null);
+    const parsed = parseDomesticUpstreamJson(savedDomesticText);
+    if (parsed.ok) {
+      const formRes = parseDomesticForm(parsed.value ?? {});
+      if (formRes.ok) {
+        setDomesticForm(formRes.form);
+        setDomesticMode('form');
+        return;
+      }
+    }
+    setDomesticMode('json');
+  };
+
+  const clearDomestic = () => {
+    setDomesticForm(emptyDomesticForm());
+    setDomesticText('');
+    setDomesticFieldErrors({});
+    setDomesticJsonError(null);
+    setDomesticTest(null);
   };
 
   const handleFormatDomestic = () => {
     const domRes = parseDomesticUpstreamJson(domesticText);
     if (!domRes.ok) {
-      showTransientStatus(domRes.error || '国内代理 JSON 格式无效', true);
+      setDomesticJsonError(domRes.error || '国内代理 JSON 格式无效');
       return;
     }
     const obj = domRes.value ?? {};
     setDomesticText(Object.keys(obj).length > 0 ? JSON.stringify(obj, null, 2) : '');
+    setDomesticJsonError(null);
     showTransientStatus('已自动去壳并格式化 JSON。', false);
   };
+
+  const handleTrayHintToggle = () => {
+    const next = !trayHintEnabled;
+    setTrayHintEnabled(next);
+    persistTrayHintEnabled(next);
+  };
+
+  const handleCloseHintConfirm = () => {
+    if (closeHintDontAsk) {
+      setTrayHintEnabled(false);
+      persistTrayHintEnabled(false);
+    }
+    setCloseHintOpen(false);
+    setCloseHintDontAsk(false);
+    window.kiri.hideWindow();
+  };
+
+  const openAbout = () => {
+    setAboutOpen(true);
+    if (appInfo) return;
+    setAppInfoError('');
+    void window.kiri
+      .getAppInfo()
+      .then((info) => {
+        setAppInfo(info);
+        setAppInfoError('');
+      })
+      .catch((err) => {
+        setAppInfoError(`读取版本信息失败：${err instanceof Error ? err.message : String(err)}`);
+      });
+  };
+
+  const handleHelperAction = (action: 'install' | 'uninstall') => {
+    if (!canOperate) return;
+    const execute = () => {
+      void runAction(action === 'install' ? '安装后台服务' : '卸载后台服务', () =>
+        action === 'install'
+          ? window.kiri.installHelperService()
+          : window.kiri.uninstallHelperService(),
+      ).then((res) => {
+        if (res.ok) showTransientStatus(res.message, false);
+      });
+    };
+    if (action === 'uninstall') {
+      askConfirm(
+        '卸载后台服务后，需要管理员权限的操作会重新弹出授权。确认卸载？',
+        execute,
+        true,
+        '卸载后台服务',
+      );
+    } else {
+      execute();
+    }
+  };
+
+  const aboutText = appInfo
+    ? `Kiri ${appInfo.version}\nElectron ${appInfo.electron} · Node ${appInfo.node} · Chromium ${appInfo.chrome}\n许可证：${appInfo.license}\n日志目录：${appInfo.logsPath}`
+    : '';
+  const helperStatusText = !snap
+    ? '读取中…'
+    : snap.helper.running
+      ? `运行中${snap.helper.pid ? ` · PID ${snap.helper.pid}` : ''}`
+      : snap.helper.installed
+        ? '已安装，未运行'
+        : '未安装';
+  const domesticEmpty = domesticText.trim() === '' || domesticText.trim() === '{}';
 
   const showToast = statusVisible && Boolean(statusMessage);
 
@@ -704,9 +1096,9 @@ export function App() {
               <span className={`dot ${tunSwitching ? 'warn' : isServiceRunning ? 'ok' : snap?.service.phase === 'blocked' ? 'warn' : 'danger'}`} />
               <span>{tunSwitching ? '切换中' : isServiceRunning ? '运行中' : formatPhase(snap?.service.phase || '')}</span>
             </div>
-            <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>{formatProxyMode(currentProxyMode)}</span>
+            <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>{formatProxyMode(currentProxyMode)}</span>
           </div>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
             端口 {snap ? snap.ports.publicPort : 8799} · {tunEnabled ? 'TUN' : '本地代理'}
           </div>
         </div>
@@ -720,14 +1112,37 @@ export function App() {
           </div>
           <div className="top-actions">
             <span className="updated-text">{isBusy ? `${busyAction}…` : lastUpdated}</span>
-            <button className="btn btn-secondary sm" disabled={isBusy} onClick={() => void refresh(true)}>
-              刷新状态
+            <button
+              className="btn btn-secondary sm"
+              disabled={isBusy || refreshing}
+              onClick={() => void handleRefresh()}
+            >
+              {refreshing ? '刷新中…' : '刷新状态'}
             </button>
           </div>
         </header>
 
         {showToast && statusMessage && (
-          <div className={`inline-notice ${statusIsError ? 'error' : ''}`}>{statusMessage}</div>
+          <div
+            className={`inline-notice ${statusIsError ? 'error' : ''}`}
+            role={statusIsError ? 'alert' : 'status'}
+          >
+            <span className="notice-text">{statusMessage}</span>
+            {statusIsError && (
+              <span className="notice-actions">
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => void copyText(statusMessage, '错误信息已复制。')}
+                >
+                  复制
+                </button>
+                <button type="button" className="link-btn" onClick={dismissStatus}>
+                  关闭
+                </button>
+              </span>
+            )}
+          </div>
         )}
 
         <div className={`content-wrap ${tab === 'nodes' || tab === 'rules' ? 'no-scroll' : ''}`}>
@@ -737,16 +1152,16 @@ export function App() {
               <section className="card">
                 <div className="card-head">
                   <div className="card-title">代理模式</div>
-                  {snap?.node.name && (
-                    <button
-                      type="button"
-                      className="pill accent clickable"
-                      onClick={() => setTab('nodes')}
-                      title="点击切换节点"
-                    >
-                      国外节点：{activeNodeName}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="pill accent clickable node-pill"
+                    onClick={() => setTab('nodes')}
+                    title="查看并切换当前节点"
+                    aria-label={`当前节点：${activeNodeName}，前往节点页`}
+                  >
+                    <span className="node-pill-text">当前节点：{activeNodeName}</span>
+                    <span aria-hidden="true">→</span>
+                  </button>
                 </div>
 
                 <div className="mode-grid" role="radiogroup" aria-label="代理模式">
@@ -773,6 +1188,8 @@ export function App() {
                     <button
                       key={modeKey}
                       type="button"
+                      role="radio"
+                      aria-checked={currentProxyMode === modeKey}
                       className={`mode-card-btn ${currentProxyMode === modeKey ? 'active' : ''}`}
                       disabled={!canOperate || disabled}
                       title={tip}
@@ -827,6 +1244,7 @@ export function App() {
                       type="button"
                       role="switch"
                       aria-checked={systemProxyOn}
+                      aria-label="系统代理"
                       className={`toggle-switch ${systemProxyOn ? 'on' : ''}`}
                       disabled={!canOperate}
                       onClick={() => {
@@ -863,6 +1281,7 @@ export function App() {
                       type="button"
                       role="switch"
                       aria-checked={tunEnabled}
+                      aria-label="TUN 模式"
                       className={`toggle-switch ${tunEnabled ? 'on' : ''}`}
                       disabled={!canOperate || tunSwitching}
                       onClick={() => {
@@ -904,13 +1323,27 @@ export function App() {
                   </div>
 
                   <div className="stat-tiles">
-                    <button type="button" className="stat-tile" onClick={() => setTab('upstreams')}>
+                    <button
+                      type="button"
+                      className="stat-tile"
+                      onClick={() => setTab('upstreams')}
+                      title="前往线路配置"
+                      aria-label="国外节点，前往线路配置"
+                    >
+                      <span className="stat-tile-arrow" aria-hidden="true">→</span>
                       <div className="stat-tile-label">国外节点</div>
                       <div className="stat-tile-value">
                         {snap?.subscription.count ? `${snap.subscription.count} 个可用` : '尚未导入'}
                       </div>
                     </button>
-                    <button type="button" className="stat-tile" onClick={() => setTab('upstreams')}>
+                    <button
+                      type="button"
+                      className="stat-tile"
+                      onClick={() => setTab('upstreams')}
+                      title="前往线路配置"
+                      aria-label="国内代理，前往线路配置"
+                    >
+                      <span className="stat-tile-arrow" aria-hidden="true">→</span>
                       <div className="stat-tile-label">国内代理</div>
                       <div
                         className="stat-tile-value"
@@ -919,23 +1352,47 @@ export function App() {
                         {snap?.mode.domesticConfigured ? '已配置' : '去配置 →'}
                       </div>
                     </button>
-                    <button type="button" className="stat-tile" onClick={() => setTab('rules')}>
+                    <button
+                      type="button"
+                      className="stat-tile"
+                      onClick={() => setTab('rules')}
+                      title="前往分流规则"
+                      aria-label="分流白名单，前往分流规则"
+                    >
+                      <span className="stat-tile-arrow" aria-hidden="true">→</span>
                       <div className="stat-tile-label">分流白名单</div>
                       <div className="stat-tile-value">
                         直 {snap?.mode.directDomains ?? 0} · 内 {snap?.mode.domesticDomains ?? 0} · 外{' '}
                         {snap?.mode.foreignDomains ?? 0}
                       </div>
                     </button>
-                    <button type="button" className="stat-tile" onClick={() => setTab('rules')}>
+                    <button
+                      type="button"
+                      className="stat-tile"
+                      onClick={() => setTab('rules')}
+                      title="前往分流规则"
+                      aria-label="默认兜底，前往分流规则"
+                    >
+                      <span className="stat-tile-arrow" aria-hidden="true">→</span>
                       <div className="stat-tile-label">默认兜底</div>
                       <div className="stat-tile-value">{formatDefaultRoute(snap?.mode.defaultRoute)}</div>
                     </button>
                   </div>
 
-                  <div className="divider" />
+                </section>
+              </div>
 
-                  <div className="row-gap" style={{ justifyContent: 'space-between' }}>
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>开机自启</div>
+              <section className="card settings-card">
+                <div className="card-head">
+                  <div className="card-title">应用设置</div>
+                  <span className="card-hint">版本 {appInfo?.version ?? '读取中…'}</span>
+                </div>
+                <div className="settings-list">
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <div className="settings-title">开机自启</div>
+                      <div className="settings-desc">随 Windows 登录启动 Kiri 控制台。</div>
+                    </div>
                     <button
                       type="button"
                       role="switch"
@@ -948,8 +1405,81 @@ export function App() {
                       <span className="toggle-knob" />
                     </button>
                   </div>
-                </section>
-              </div>
+
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <div className="settings-title">后台服务（Helper）</div>
+                      <div className="settings-desc">
+                        {snap?.helper.running
+                          ? '后台特权通道已就绪，后续免管理员操作。'
+                          : '用于 TUN、开机自启等需要管理员权限的操作，安装时会请求授权。'}
+                      </div>
+                    </div>
+                    <div className="row-gap">
+                      <span
+                        className={`pill ${
+                          snap?.helper.running ? 'ok' : snap?.helper.installed ? 'warn' : ''
+                        }`}
+                      >
+                        {helperStatusText}
+                      </span>
+                      {snap?.helper.installed ? (
+                        <button
+                          type="button"
+                          className="btn btn-secondary sm"
+                          disabled={!canOperate}
+                          onClick={() => handleHelperAction('uninstall')}
+                        >
+                          卸载
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-secondary sm"
+                          disabled={!canOperate || !snap}
+                          onClick={() => handleHelperAction('install')}
+                        >
+                          安装
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <div className="settings-title">关闭窗口</div>
+                      <div className="settings-desc">
+                        关闭窗口会隐藏到托盘，Kiri 继续运行；在托盘菜单选择「退出 Kiri」才会停止服务。
+                      </div>
+                    </div>
+                    <div className="settings-inline">
+                      <span className="settings-inline-label">关闭时提示</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={trayHintEnabled}
+                        aria-label="关闭窗口时显示托盘提示"
+                        className={`toggle-switch ${trayHintEnabled ? 'on' : ''}`}
+                        onClick={handleTrayHintToggle}
+                      >
+                        <span className="toggle-knob" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <div className="settings-title">关于</div>
+                      <div className="settings-desc">
+                        Kiri {appInfo?.version ?? '—'} · GPL-3.0-or-later · 日志位于应用数据目录 logs/
+                      </div>
+                    </div>
+                    <button type="button" className="btn btn-secondary sm" onClick={openAbout}>
+                      关于 Kiri
+                    </button>
+                  </div>
+                </div>
+              </section>
             </div>
           )}
 
@@ -957,15 +1487,15 @@ export function App() {
             <div className="nodes-page">
               <div className="pinned-node-card">
                 <div className="row-gap" style={{ minWidth: 0 }}>
-                  <span className="dot ok" />
-                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>当前国外节点</span>
+                  <span className={`dot ${nodeDotClass}`} />
+                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>当前节点</span>
                   <strong style={{ fontSize: 14, color: 'var(--text-primary)' }}>{activeNodeName}</strong>
                   <span className={`pill ${nodeMode === 'manual' ? 'accent' : ''}`}>
                     {nodeMode === 'manual' ? '手动固定' : '自动选线'}
                   </span>
                 </div>
                 <span style={{ fontSize: 12, color: 'var(--text-secondary)' }} title={snap?.node.reasons}>
-                  {activeNodeDetail}
+                  {!isServiceRunning ? '服务未运行' : activeNodeDetail}
                 </span>
               </div>
 
@@ -974,6 +1504,7 @@ export function App() {
                   <select
                     className="select"
                     style={{ width: 180 }}
+                    aria-label="地区筛选"
                     value={regionFilter}
                     onChange={(e) => setRegionFilter(e.target.value)}
                   >
@@ -987,6 +1518,7 @@ export function App() {
                   <input
                     className="input"
                     style={{ flex: 1 }}
+                    aria-label="搜索节点"
                     placeholder="搜索节点名称、标签或地区…"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
@@ -994,6 +1526,15 @@ export function App() {
                 </div>
 
                 <div className="row-gap">
+                  {testProgress && (
+                    <span className="test-progress" role="status">
+                      {testProgress.finished
+                        ? `已测 ${testProgress.total}/${testProgress.total} · 完成`
+                        : `已测 ${testProgress.done}/${testProgress.total}${
+                            testEtaSeconds !== null ? ` · 预计剩余 ${testEtaSeconds}s` : ' · 估算中…'
+                          }`}
+                    </span>
+                  )}
                   <button
                     className="btn btn-secondary sm"
                     disabled={!canOperate || testingNodes || visibleNodes.length === 0}
@@ -1020,15 +1561,38 @@ export function App() {
                   <div>节点名称</div>
                   <div>地区</div>
                   <div>标签</div>
-                  <div>延迟</div>
+                  <div>
+                    <button
+                      type="button"
+                      className="head-sort"
+                      aria-label="按延迟排序"
+                      onClick={() =>
+                        setDelaySort((prev) => (prev === 'none' ? 'asc' : prev === 'asc' ? 'desc' : 'none'))
+                      }
+                    >
+                      延迟
+                      <span className="sort-mark" aria-hidden="true">
+                        {delaySort === 'asc' ? '↑' : delaySort === 'desc' ? '↓' : '↕'}
+                      </span>
+                    </button>
+                  </div>
                 </div>
                 <div className="node-list-body">
                   {visibleNodes.length === 0 ? (
                     <div className="node-empty">
-                      暂无可展示节点，请先前往「线路配置」导入订阅
+                      {(snap?.catalog.nodes.length ?? 0) === 0 ? (
+                        <>
+                          <span>暂无可展示节点，请先前往「线路配置」导入订阅</span>
+                          <button type="button" className="link-btn" onClick={() => setTab('upstreams')}>
+                            前往线路配置
+                          </button>
+                        </>
+                      ) : (
+                        <span>没有匹配的节点，请调整地区筛选或搜索关键词。</span>
+                      )}
                     </div>
                   ) : (
-                    visibleNodes.map((n) => {
+                    sortedNodes.map((n) => {
                       const isCurr = n.tag === activeNodeTag;
                       const d = delays[n.tag];
                       let delayText = '—';
@@ -1045,13 +1609,26 @@ export function App() {
                       } else if (d?.status === 'error') {
                         delayText = '失败';
                         delayClass = 'delay-err';
+                      } else if (d?.status === 'untested' && d.hint === '已取消') {
+                        delayText = '已取消';
+                        delayClass = 'delay-muted';
                       }
 
                       return (
                         <div
                           key={n.tag}
                           className={`node-list-row ${isCurr ? 'selected' : ''}`}
+                          role="button"
+                          tabIndex={0}
+                          aria-pressed={isCurr}
+                          aria-label={isCurr ? `当前节点 ${n.name}` : `切换到 ${n.name}`}
                           onClick={() => void handleRowSwitch(n.tag)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              void handleRowSwitch(n.tag);
+                            }
+                          }}
                         >
                           <div style={{ textAlign: 'center' }}>{isCurr && <span className="dot accent" />}</div>
                           <div className="node-cell-ellipsis" title={n.name}>{n.name}</div>
@@ -1074,6 +1651,8 @@ export function App() {
                   <div className="seg-group" role="tablist" aria-label="选线方式">
                     <button
                       type="button"
+                      role="tab"
+                      aria-selected={nodeMode === 'auto'}
                       className={`seg-btn ${nodeMode === 'auto' ? 'active' : ''}`}
                       disabled={!canOperate}
                       onClick={() => handleSwitchToAuto(autoScope, false)}
@@ -1082,8 +1661,10 @@ export function App() {
                     </button>
                     <button
                       type="button"
+                      role="tab"
+                      aria-selected={nodeMode === 'manual'}
                       className={`seg-btn ${nodeMode === 'manual' ? 'active' : ''}`}
-                      disabled={!canOperate}
+                      disabled={!canOperate || (snap?.catalog.nodes.length ?? 0) === 0}
                       onClick={handleSwitchToManual}
                     >
                       手动固定
@@ -1094,6 +1675,8 @@ export function App() {
                     <div className="seg-group" role="tablist" aria-label="自动范围">
                       <button
                         type="button"
+                        role="tab"
+                        aria-selected={autoScope === 'regions'}
                         className={`seg-btn ${autoScope === 'regions' ? 'active' : ''}`}
                         disabled={!canOperate}
                         onClick={() => handleSwitchToAuto('regions', false)}
@@ -1102,6 +1685,8 @@ export function App() {
                       </button>
                       <button
                         type="button"
+                        role="tab"
+                        aria-selected={autoScope === 'all'}
                         className={`seg-btn ${autoScope === 'all' ? 'active' : ''}`}
                         disabled={!canOperate}
                         onClick={() => handleSwitchToAuto('all', false)}
@@ -1116,7 +1701,7 @@ export function App() {
                   <button
                     type="button"
                     className="btn btn-primary sm"
-                    disabled={!canOperate}
+                    disabled={!canOperate || (snap?.catalog.nodes.length ?? 0) === 0}
                     onClick={() => handleSwitchToAuto(autoScope, true)}
                   >
                     立即优选
@@ -1141,9 +1726,13 @@ export function App() {
                   <input
                     className="input"
                     style={{ flex: 1 }}
+                    aria-label="订阅地址"
                     placeholder="粘贴订阅地址（https://…）"
                     value={importUrl}
-                    onChange={(e) => setImportUrl(e.target.value)}
+                    onChange={(e) => {
+                      setImportUrl(e.target.value);
+                      setImportError(null);
+                    }}
                   />
                   <button
                     className="btn btn-primary"
@@ -1153,6 +1742,11 @@ export function App() {
                     导入订阅
                   </button>
                 </div>
+                {importError && (
+                  <div className="field-error persistent" role="alert">
+                    {importError}
+                  </div>
+                )}
 
                 {snap?.subscription.urlConfigured && (
                   <div className="sub-summary">
@@ -1206,68 +1800,403 @@ export function App() {
                     ) : (
                       <span className="pill warn">未配置</span>
                     )}
+                    <div className="seg-group" role="tablist" aria-label="国内代理编辑模式">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={domesticMode === 'form'}
+                        className={`seg-btn ${domesticMode === 'form' ? 'active' : ''}`}
+                        onClick={() => switchDomesticMode('form')}
+                      >
+                        表单
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={domesticMode === 'json'}
+                        className={`seg-btn ${domesticMode === 'json' ? 'active' : ''}`}
+                        onClick={() => switchDomesticMode('json')}
+                      >
+                        JSON
+                      </button>
+                    </div>
                     <button
                       type="button"
                       className="btn btn-secondary sm"
-                      disabled={!canOperate}
-                      onClick={handleFormatDomestic}
+                      disabled={!canOperate || domesticTest?.status === 'testing'}
+                      onClick={() => void handleTestDomestic()}
                     >
-                      格式化
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary sm"
-                      disabled={!canOperate}
-                      onClick={handleTestDomestic}
-                    >
-                      测试连通性
+                      {domesticTest?.status === 'testing' ? '测试中…' : '测试连通性'}
                     </button>
                   </div>
                 </div>
 
-                <textarea
-                  className="textarea"
-                  rows={11}
-                  spellCheck={false}
-                  value={domesticText}
-                  onChange={(e) => setDomesticText(e.target.value)}
-                  placeholder={'粘贴 VLESS / Trojan / Shadowsocks 单条出站 JSON，例如：\n{\n  "type": "vless",\n  "server": "1.2.3.4",\n  "server_port": 443,\n  "uuid": "..."\n}'}
-                />
+                {domesticMode === 'form' ? (
+                  <div className="domestic-form">
+                    <div className="form-grid">
+                      <div className="field">
+                        <label className="field-label" htmlFor="domestic-protocol">
+                          协议
+                        </label>
+                        <select
+                          id="domestic-protocol"
+                          className="select"
+                          value={domesticForm.protocol}
+                          onChange={(e) =>
+                            updateDomesticForm({
+                              protocol: e.target.value as DomesticFormState['protocol'],
+                            })
+                          }
+                        >
+                          {DOMESTIC_PROTOCOLS.map((protocol) => (
+                            <option key={protocol.value} value={protocol.value}>
+                              {protocol.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
 
-                <div className="row-gap" style={{ justifyContent: 'space-between', marginTop: 14 }}>
-                  <span style={{ fontSize: 12, color: isDomesticDirty ? 'var(--amber)' : 'var(--text-muted)' }}>
+                      <div className="field">
+                        <label className="field-label" htmlFor="domestic-server">
+                          服务器
+                        </label>
+                        <input
+                          id="domestic-server"
+                          className={`input ${domesticFieldErrors.server ? 'input-invalid' : ''}`}
+                          value={domesticForm.server}
+                          onChange={(e) => updateDomesticForm({ server: e.target.value })}
+                          placeholder="IP 或域名"
+                          spellCheck={false}
+                          aria-invalid={Boolean(domesticFieldErrors.server)}
+                          aria-describedby={
+                            domesticFieldErrors.server ? 'domestic-server-error' : undefined
+                          }
+                        />
+                        {domesticFieldErrors.server && (
+                          <div className="field-error" id="domestic-server-error">
+                            {domesticFieldErrors.server}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="field">
+                        <label className="field-label" htmlFor="domestic-port">
+                          端口
+                        </label>
+                        <input
+                          id="domestic-port"
+                          className={`input ${domesticFieldErrors.serverPort ? 'input-invalid' : ''}`}
+                          value={domesticForm.serverPort}
+                          onChange={(e) => updateDomesticForm({ serverPort: e.target.value })}
+                          placeholder="443"
+                          inputMode="numeric"
+                          spellCheck={false}
+                          aria-invalid={Boolean(domesticFieldErrors.serverPort)}
+                          aria-describedby={
+                            domesticFieldErrors.serverPort ? 'domestic-port-error' : undefined
+                          }
+                        />
+                        {domesticFieldErrors.serverPort && (
+                          <div className="field-error" id="domestic-port-error">
+                            {domesticFieldErrors.serverPort}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="field">
+                        <label className="field-label" htmlFor="domestic-credential">
+                          {domesticForm.protocol === 'vless' ? 'UUID' : '密码'}
+                        </label>
+                        <div className="field-inline">
+                          <input
+                            id="domestic-credential"
+                            className={`input ${domesticFieldErrors.credential ? 'input-invalid' : ''}`}
+                            type={showCredential ? 'text' : 'password'}
+                            autoComplete="off"
+                            value={domesticForm.credential}
+                            onChange={(e) => updateDomesticForm({ credential: e.target.value })}
+                            placeholder={domesticForm.protocol === 'vless' ? 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx' : '连接密码'}
+                            spellCheck={false}
+                            aria-invalid={Boolean(domesticFieldErrors.credential)}
+                            aria-describedby={
+                              domesticFieldErrors.credential ? 'domestic-credential-error' : undefined
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() => setShowCredential((prev) => !prev)}
+                          >
+                            {showCredential ? '隐藏' : '显示'}
+                          </button>
+                        </div>
+                        {domesticFieldErrors.credential && (
+                          <div className="field-error" id="domestic-credential-error">
+                            {domesticFieldErrors.credential}
+                          </div>
+                        )}
+                      </div>
+
+                      {domesticForm.protocol === 'shadowsocks' && (
+                        <div className="field">
+                          <label className="field-label" htmlFor="domestic-method">
+                            加密方式
+                          </label>
+                          <select
+                            id="domestic-method"
+                            className="select"
+                            value={domesticForm.method}
+                            onChange={(e) => updateDomesticForm({ method: e.target.value })}
+                          >
+                            {SHADOWSOCKS_METHODS.map((method) => (
+                              <option key={method} value={method}>
+                                {method}
+                              </option>
+                            ))}
+                            {!SHADOWSOCKS_METHODS.includes(domesticForm.method) && (
+                              <option value={domesticForm.method}>{domesticForm.method}</option>
+                            )}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+
+                    {domesticForm.protocol !== 'shadowsocks' && (
+                      <>
+                        <div className="form-toggle-row">
+                          <div>
+                            <div className="settings-title">TLS</div>
+                            <div className="card-hint">启用 TLS，并可填写 SNI 或服务器名称。</div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={domesticForm.tlsEnabled}
+                            aria-label="国内代理启用 TLS"
+                            className={`toggle-switch ${domesticForm.tlsEnabled ? 'on' : ''}`}
+                            onClick={() => updateDomesticForm({ tlsEnabled: !domesticForm.tlsEnabled })}
+                          >
+                            <span className="toggle-knob" />
+                          </button>
+                        </div>
+
+                        {domesticForm.tlsEnabled && (
+                          <div className="form-grid">
+                            <div className="field">
+                              <label className="field-label" htmlFor="domestic-sni">
+                                SNI / 服务器名称（可选）
+                              </label>
+                              <input
+                                id="domestic-sni"
+                                className="input"
+                                value={domesticForm.serverName}
+                                onChange={(e) => updateDomesticForm({ serverName: e.target.value })}
+                                placeholder="留空时使用服务器地址"
+                                spellCheck={false}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="form-grid">
+                          <div className="field">
+                            <label className="field-label" htmlFor="domestic-transport">
+                              传输方式
+                            </label>
+                            <select
+                              id="domestic-transport"
+                              className="select"
+                              value={domesticForm.transportType}
+                              onChange={(e) => updateDomesticForm({ transportType: e.target.value })}
+                            >
+                              <option value="tcp">TCP（默认）</option>
+                              <option value="ws">WebSocket</option>
+                              <option value="grpc">gRPC</option>
+                              <option value="http">HTTP</option>
+                              {!['tcp', 'ws', 'grpc', 'http'].includes(domesticForm.transportType) && (
+                                <option value={domesticForm.transportType}>
+                                  {domesticForm.transportType}
+                                </option>
+                              )}
+                            </select>
+                          </div>
+
+                          {(domesticForm.transportType === 'ws' ||
+                            domesticForm.transportType === 'http') && (
+                            <>
+                              <div className="field">
+                                <label className="field-label" htmlFor="domestic-path">
+                                  路径
+                                </label>
+                                <input
+                                  id="domestic-path"
+                                  className={`input ${
+                                    domesticFieldErrors.transportPath ? 'input-invalid' : ''
+                                  }`}
+                                  value={domesticForm.transportPath}
+                                  onChange={(e) => updateDomesticForm({ transportPath: e.target.value })}
+                                  placeholder="/ws"
+                                  spellCheck={false}
+                                  aria-invalid={Boolean(domesticFieldErrors.transportPath)}
+                                  aria-describedby={
+                                    domesticFieldErrors.transportPath ? 'domestic-path-error' : undefined
+                                  }
+                                />
+                                {domesticFieldErrors.transportPath && (
+                                  <div className="field-error" id="domestic-path-error">
+                                    {domesticFieldErrors.transportPath}
+                                  </div>
+                                )}
+                              </div>
+                              <div className="field">
+                                <label className="field-label" htmlFor="domestic-host">
+                                  Host（可选）
+                                </label>
+                                <input
+                                  id="domestic-host"
+                                  className="input"
+                                  value={domesticForm.transportHost}
+                                  onChange={(e) => updateDomesticForm({ transportHost: e.target.value })}
+                                  placeholder="cdn.example.com"
+                                  spellCheck={false}
+                                />
+                              </div>
+                            </>
+                          )}
+
+                          {domesticForm.transportType === 'grpc' && (
+                            <div className="field">
+                              <label className="field-label" htmlFor="domestic-service">
+                                gRPC 服务名（可选）
+                              </label>
+                              <input
+                                id="domestic-service"
+                                className="input"
+                                value={domesticForm.transportServiceName}
+                                onChange={(e) =>
+                                  updateDomesticForm({ transportServiceName: e.target.value })
+                                }
+                                placeholder="grpc-service"
+                                spellCheck={false}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <div className="domestic-json">
+                    <label className="sr-only" htmlFor="domestic-json">
+                      国内代理 JSON 配置
+                    </label>
+                    <textarea
+                      id="domestic-json"
+                      className="textarea"
+                      rows={11}
+                      spellCheck={false}
+                      value={domesticText}
+                      onChange={(e) => {
+                        setDomesticText(e.target.value);
+                        setDomesticJsonError(null);
+                        setDomesticFieldErrors({});
+                        setDomesticTest(null);
+                      }}
+                      placeholder={
+                        '粘贴 VLESS / Trojan / Shadowsocks 单条出站 JSON，例如：\n{\n  "type": "vless",\n  "server": "1.2.3.4",\n  "server_port": 443,\n  "uuid": "..."\n}'
+                      }
+                    />
+                  </div>
+                )}
+
+                {domesticJsonError && (
+                  <div className="field-error persistent" role="alert">
+                    {domesticJsonError}
+                  </div>
+                )}
+
+                {domesticTest && (
+                  <div
+                    className={`test-result ${
+                      domesticTest.status === 'ok'
+                        ? 'ok'
+                        : domesticTest.status === 'error'
+                          ? 'error'
+                          : ''
+                    }`}
+                    role="status"
+                  >
+                    <span
+                      className={`dot ${
+                        domesticTest.status === 'ok'
+                          ? 'ok'
+                          : domesticTest.status === 'error'
+                            ? 'danger'
+                            : 'warn'
+                      }`}
+                    />
+                    <span>{domesticTest.message}</span>
+                  </div>
+                )}
+
+                <div className="domestic-actions">
+                  <span
+                    style={{
+                      fontSize: 12,
+                      color: isDomesticDirty ? 'var(--amber)' : 'var(--text-muted)',
+                    }}
+                  >
                     {isDomesticDirty ? '有未保存修改' : '已保存'}
                   </span>
                   <div className="row-gap">
+                    {domesticMode === 'json' && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost sm"
+                        disabled={!canOperate}
+                        onClick={handleFormatDomestic}
+                      >
+                        格式化
+                      </button>
+                    )}
                     <button
+                      type="button"
                       className="btn btn-ghost sm"
-                      disabled={!canOperate || !domesticText.trim()}
-                      onClick={() => setDomesticText('')}
+                      disabled={!canOperate || domesticEmpty}
+                      onClick={clearDomestic}
                     >
                       清空
                     </button>
                     <button
+                      type="button"
                       className="btn btn-secondary sm"
                       disabled={!canOperate || !isDomesticDirty}
-                      onClick={() => setDomesticText(savedDomesticText)}
+                      onClick={revertDomestic}
                     >
                       撤销
                     </button>
                     <button
+                      type="button"
                       className="btn btn-secondary"
                       disabled={!canOperate || !isDomesticDirty}
                       onClick={() => void handleSaveDomestic(false)}
+                      title="仅写入配置文件，不重载内核"
                     >
                       保存配置
                     </button>
                     <button
+                      type="button"
                       className="btn btn-primary"
-                      disabled={!canOperate}
+                      disabled={!canOperate || !isDomesticDirty}
                       onClick={() => void handleSaveDomestic(true)}
+                      title="写入配置并重载内核，会短暂中断连接"
                     >
                       保存并应用
                     </button>
                   </div>
+                </div>
+                <div className="card-hint" style={{ marginTop: 8, textAlign: 'right' }}>
+                  「保存配置」只写入配置；「保存并应用」会重载内核并短暂中断现有连接。
                 </div>
               </section>
             </div>
@@ -1294,6 +2223,8 @@ export function App() {
                       <button
                         key={routeKey}
                         type="button"
+                        role="tab"
+                        aria-selected={defaultRoute === routeKey}
                         className={`seg-btn ${defaultRoute === routeKey ? 'active' : ''}`}
                         disabled={!canOperate || disabled}
                         title={tip}
@@ -1304,88 +2235,438 @@ export function App() {
                     ))}
                   </div>
                 </div>
+                <span className="card-hint">修改后自动保存并应用；非法行会就地提示。</span>
               </div>
 
               <div className="rules-columns">
-                <div className="rule-pane">
-                  <div className="row-gap" style={{ justifyContent: 'space-between' }}>
-                    <div className="row-gap">
-                      <span className="dot ok" />
-                      <strong style={{ fontSize: 13.5 }}>直连白名单</strong>
-                    </div>
-                    <span className="card-hint">{countActiveLines(directText)} 条</span>
-                  </div>
-                  <textarea
-                    className="textarea"
-                    spellCheck={false}
-                    value={directText}
-                    onChange={(e) => setDirectText(e.target.value)}
-                    placeholder={'每行一个域名，例如：\nqq.com\nbilibili.com\nbaidu.com'}
-                  />
-                </div>
+                <RulePane
+                  textareaId="rule-direct"
+                  label="直连白名单"
+                  dotClass="ok"
+                  value={directText}
+                  savedValue={savedDirectText}
+                  placeholder={'每行一个域名，例如：\nqq.com\nbilibili.com\nbaidu.com'}
+                  error={ruleErrors.direct ?? null}
+                  exportName="kiri-direct-domains.txt"
+                  onChange={(next) => {
+                    setDirectText(next);
+                    clearRuleError('direct');
+                  }}
+                />
 
-                <div className="rule-pane">
-                  <div className="row-gap" style={{ justifyContent: 'space-between' }}>
-                    <div className="row-gap">
-                      <span className="dot warn" />
-                      <strong style={{ fontSize: 13.5 }}>国内代理白名单</strong>
-                      {!snap?.mode.domesticConfigured && <span className="pill warn">未配置出站</span>}
-                    </div>
-                    <span className="card-hint">{countActiveLines(domesticDomainsText)} 条</span>
-                  </div>
-                  <textarea
-                    className="textarea"
-                    spellCheck={false}
-                    value={domesticDomainsText}
-                    onChange={(e) => setDomesticDomainsText(e.target.value)}
-                    placeholder={'每行一个域名，例如：\nexample.cn\ninternal.corp'}
-                  />
-                </div>
+                <RulePane
+                  textareaId="rule-domestic"
+                  label="国内代理白名单"
+                  dotClass="warn"
+                  value={domesticDomainsText}
+                  savedValue={savedDomesticDomainsText}
+                  placeholder={'每行一个域名，例如：\nexample.cn\ninternal.corp'}
+                  error={ruleErrors.domestic ?? null}
+                  exportName="kiri-domestic-domains.txt"
+                  badge={
+                    !snap?.mode.domesticConfigured ? (
+                      <span className="pill warn">未配置出站</span>
+                    ) : undefined
+                  }
+                  onChange={(next) => {
+                    setDomesticDomainsText(next);
+                    clearRuleError('domestic');
+                  }}
+                />
 
-                <div className="rule-pane">
-                  <div className="row-gap" style={{ justifyContent: 'space-between' }}>
-                    <div className="row-gap">
-                      <span className="dot accent" />
-                      <strong style={{ fontSize: 13.5 }}>国外代理白名单</strong>
-                    </div>
-                    <span className="card-hint">{countActiveLines(foreignText)} 条</span>
-                  </div>
-                  <textarea
-                    className="textarea"
-                    spellCheck={false}
-                    value={foreignText}
-                    onChange={(e) => setForeignText(e.target.value)}
-                    placeholder={'每行一个域名，例如：\ngoogle.com\ngithub.com\nchatgpt.com'}
-                  />
-                </div>
+                <RulePane
+                  textareaId="rule-foreign"
+                  label="国外代理白名单"
+                  dotClass="accent"
+                  value={foreignText}
+                  savedValue={savedForeignText}
+                  placeholder={'每行一个域名，例如：\ngoogle.com\ngithub.com\nchatgpt.com'}
+                  error={ruleErrors.foreign ?? null}
+                  exportName="kiri-foreign-domains.txt"
+                  onChange={(next) => {
+                    setForeignText(next);
+                    clearRuleError('foreign');
+                  }}
+                />
               </div>
-
             </div>
           )}
         </div>
       </main>
 
+      {nodeUndo && (
+        <div className="undo-toast" role="status">
+          <span>{nodeUndo.message}</span>
+          <button type="button" className="btn btn-secondary sm" onClick={nodeUndo.onUndo}>
+            撤销切换
+          </button>
+        </div>
+      )}
+
       {confirmState && (
-        <div className="modal-backdrop" onClick={() => setConfirmState(null)}>
-          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-title">确认操作</div>
-            <div className="modal-body">{confirmState.message}</div>
-            <div className="modal-actions">
-              <button className="btn btn-secondary" autoFocus onClick={() => setConfirmState(null)}>
-                取消
-              </button>
-              <button
-                className={`btn ${confirmState.danger ? 'btn-danger' : 'btn-primary'}`}
-                onClick={() => {
-                  const fn = confirmState.onConfirm;
-                  setConfirmState(null);
-                  fn();
-                }}
-              >
-                确认继续
-              </button>
-            </div>
+        <ModalShell title="确认操作" onClose={() => setConfirmState(null)}>
+          <div className="modal-body">{confirmState.message}</div>
+          <div className="modal-actions">
+            <button className="btn btn-secondary" autoFocus onClick={() => setConfirmState(null)}>
+              取消
+            </button>
+            <button
+              className={`btn ${confirmState.danger ? 'btn-danger-solid' : 'btn-primary'}`}
+              onClick={() => {
+                const fn = confirmState.onConfirm;
+                setConfirmState(null);
+                fn();
+              }}
+            >
+              {confirmState.confirmLabel || '确认继续'}
+            </button>
           </div>
+        </ModalShell>
+      )}
+
+      {closeHintOpen && (
+        <ModalShell title="Kiri 仍在后台运行" onClose={() => setCloseHintOpen(false)}>
+          <div className="modal-body">
+            窗口会隐藏到托盘，网关和代理继续工作。需要彻底退出时，请右键点击托盘图标并选择「退出 Kiri」。
+          </div>
+          <label className="modal-checkbox">
+            <input
+              type="checkbox"
+              checked={closeHintDontAsk}
+              onChange={(e) => setCloseHintDontAsk(e.target.checked)}
+            />
+            <span>不再提示</span>
+          </label>
+          <div className="modal-actions">
+            <button className="btn btn-secondary" onClick={() => setCloseHintOpen(false)}>
+              继续使用
+            </button>
+            <button className="btn btn-primary" autoFocus onClick={handleCloseHintConfirm}>
+              隐藏到托盘
+            </button>
+          </div>
+        </ModalShell>
+      )}
+
+      {aboutOpen && (
+        <ModalShell title="关于 Kiri" onClose={() => setAboutOpen(false)}>
+          {appInfoError ? (
+            <div className="modal-body">{appInfoError}</div>
+          ) : appInfo ? (
+            <div className="about-grid">
+              <div className="about-row">
+                <span>版本</span>
+                <strong>{appInfo.version}</strong>
+              </div>
+              <div className="about-row">
+                <span>Electron</span>
+                <strong>{appInfo.electron || '—'}</strong>
+              </div>
+              <div className="about-row">
+                <span>Node.js</span>
+                <strong>{appInfo.node}</strong>
+              </div>
+              <div className="about-row">
+                <span>Chromium</span>
+                <strong>{appInfo.chrome || '—'}</strong>
+              </div>
+              <div className="about-row">
+                <span>许可证</span>
+                <strong>{appInfo.license}</strong>
+              </div>
+              <div className="about-row about-path">
+                <span>日志目录</span>
+                <code>{appInfo.logsPath}</code>
+              </div>
+            </div>
+          ) : (
+            <div className="modal-body">正在读取版本信息…</div>
+          )}
+          <div className="modal-actions">
+            <button
+              className="btn btn-secondary"
+              disabled={!appInfo}
+              onClick={() => void copyText(aboutText, '关于信息已复制。')}
+            >
+              复制诊断信息
+            </button>
+            <button className="btn btn-primary" autoFocus onClick={() => setAboutOpen(false)}>
+              关闭
+            </button>
+          </div>
+        </ModalShell>
+      )}
+    </div>
+  );
+}
+
+function ModalShell({
+  title,
+  onClose,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  const titleId = useId();
+  const boxRef = useRef<HTMLDivElement | null>(null);
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      onClose();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const focusable = boxRef.current?.querySelectorAll<HTMLElement>(
+      'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])',
+    );
+    if (!focusable || focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        ref={boxRef}
+        className="modal-box"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        onClick={(event) => event.stopPropagation()}
+        onKeyDown={handleKeyDown}
+      >
+        <div className="modal-title" id={titleId}>
+          {title}
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function RulePane({
+  textareaId,
+  label,
+  dotClass,
+  value,
+  savedValue,
+  placeholder,
+  error,
+  badge,
+  exportName,
+  onChange,
+}: {
+  textareaId: string;
+  label: string;
+  dotClass: string;
+  value: string;
+  savedValue: string;
+  placeholder: string;
+  error: RuleError | null;
+  badge?: React.ReactNode;
+  exportName: string;
+  onChange: (next: string) => void;
+}) {
+  const [query, setQuery] = useState('');
+  const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null);
+  const [historyLength, setHistoryLength] = useState(0);
+  const historyRef = useRef<string[]>([]);
+  const lastEditAtRef = useRef(0);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const searching = query.trim().length > 0;
+
+  const displayValue = useMemo(() => {
+    if (!searching) return value;
+    const needle = query.trim().toLowerCase();
+    return value
+      .split(/\r?\n/)
+      .filter((line) => line.trim().toLowerCase().includes(needle))
+      .join('\n');
+  }, [value, query, searching]);
+
+  const commit = (next: string) => {
+    const now = Date.now();
+    if (now - lastEditAtRef.current > 700) {
+      historyRef.current.push(value);
+      if (historyRef.current.length > 20) historyRef.current.shift();
+      setHistoryLength(historyRef.current.length);
+    }
+    lastEditAtRef.current = now;
+    onChange(next);
+    setNotice(null);
+  };
+
+  const undo = () => {
+    const previous = historyRef.current.pop();
+    setHistoryLength(historyRef.current.length);
+    if (previous === undefined) return;
+    lastEditAtRef.current = 0;
+    onChange(previous);
+    setNotice(null);
+  };
+
+  const handleImportFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      const parsed = parseDomainLines(await file.text(), label);
+      if (!parsed.ok) {
+        setNotice({ error: true, text: parsed.error || '导入文件包含非法域名。' });
+        return;
+      }
+      const existing = new Set(
+        value
+          .split(/\r?\n/)
+          .map((line) => normalizeSingleDomain(line))
+          .filter((domain): domain is string => Boolean(domain)),
+      );
+      const additions = parsed.domains.filter((domain) => !existing.has(domain));
+      if (additions.length > 0) {
+        const base = value.trimEnd();
+        commit(base ? `${base}\n${additions.join('\n')}` : additions.join('\n'));
+      }
+      setNotice({
+        error: false,
+        text:
+          additions.length > 0
+            ? `已导入 ${parsed.domains.length} 个域名，新增 ${additions.length} 个。`
+            : `导入的 ${parsed.domains.length} 个域名均已存在。`,
+      });
+    } catch (err) {
+      setNotice({
+        error: true,
+        text: `读取文件失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  };
+
+  const exportDomains = () => {
+    const parsed = parseDomainLines(savedValue, label);
+    if (!parsed.ok) {
+      setNotice({ error: true, text: `最近保存的内容无法导出：${parsed.error}` });
+      return;
+    }
+    const blob = new Blob([parsed.domains.length > 0 ? `${parsed.domains.join('\n')}\n` : ''], {
+      type: 'text/plain;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = exportName;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setNotice({
+      error: false,
+      text: `已导出 ${parsed.domains.length} 个域名（最近保存的内容）。`,
+    });
+  };
+
+  const locateError = () => {
+    if (!error?.line) return;
+    const lineIndex = Math.max(0, error.line - 1);
+    if (searching) setQuery('');
+    window.setTimeout(() => {
+      const textarea = textareaRef.current;
+      if (!textarea) return;
+      const lines = value.split(/\r?\n/);
+      let start = 0;
+      for (let index = 0; index < Math.min(lineIndex, lines.length); index += 1) {
+        start += lines[index].length + 1;
+      }
+      const end = start + (lines[lineIndex]?.length ?? 0);
+      textarea.focus();
+      textarea.setSelectionRange(start, end);
+      textarea.scrollTop = Math.max(0, lineIndex * 20 - textarea.clientHeight / 2);
+    }, 30);
+  };
+
+  return (
+    <div className="rule-pane">
+      <div className="rule-pane-head">
+        <div className="row-gap" style={{ minWidth: 0 }}>
+          <span className={`dot ${dotClass}`} />
+          <label className="rule-pane-label" htmlFor={textareaId}>
+            {label}
+          </label>
+          {badge}
+        </div>
+        <div className="row-gap">
+          <span className="card-hint">{countActiveLines(value)} 条</span>
+          <button type="button" className="link-btn" disabled={historyLength === 0} onClick={undo}>
+            撤销
+          </button>
+        </div>
+      </div>
+
+      <div className="rule-toolbar">
+        <input
+          className="input rule-search"
+          aria-label={`搜索${label}`}
+          placeholder="搜索名单…"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        <button
+          type="button"
+          className="btn btn-secondary sm rule-tool-btn"
+          onClick={() => fileInputRef.current?.click()}
+        >
+          导入
+        </button>
+        <button type="button" className="btn btn-secondary sm rule-tool-btn" onClick={exportDomains}>
+          导出
+        </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".txt,.list,text/plain"
+          className="sr-only"
+          tabIndex={-1}
+          onChange={(e) => void handleImportFile(e)}
+        />
+      </div>
+
+      {searching && <div className="rule-search-hint">仅显示匹配行，清空搜索后可编辑。</div>}
+
+      <textarea
+        id={textareaId}
+        ref={textareaRef}
+        className="textarea"
+        spellCheck={false}
+        value={displayValue}
+        readOnly={searching}
+        onChange={(e) => commit(e.target.value)}
+        placeholder={placeholder}
+      />
+
+      {error && (
+        <div className="rule-error" role="alert">
+          <span>{error.message}</span>
+          {error.line !== undefined && (
+            <button type="button" className="link-btn" onClick={locateError}>
+              定位
+            </button>
+          )}
+        </div>
+      )}
+
+      {notice && (
+        <div className={`rule-notice ${notice.error ? 'error' : ''}`} role="status">
+          {notice.text}
         </div>
       )}
     </div>

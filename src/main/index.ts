@@ -299,8 +299,10 @@ if (cli.helper) {
     mainWindow.on('close', (event) => {
       if (quitReady) return;
       event.preventDefault();
-      mainWindow?.hide();
-      appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Window hidden to tray');
+      if (quitRequested) return;
+      // 由渲染进程决定是直接隐藏还是先展示托盘说明。
+      mainWindow?.webContents.send('kiri:close-attempt');
+      appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Window close deferred to renderer');
     });
 
     mainWindow.on('closed', () => {
@@ -399,6 +401,18 @@ if (cli.helper) {
     ipcMain.handle('kiri:install-helper', () => runSerialized(() => installKiriHelperService(dataRoot)));
     ipcMain.handle('kiri:uninstall-helper', () => runSerialized(() => uninstallKiriHelperService(dataRoot)));
     ipcMain.handle('kiri:restart-elevated', () => launchElevatedSelf());
+    ipcMain.handle('kiri:get-app-info', () => ({
+      version: app.getVersion(),
+      electron: process.versions.electron || '',
+      node: process.versions.node,
+      chrome: process.versions.chrome || '',
+      license: 'GPL-3.0-or-later',
+      logsPath: path.join(dataRoot, 'logs'),
+    }));
+    ipcMain.on('kiri:hide-window', () => {
+      mainWindow?.hide();
+      appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Window hidden to tray');
+    });
   };
 
   app.whenReady().then(async () => {
