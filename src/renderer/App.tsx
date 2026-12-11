@@ -185,7 +185,6 @@ export function App() {
   const [snap, setSnap] = useState<DashboardSnapshot | null>(null);
   const [lastUpdated, setLastUpdated] = useState('尚未刷新');
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [statusIsError, setStatusIsError] = useState(false);
   const [statusVisible, setStatusVisible] = useState(false);
@@ -372,18 +371,6 @@ export function App() {
       return false;
     }
   }, [showTransientStatus]);
-
-  const handleRefresh = useCallback(async () => {
-    if (refreshing) return;
-    dismissedStatusRef.current = null;
-    setRefreshing(true);
-    try {
-      const ok = await refresh(true);
-      if (ok) showTransientStatus('状态已刷新。', false);
-    } finally {
-      setRefreshing(false);
-    }
-  }, [refresh, refreshing, showTransientStatus]);
 
   useEffect(() => {
     void refresh(true);
@@ -1090,13 +1077,6 @@ export function App() {
           </div>
           <div className="top-actions">
             <span className="updated-text">{isBusy ? `${busyAction}…` : lastUpdated}</span>
-            <button
-              className="btn btn-secondary sm"
-              disabled={isBusy || refreshing}
-              onClick={() => void handleRefresh()}
-            >
-              {refreshing ? '刷新中…' : '刷新状态'}
-            </button>
           </div>
         </header>
 
