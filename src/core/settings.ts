@@ -53,7 +53,6 @@ export const DEFAULT_SETTINGS: GatewaySettings = {
   SakuraManualNode: '',
   SakuraSelectionRegions: ['美国', '新加坡', '日本'],
   SakuraCrossRegionFallback: true,
-  SakuraFailoverOnly: true,
   SakuraFallbackRegions: ['新加坡'],
   SakuraPreferredFallbackNodes: [],
   SakuraLatencyIntervalMinutes: 60,

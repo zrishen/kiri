@@ -1026,11 +1026,7 @@ export class LatencySelector {
       }
     }
 
-    const failoverOnly = Boolean(this.settings.SakuraFailoverOnly);
-    const healthyEnough =
-      assessed.health === 'healthy' || (assessed.health === 'low' && failoverOnly);
-
-    if (healthyEnough) {
+    if (assessed.health === 'healthy') {
       this.healthFailures = 0;
       this.recoveryFailures = 0;
       this.saveHealthState();
@@ -1099,10 +1095,6 @@ export class LatencySelector {
     this.recoveryFailures += 1;
     this.nextRecoveryAt = nowSec + backoffSeconds(this.recoveryFailures, this.policy);
     this.saveHealthState({ last_outcome: { action: 'backoff' } });
-
-    if (failoverOnly && (assessed.health === 'disconnected' || assessed.health === 'blocked') && recoveryMembers.length > 1) {
-      await this.selectOnce({ apply: true });
-    }
     return record;
   }
 
@@ -1120,11 +1112,10 @@ export class LatencySelector {
             await this.applyManualSelection();
           }
         } else {
-          const failoverOnly = Boolean(this.settings.SakuraFailoverOnly);
           const scanIntervalMs = Math.max(60_000, Number(this.settings.SakuraLatencyIntervalMinutes ?? 60) * 60_000);
           const healthIntervalMs = Math.max(60_000, Number(this.settings.SakuraHealthCheckMinutes ?? 5) * 60_000);
 
-          if (!failoverOnly && !this.pendingSwitch && Date.now() - this.lastFullScanAt >= scanIntervalMs) {
+          if (!this.pendingSwitch && Date.now() - this.lastFullScanAt >= scanIntervalMs) {
             await this.selectOnce({ apply: true });
           } else if (Date.now() - this.lastHealthCheckAt >= healthIntervalMs || this.lastHealthCheckAt === 0) {
             await this.healthCheckOnce();
