@@ -18,6 +18,7 @@ import {
 import {
   ActionResponse,
   AppInfo,
+  AppUpdateState,
   DashboardSnapshot,
   DefaultRoute,
   KiriApi,
@@ -238,10 +239,11 @@ export function App() {
   const [ruleErrors, setRuleErrors] = useState<RuleErrors>({});
   const editorsInitializedRef = useRef(false);
 
-  // 关于信息
+  // 关于信息与软件更新
   const [aboutOpen, setAboutOpen] = useState(false);
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [appInfoError, setAppInfoError] = useState('');
+  const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
 
   const isBusy = busyAction !== null;
   const tunEnabled = optimisticTun ?? Boolean(snap?.network.tunEnabled);
@@ -383,6 +385,15 @@ export function App() {
       .getAppInfo()
       .then(setAppInfo)
       .catch(() => undefined);
+    void window.kiri
+      .getUpdateState()
+      .then((next) => {
+        if (next) setUpdateState(next);
+      })
+      .catch(() => undefined);
+    return window.kiri.onUpdateState((next) => {
+      setUpdateState(next);
+    });
   }, []);
 
   useEffect(() => window.kiri.onCloseAttempt(() => window.kiri.hideWindow()), []);
@@ -1004,6 +1015,38 @@ export function App() {
     }
   };
 
+  const handleCheckUpdates = () => {
+    void window.kiri
+      .checkForUpdates()
+      .then((next) => {
+        if (!next) return;
+        setUpdateState(next);
+        if (next.phase === 'error') {
+          showTransientStatus(next.message, true);
+        } else if (next.phase === 'not-available') {
+          showTransientStatus(next.message, false);
+        }
+      })
+      .catch((err) => {
+        showTransientStatus(`检查更新失败：${err instanceof Error ? err.message : String(err)}`, true);
+      });
+  };
+
+  const handleOneClickUpdate = () => {
+    void window.kiri
+      .startUpdateAndInstall()
+      .then((res) => {
+        if (!res.ok) {
+          showTransientStatus(res.message, true);
+        } else if (!updateState?.canAutoUpdate) {
+          showTransientStatus(res.message, false);
+        }
+      })
+      .catch((err) => {
+        showTransientStatus(`启动更新失败：${err instanceof Error ? err.message : String(err)}`, true);
+      });
+  };
+
   const helperStatusText = !snap
     ? '读取中…'
     : snap.helper.running
@@ -1103,6 +1146,27 @@ export function App() {
             <div className="page-title">{PAGE_META[tab].title}</div>
           </div>
           <div className="top-actions">
+            {updateState &&
+              (updateState.phase === 'available' ||
+                updateState.phase === 'downloading' ||
+                updateState.phase === 'downloaded' ||
+                updateState.phase === 'installing') && (
+                <button
+                  type="button"
+                  className="pill accent clickable"
+                  disabled={updateState.phase === 'downloading' || updateState.phase === 'installing'}
+                  onClick={handleOneClickUpdate}
+                  title={updateState.message}
+                >
+                  {updateState.phase === 'downloading'
+                    ? `下载更新 ${updateState.progressPercent ?? 0}%`
+                    : updateState.phase === 'installing' || updateState.phase === 'downloaded'
+                      ? '正在安装更新…'
+                      : updateState.canAutoUpdate
+                        ? `发现 v${updateState.availableVersion ?? '新版本'} · 立即更新`
+                        : `发现 v${updateState.availableVersion ?? '新版本'} · 前往下载`}
+                </button>
+              )}
             <span className="updated-text">{isBusy ? `${busyAction}…` : lastUpdated}</span>
           </div>
         </header>
@@ -1542,6 +1606,56 @@ export function App() {
                           onClick={() => handleHelperAction('install')}
                         >
                           安装
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <div className="settings-title-row">
+                        <span className="settings-title">软件更新</span>
+                        {updateState?.phase === 'available' && updateState.availableVersion && (
+                          <span className="pill accent">v{updateState.availableVersion}</span>
+                        )}
+                        {updateState?.phase === 'not-available' && <span className="pill ok">已是最新</span>}
+                        {updateState?.phase === 'error' && <span className="pill danger">检查失败</span>}
+                      </div>
+                      <div className="settings-desc">
+                        {updateState?.message ?? '从 GitHub Releases 检查并自动安装新版本。'}
+                      </div>
+                      {updateState?.phase === 'downloading' && (
+                        <div className="update-progress-track" role="progressbar" aria-valuenow={updateState.progressPercent ?? 0} aria-valuemin={0} aria-valuemax={100}>
+                          <div
+                            className="update-progress-fill"
+                            style={{ width: `${Math.max(4, updateState.progressPercent ?? 0)}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                    <div className="row-gap">
+                      {updateState && (updateState.phase === 'available' || updateState.phase === 'downloaded') ? (
+                        <button
+                          type="button"
+                          className="btn btn-primary sm"
+                          onClick={handleOneClickUpdate}
+                        >
+                          {updateState.canAutoUpdate ? '立即更新' : '前往下载'}
+                        </button>
+                      ) : updateState && (updateState.phase === 'downloading' || updateState.phase === 'installing') ? (
+                        <button type="button" className="btn btn-secondary sm" disabled>
+                          {updateState.phase === 'installing'
+                            ? '正在安装…'
+                            : `下载中 ${updateState.progressPercent ?? 0}%`}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-secondary sm"
+                          disabled={updateState?.phase === 'checking'}
+                          onClick={handleCheckUpdates}
+                        >
+                          {updateState?.phase === 'checking' ? '检查中…' : '检查更新'}
                         </button>
                       )}
                     </div>

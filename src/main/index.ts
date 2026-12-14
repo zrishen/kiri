@@ -23,6 +23,7 @@ import {
   setKiriProxyMode,
   setKiriSystemProxy,
   setKiriTunEnabled,
+  shutdownHelperForUpdate,
   startKiriService,
   stopKiriService,
   testDomesticUpstreamConnectivity,
@@ -34,6 +35,7 @@ import { createSerialQueue } from '../core/serial-queue';
 import { resolveDataRoot, saveRememberedRoot } from '../core/settings';
 import { runSupervisor } from '../core/supervisor';
 import { ActionResponse, DefaultRoute, ProxyMode, VirtualLanSettings } from '../shared/types';
+import { AppUpdaterController, createAppUpdater } from './updater';
 
 interface CliOptions {
   root: string | null;
@@ -152,6 +154,7 @@ if (cli.helper) {
 
   let mainWindow: BrowserWindow | null = null;
   let tray: Tray | null = null;
+  let appUpdater: AppUpdaterController | null = null;
   let quitRequested = false;
   let quitReady = false;
   let skipStopOnQuit = false;
@@ -411,6 +414,14 @@ if (cli.helper) {
       version: app.getVersion(),
       license: 'GPL-3.0-or-later',
     }));
+    ipcMain.handle('kiri:get-update-state', () => appUpdater?.getState());
+    ipcMain.handle('kiri:check-updates', () => appUpdater?.checkForUpdates(false));
+    ipcMain.handle('kiri:start-update', () =>
+      appUpdater ? appUpdater.startUpdateAndInstall() : { ok: false, message: '更新器尚未就绪。' },
+    );
+    ipcMain.handle('kiri:open-release-page', () =>
+      appUpdater ? appUpdater.openReleasePage() : { ok: false, message: '更新器尚未就绪。' },
+    );
     ipcMain.on('kiri:hide-window', () => {
       mainWindow?.hide();
       appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Window hidden to tray');
@@ -434,9 +445,52 @@ if (cli.helper) {
       restoreMainWindow();
     });
 
+    appUpdater = createAppUpdater({
+      dataRoot,
+      onStateChange: (nextState) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('kiri:update-state', nextState);
+        }
+      },
+      prepareForInstall: async () => {
+        quitRequested = true;
+        skipStopOnQuit = true;
+        const stopRes = await settleSoon(
+          runSerialized(() => stopKiriService(dataRoot)),
+          30_000,
+          { ok: false, message: '等待服务停止超时' },
+        );
+        appendRotatingLog(
+          path.join(dataRoot, 'logs', 'gui.log'),
+          stopRes.ok ? 'Action: stopService (for update)' : `Action: stopService (for update) failed: ${stopRes.message}`,
+        );
+        const helperRes = await settleSoon(shutdownHelperForUpdate(dataRoot), 8_000, {
+          ok: false,
+          message: '等待后台服务释放超时',
+        });
+        appendRotatingLog(
+          path.join(dataRoot, 'logs', 'gui.log'),
+          helperRes.ok
+            ? 'Action: shutdownHelper (for update)'
+            : `Action: shutdownHelper (for update) warning: ${helperRes.message}`,
+        );
+        if (tray) {
+          tray.destroy();
+          tray = null;
+        }
+        quitReady = true;
+      },
+    });
+
     registerIpcHandlers();
     createMainWindow();
     createTray();
+    if (!cli.root) {
+      const startupUpdateTimer = setTimeout(() => {
+        void appUpdater?.checkForUpdates(true);
+      }, 15_000);
+      startupUpdateTimer.unref?.();
+    }
     void runSerialized(() => ensureKiriServiceRunning(dataRoot)).then((res) => {
       if (!res.ok) {
         appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), `Action: startService (on launch) skipped: ${res.message}`);

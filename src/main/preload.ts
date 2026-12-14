@@ -35,6 +35,17 @@ const api: KiriApi = {
   uninstallHelperService: () => ipcRenderer.invoke('kiri:uninstall-helper'),
   restartElevated: () => ipcRenderer.invoke('kiri:restart-elevated'),
   getAppInfo: () => ipcRenderer.invoke('kiri:get-app-info'),
+  getUpdateState: () => ipcRenderer.invoke('kiri:get-update-state'),
+  checkForUpdates: () => ipcRenderer.invoke('kiri:check-updates'),
+  startUpdateAndInstall: () => ipcRenderer.invoke('kiri:start-update'),
+  openReleasePage: () => ipcRenderer.invoke('kiri:open-release-page'),
+  onUpdateState: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, state: Parameters<typeof listener>[0]) => listener(state);
+    ipcRenderer.on('kiri:update-state', wrapped);
+    return () => {
+      ipcRenderer.removeListener('kiri:update-state', wrapped);
+    };
+  },
   hideWindow: () => ipcRenderer.send('kiri:hide-window'),
   onCloseAttempt: (listener) => {
     const wrapped = () => listener();

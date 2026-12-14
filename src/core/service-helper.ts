@@ -140,6 +140,7 @@ export async function startHelperServer(options: {
   handlers: HelperActionHandlers;
   allowUnprivileged?: boolean;
   onUninstallComplete?: () => void;
+  onShutdownComplete?: () => void;
 }): Promise<HelperServerHandle> {
   const root = path.resolve(options.root);
   if (!options.allowUnprivileged && !isProcessElevated()) {
@@ -261,6 +262,20 @@ export async function startHelperServer(options: {
             : ({} as VirtualLanSettings);
         const result = await serialize(() => options.handlers.saveAndApplyVirtualLan!(lan));
         writeJson(res, 200, result);
+        return;
+      }
+      if (urlPath === '/action/shutdown') {
+        appendRotatingLog(logPath, 'Helper IPC: shutdown (for update)');
+        const result = await serialize(() => options.handlers.stop());
+        writeJson(res, 200, {
+          ok: true,
+          message: result.ok ? '后台服务已停止并释放文件锁。' : `后台服务正在退出（${result.message}）。`,
+        });
+        setTimeout(() => {
+          void handle.close().finally(() => {
+            options.onShutdownComplete?.();
+          });
+        }, 150);
         return;
       }
       if (urlPath === '/action/uninstall') {

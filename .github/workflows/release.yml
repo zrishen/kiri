@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($tag -ne $pkg) {
+            Write-Error "Tag version ($tag) does not match package.json version ($pkg)."
+            exit 1
+          }
+          Write-Host "Version verified: $pkg"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install sing-box and EasyTier core binaries
+        run: npm run install:core
+
+      - name: Build and verify
+        run: |
+          npm run build
+          npx tsc --noEmit
+          npm test
+
+      - name: Build and publish Windows NSIS installer and portable exe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx electron-builder --win nsis portable --config electron-builder.json --publish always

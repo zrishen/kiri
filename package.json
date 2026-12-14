@@ -16,9 +16,12 @@
     "start": "electron .",
     "test": "vitest run",
     "pack:dir": "npm run build && electron-builder --dir --config electron-builder.json",
-    "pack:exe": "npm run build && electron-builder --win portable --config electron-builder.json"
+    "pack:exe": "npm run build && electron-builder --win portable --config electron-builder.json",
+    "pack:nsis": "npm run build && electron-builder --win nsis --config electron-builder.json",
+    "pack:release": "npm run build && electron-builder --win nsis portable --config electron-builder.json"
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
