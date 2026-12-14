@@ -393,6 +393,7 @@ export async function collectDashboardSnapshot(
       foreignDomains: settings.ForeignDomains,
       defaultRoute: effectiveDefaultRoute,
       domesticUpstream: settings.DomesticUpstream,
+      sakuraViaDomestic: Boolean(settings.SakuraViaDomestic),
     },
     virtualLan: {
       enabled: lanCfg.enabled,
@@ -744,8 +745,16 @@ export async function runKiriHelperDaemon(
       restart: () => restartKiriService(root),
       enableAutostart: () => enableKiriAutostart(root),
       disableAutostart: () => disableKiriAutostart(root),
-      saveAndApplyRules: (direct, foreign, domestic, domesticDomains, defaultRoute) =>
-        saveAndApplyKiriRules(root, direct, foreign, domestic, domesticDomains, defaultRoute),
+      saveAndApplyRules: (direct, foreign, domestic, domesticDomains, defaultRoute, sakuraViaDomestic) =>
+        saveAndApplyKiriRules(
+          root,
+          direct,
+          foreign,
+          domestic,
+          domesticDomains,
+          defaultRoute,
+          sakuraViaDomestic,
+        ),
       setTunEnabled: (enabled) => setKiriTunEnabled(root, enabled),
       saveAndApplyVirtualLan: (lan) => saveAndApplyVirtualLan(root, lan),
       uninstall: async () => unregisterHelperTaskElevated(root),
@@ -1319,6 +1328,7 @@ export function saveKiriRules(
   domesticUpstream?: Record<string, unknown>,
   domesticDomains?: string[],
   defaultRoute?: DefaultRoute,
+  sakuraViaDomestic?: boolean,
 ): ActionResponse {
   try {
     const cleanDirect = validateDomainList(directDomains, '直连域名');
@@ -1354,10 +1364,24 @@ export function saveKiriRules(
       }
       patch.DomesticUpstream = domesticUpstream;
     }
+    if (sakuraViaDomestic !== undefined) {
+      if (typeof sakuraViaDomestic !== 'boolean') {
+        throw new Error('节点经国内中转拨号开关状态无效。');
+      }
+      if (sakuraViaDomestic) {
+        const current = loadSettings(root, false);
+        const effectiveDomestic =
+          domesticUpstream !== undefined ? domesticUpstream : current.DomesticUpstream;
+        if (!effectiveDomestic || !String(effectiveDomestic.type || '').trim()) {
+          throw new Error('请先配置国内中转，再开启「节点经国内中转拨号」。');
+        }
+      }
+      patch.SakuraViaDomestic = sakuraViaDomestic;
+    }
     updateLocalSettings(root, patch);
     appendRotatingLog(
       path.join(root, 'logs', 'gui.log'),
-      `Rules saved: direct=${cleanDirect.length}, domestic=${cleanDomesticCount}, foreign=${cleanForeign.length}, default=${defaultRoute ?? '(unchanged)'}`,
+      `Rules saved: direct=${cleanDirect.length}, domestic=${cleanDomesticCount}, foreign=${cleanForeign.length}, default=${defaultRoute ?? '(unchanged)'}, viaDomestic=${sakuraViaDomestic ?? '(unchanged)'}`,
     );
     return { ok: true, message: '规则已保存。' };
   } catch (err) {
@@ -1372,6 +1396,7 @@ export async function saveAndApplyKiriRules(
   domesticUpstream?: Record<string, unknown>,
   domesticDomains?: string[],
   defaultRoute?: DefaultRoute,
+  sakuraViaDomestic?: boolean,
 ): Promise<ActionResponse> {
   const settings = loadSettings(root, false);
   const tunEnabled = settings.TunEnabled !== false;
@@ -1386,10 +1411,19 @@ export async function saveAndApplyKiriRules(
         domesticUpstream,
         domesticDomains,
         defaultRoute,
+        sakuraViaDomestic,
       });
     }
   }
-  const saved = saveKiriRules(root, directDomains, foreignDomains, domesticUpstream, domesticDomains, defaultRoute);
+  const saved = saveKiriRules(
+    root,
+    directDomains,
+    foreignDomains,
+    domesticUpstream,
+    domesticDomains,
+    defaultRoute,
+    sakuraViaDomestic,
+  );
   if (!saved.ok) return saved;
   const status = readJsonSafe<{ Phase?: string }>(path.join(root, 'state', 'status.json'), {});
   const serviceActive =

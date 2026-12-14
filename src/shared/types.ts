@@ -48,6 +48,7 @@ export interface GatewaySettings {
   ForeignDomains: string[];
   DefaultRoute?: DefaultRoute;
   DomesticUpstream: Record<string, unknown>;
+  SakuraViaDomestic?: boolean;
   VirtualLan?: Partial<VirtualLanSettings>;
   PhysicalInterface: string;
   PythonPath?: string;
@@ -210,6 +211,7 @@ export interface DashboardSnapshot {
     foreignDomains: string[];
     defaultRoute: DefaultRoute;
     domesticUpstream: Record<string, unknown>;
+    sakuraViaDomestic: boolean;
   };
   virtualLan: VirtualLanSnapshot;
   lastRestart: {
@@ -253,6 +255,7 @@ export interface KiriApi {
     domesticUpstream?: Record<string, unknown>,
     domesticDomains?: string[],
     defaultRoute?: DefaultRoute,
+    sakuraViaDomestic?: boolean,
   ): Promise<ActionResponse>;
   saveAndApplyRules(
     directDomains: string[],
@@ -260,6 +263,7 @@ export interface KiriApi {
     domesticUpstream?: Record<string, unknown>,
     domesticDomains?: string[],
     defaultRoute?: DefaultRoute,
+    sakuraViaDomestic?: boolean,
   ): Promise<ActionResponse>;
   testDomesticUpstream(outbound: Record<string, unknown>): Promise<ActionResponse>;
   saveAndApplyVirtualLan(lan: VirtualLanSettings): Promise<ActionResponse>;

@@ -166,7 +166,29 @@ describe('domains, sanitizer, endpoint catalog, and config generator', () => {
       expect(cfg.inbounds[0].interface_name).toBe('tun');
       expect(cfg.route.final).toBe('domestic');
       expect(cfg.dns.servers.some((s: { tag: string }) => s.tag === 'direct-dns')).toBe(true);
+      expect(sakuraNode.detour).toBeUndefined();
+      expect(runtimeNode.detour).toBeUndefined();
       expect(stableStringify({ b: 1, a: 2 })).toBe('{\n  "a": 2,\n  "b": 1\n}\n');
+
+      writeJsonAtomic(path.join(tempRoot, 'config', 'settings.local.json'), { SakuraViaDomestic: true });
+      const chained = await generateSingBoxConfig(tempRoot, {
+        skipSingBoxCheck: true,
+        skipAdapterCheck: true,
+        skipEndpointRefresh: true,
+        directDnsOverride: '192.168.1.1',
+      });
+      const chainedCfg = JSON.parse(fs.readFileSync(chained.configPath, 'utf-8'));
+      const chainedSakura = chainedCfg.outbounds.find((o: { tag?: string }) => o.tag === 'sakura-000');
+      const chainedRuntime = chainedCfg.outbounds.find((o: { tag?: string }) => o.tag === 'runtime-000');
+      const domesticOutbound = chainedCfg.outbounds.find((o: { tag?: string }) => o.tag === 'domestic');
+      expect(chainedSakura.detour).toBe('domestic');
+      expect(chainedSakura.bind_interface).toBeUndefined();
+      expect(chainedRuntime.detour).toBe('domestic');
+      expect(chainedRuntime.bind_interface).toBeUndefined();
+      expect(domesticOutbound.detour).toBeUndefined();
+      expect(domesticOutbound.bind_interface).toBe('WLAN');
+      const chainedSelector = chainedCfg.outbounds.find((o: { tag?: string }) => o.tag === 'sakura');
+      expect(chainedSelector.detour).toBeUndefined();
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }

@@ -46,6 +46,7 @@ export const DEFAULT_SETTINGS: GatewaySettings = {
     'speed.cloudflare.com',
   ],
   DomesticUpstream: {},
+  SakuraViaDomestic: false,
   VirtualLan: { ...DEFAULT_VIRTUAL_LAN },
   PhysicalInterface: '',
   SubscriptionUrl: '',

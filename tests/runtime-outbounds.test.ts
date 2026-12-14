@@ -140,6 +140,19 @@ describe('runtime outbounds', () => {
     }
   });
 
+  it('chains runtime nodes through a detour and drops bind_interface', () => {
+    const outbounds: Array<Record<string, unknown>> = [
+      { type: 'direct', tag: 'direct' },
+      { type: 'selector', tag: 'sakura', outbounds: ['runtime'], default: 'runtime' },
+    ];
+    const merged = mergeRuntimeOutbounds(outbounds, runtime, 'china-dns', '以太网 3', 'domestic');
+    const runtimeNode = merged.find((item) => item.tag === 'runtime-000') as
+      | { detour?: string; bind_interface?: string }
+      | undefined;
+    expect(runtimeNode?.detour).toBe('domestic');
+    expect(runtimeNode?.bind_interface).toBeUndefined();
+  });
+
   it('syncs runtime ports from a full subscription snapshot without leaking metadata', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-runtime-sync-'));
     try {

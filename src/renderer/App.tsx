@@ -261,6 +261,7 @@ export function App() {
   const isLanDirty =
     Boolean(lanConfig && savedLanConfig && JSON.stringify(lanConfig) !== JSON.stringify(savedLanConfig));
   const lanEnabled = Boolean(snap?.virtualLan?.enabled);
+  const sakuraViaDomestic = Boolean(snap?.rules.sakuraViaDomestic);
   const assignedLanIp = snap?.virtualLan?.running ? snap?.virtualLan?.ipv4 ?? null : null;
 
   const showTransientStatus = useCallback((message: string, isError: boolean) => {
@@ -884,6 +885,33 @@ export function App() {
     };
 
     askConfirm('应用会短暂中断现有连接。继续？', execute, false, '应用');
+  };
+
+  const handleToggleSakuraViaDomestic = () => {
+    if (!canOperate) return;
+    if (!snap?.mode.domesticConfigured) {
+      showTransientStatus('请先配置国内中转，再开启「节点经国内中转拨号」。', true);
+      return;
+    }
+    const next = !sakuraViaDomestic;
+    const execute = () => {
+      void runAction(next ? '开启节点经国内中转拨号' : '关闭节点经国内中转拨号', () =>
+        window.kiri.saveAndApplyRules(
+          snap?.rules.directDomains ?? [],
+          snap?.rules.foreignDomains ?? [],
+          undefined,
+          snap?.rules.domesticDomains ?? [],
+          snap?.rules.defaultRoute ?? 'direct',
+          next,
+        ),
+      );
+    };
+    askConfirm(
+      '切换节点拨号方式会重新加载核心并短暂中断现有连接。继续？',
+      execute,
+      false,
+      next ? '开启' : '关闭',
+    );
   };
 
   const handleTestDomestic = async () => {
@@ -2291,6 +2319,36 @@ export function App() {
                       应用
                     </button>
                   </div>
+                </div>
+              </section>
+
+              {/* Card 3b: Node dialing path */}
+              <section className="card">
+                <div className="card-head">
+                  <div className="card-title">国外节点拨号</div>
+                  <span className={`pill ${sakuraViaDomestic ? 'ok' : ''}`}>
+                    {sakuraViaDomestic ? '经国内中转' : '直连'}
+                  </span>
+                </div>
+                <div className="form-toggle-row">
+                  <div>
+                    <div className="settings-title">节点经国内中转拨号</div>
+                    <div className="card-hint">
+                      开启后，海外节点会先通过上方国内中转建立连接。国内中转不可用时海外节点也会失败。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={sakuraViaDomestic}
+                    aria-label="节点经国内中转拨号"
+                    className={`toggle-switch ${sakuraViaDomestic ? 'on' : ''}`}
+                    disabled={!canOperate || !snap?.mode.domesticConfigured}
+                    title={!snap?.mode.domesticConfigured ? '请先配置国内中转' : undefined}
+                    onClick={handleToggleSakuraViaDomestic}
+                  >
+                    <span className="toggle-knob" />
+                  </button>
                 </div>
               </section>
 

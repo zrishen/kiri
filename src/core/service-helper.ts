@@ -38,6 +38,7 @@ export interface HelperActionHandlers {
     domesticUpstream?: Record<string, unknown>,
     domesticDomains?: string[],
     defaultRoute?: DefaultRoute,
+    sakuraViaDomestic?: boolean,
   ): Promise<ActionResponse>;
   setTunEnabled(enabled: boolean): Promise<ActionResponse>;
   saveAndApplyVirtualLan?(lan: VirtualLanSettings): Promise<ActionResponse>;
@@ -237,8 +238,17 @@ export async function startHelperServer(options: {
           body.defaultRoute === 'geoip'
             ? (body.defaultRoute as DefaultRoute)
             : undefined;
+        const viaDomestic =
+          typeof body.sakuraViaDomestic === 'boolean' ? body.sakuraViaDomestic : undefined;
         const result = await serialize(() =>
-          options.handlers.saveAndApplyRules(direct, foreign, domestic, domDomains, defRoute),
+          options.handlers.saveAndApplyRules(
+            direct,
+            foreign,
+            domestic,
+            domDomains,
+            defRoute,
+            viaDomestic,
+          ),
         );
         writeJson(res, 200, result);
         return;

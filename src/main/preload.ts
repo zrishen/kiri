@@ -18,9 +18,31 @@ const api: KiriApi = {
   applyAutoSelection: (scope, scanNow) => ipcRenderer.invoke('kiri:apply-auto-selection', scope, scanNow),
   probeNodeDelay: (tag) => ipcRenderer.invoke('kiri:probe-node-delay', tag),
   getNodeDelays: () => ipcRenderer.invoke('kiri:get-node-delays'),
-  saveRules: (directDomains, foreignDomains, domesticUpstream, domesticDomains, defaultRoute) =>
-    ipcRenderer.invoke('kiri:save-rules', directDomains, foreignDomains, domesticUpstream, domesticDomains, defaultRoute),
-  saveAndApplyRules: (directDomains, foreignDomains, domesticUpstream, domesticDomains, defaultRoute) =>
+  saveRules: (
+    directDomains,
+    foreignDomains,
+    domesticUpstream,
+    domesticDomains,
+    defaultRoute,
+    sakuraViaDomestic,
+  ) =>
+    ipcRenderer.invoke(
+      'kiri:save-rules',
+      directDomains,
+      foreignDomains,
+      domesticUpstream,
+      domesticDomains,
+      defaultRoute,
+      sakuraViaDomestic,
+    ),
+  saveAndApplyRules: (
+    directDomains,
+    foreignDomains,
+    domesticUpstream,
+    domesticDomains,
+    defaultRoute,
+    sakuraViaDomestic,
+  ) =>
     ipcRenderer.invoke(
       'kiri:save-and-apply-rules',
       directDomains,
@@ -28,6 +50,7 @@ const api: KiriApi = {
       domesticUpstream,
       domesticDomains,
       defaultRoute,
+      sakuraViaDomestic,
     ),
   testDomesticUpstream: (outbound) => ipcRenderer.invoke('kiri:test-domestic-upstream', outbound),
   saveAndApplyVirtualLan: (lan) => ipcRenderer.invoke('kiri:save-and-apply-lan', lan),

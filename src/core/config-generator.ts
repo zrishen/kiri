@@ -115,6 +115,7 @@ export async function generateSingBoxConfig(
   const virtualLan = normalizeVirtualLanSettings(settings.VirtualLan);
   const lanRelayActive = virtualLan.enabled && hasDomestic;
   const effectiveDefaultRoute = normalizeDefaultRoute(settings.DefaultRoute, hasDomestic);
+  const chainDomestic = Boolean(settings.SakuraViaDomestic) && hasDomestic;
   const geoIpFallback = effectiveDefaultRoute === 'geoip' && hasDomestic;
   const geoIpRuleSetPath = path.resolve(root, 'state', 'rule-sets', 'geoip-cn.json');
 
@@ -276,7 +277,10 @@ export async function generateSingBoxConfig(
         copy.server_port = entryOverride.serverPort;
       }
       copy.domain_resolver = { server: 'china-dns' };
-      if (bindIface) {
+      if (chainDomestic) {
+        copy.detour = 'domestic';
+        delete copy.bind_interface;
+      } else if (bindIface) {
         copy.bind_interface = bindIface;
       }
     }
@@ -299,7 +303,13 @@ export async function generateSingBoxConfig(
   }
 
   const renderedOutbounds = runtimeOutbounds
-    ? mergeRuntimeOutbounds(outbounds, runtimeOutbounds, 'china-dns', bindIface)
+    ? mergeRuntimeOutbounds(
+        outbounds,
+        runtimeOutbounds,
+        'china-dns',
+        bindIface,
+        chainDomestic ? 'domestic' : '',
+      )
     : outbounds;
 
   const finalOutbound =

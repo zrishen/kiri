@@ -92,6 +92,38 @@ describe('service-control', () => {
 
       const badDomestic = saveKiriRules(tempRoot, [], ['google.com'], { type: 'selector', outbounds: [] });
       expect(badDomestic.ok).toBe(false);
+
+      const viaWithoutDomestic = saveKiriRules(
+        tempRoot,
+        [],
+        ['google.com'],
+        undefined,
+        undefined,
+        undefined,
+        true,
+      );
+      expect(viaWithoutDomestic.ok).toBe(false);
+      expect(viaWithoutDomestic.message).toContain('国内中转');
+
+      const domestic = {
+        type: 'vless',
+        server: '203.0.113.10',
+        server_port: 443,
+        uuid: '00000000-0000-0000-0000-000000000000',
+      };
+      const viaEnabled = saveKiriRules(tempRoot, [], ['google.com'], domestic, [], 'direct', true);
+      expect(viaEnabled.ok).toBe(true);
+      let savedWithVia = JSON.parse(
+        fs.readFileSync(path.join(tempRoot, 'config', 'settings.local.json'), 'utf-8'),
+      );
+      expect(savedWithVia.SakuraViaDomestic).toBe(true);
+
+      const viaDisabled = saveKiriRules(tempRoot, [], ['google.com'], undefined, [], 'direct', false);
+      expect(viaDisabled.ok).toBe(true);
+      savedWithVia = JSON.parse(
+        fs.readFileSync(path.join(tempRoot, 'config', 'settings.local.json'), 'utf-8'),
+      );
+      expect(savedWithVia.SakuraViaDomestic).toBe(false);
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -151,6 +183,7 @@ describe('service-control', () => {
       const snap = await collectDashboardSnapshot(tempRoot, false);
       expect(snap.catalog.nodes.map((node) => node.tag)).toEqual(['sakura-000']);
       expect(snap.catalog.regions.some((region) => region.name === '运行时')).toBe(false);
+      expect(snap.rules.sakuraViaDomestic).toBe(false);
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }

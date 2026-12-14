@@ -372,9 +372,18 @@ if (cli.helper) {
         domesticUpstream?: Record<string, unknown>,
         domesticDomains?: string[],
         defaultRoute?: DefaultRoute,
+        sakuraViaDomestic?: boolean,
       ) =>
         runSerialized(async () =>
-          saveKiriRules(dataRoot, directDomains, foreignDomains, domesticUpstream, domesticDomains, defaultRoute),
+          saveKiriRules(
+            dataRoot,
+            directDomains,
+            foreignDomains,
+            domesticUpstream,
+            domesticDomains,
+            defaultRoute,
+            sakuraViaDomestic,
+          ),
         ),
     );
     ipcMain.handle(
@@ -386,6 +395,7 @@ if (cli.helper) {
         domesticUpstream?: Record<string, unknown>,
         domesticDomains?: string[],
         defaultRoute?: DefaultRoute,
+        sakuraViaDomestic?: boolean,
       ) =>
         runSerialized(() =>
           saveAndApplyKiriRules(
@@ -395,6 +405,7 @@ if (cli.helper) {
             domesticUpstream,
             domesticDomains,
             defaultRoute,
+            sakuraViaDomestic,
           ),
         ),
     );

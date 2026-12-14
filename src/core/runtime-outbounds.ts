@@ -326,6 +326,7 @@ export function mergeRuntimeOutbounds(
   runtime: RuntimeOutboundsPayload,
   domainResolver = 'china-dns',
   bindIface = '',
+  detour = '',
 ): Array<Record<string, unknown>> {
   const groupTag = runtime.group || RUNTIME_GROUP_TAG;
   if (outbounds.some((item) => String(item.tag || '') === groupTag)) {
@@ -339,7 +340,11 @@ export function mergeRuntimeOutbounds(
     return {
       ...clean,
       domain_resolver: { server: domainResolver },
-      ...(bindIface ? { bind_interface: bindIface } : {}),
+      ...(detour
+        ? { detour }
+        : bindIface
+          ? { bind_interface: bindIface }
+          : {}),
     };
   });
 
