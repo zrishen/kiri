@@ -739,6 +739,9 @@ export async function runKiriHelperDaemon(
     onUninstallComplete: () => {
       options.onExit?.(0);
     },
+    onShutdownComplete: () => {
+      options.onExit?.(0);
+    },
     handlers: {
       start: () => startKiriService(root),
       stop: () => stopKiriService(root),
@@ -769,6 +772,33 @@ export async function runKiriHelperDaemon(
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
   return handle;
+}
+
+export async function shutdownHelperForUpdate(root: string): Promise<ActionResponse> {
+  const helper = await pingHelper(root, 400);
+  if (!helper.running) {
+    return { ok: true, message: '后台服务未在运行。' };
+  }
+  appendRotatingLog(path.join(root, 'logs', 'gui.log'), 'Action: shutdownHelperForUpdate');
+  try {
+    const res = await callHelperAction(root, '/action/shutdown', {}, 35_000);
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      if (helper.pid && !isPidAlive(helper.pid)) {
+        break;
+      }
+      if (!(await pingHelper(root, 200)).running) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return res;
+  } catch (err) {
+    return {
+      ok: false,
+      message: `释放后台服务进程失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 }
 
 export async function canControlPrivilegedService(_root: string): Promise<boolean> {

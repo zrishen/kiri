@@ -64,6 +64,33 @@ function findFileRecursive(dir, fileName) {
   return null;
 }
 
+function extractZip(archivePath, targetDir) {
+  fs.mkdirSync(targetDir, { recursive: true });
+  try {
+    execFileSync('tar.exe', ['-xf', archivePath, '-C', targetDir], {
+      stdio: 'inherit',
+      windowsHide: true,
+    });
+    return;
+  } catch {
+    // Fallback to .NET ZipFile (2-arg overload works on both .NET Framework 4.8 and .NET 8+)
+  }
+  const escapedZip = archivePath.replace(/'/g, "''");
+  const escapedDir = targetDir.replace(/'/g, "''");
+  execFileSync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${escapedZip}', '${escapedDir}')`,
+    ],
+    { stdio: 'inherit', windowsHide: true },
+  );
+}
+
 await downloadFile(source.url, zipPath);
 
 const actualSha = crypto.createHash('sha256').update(fs.readFileSync(zipPath)).digest('hex').toLowerCase();
@@ -72,19 +99,7 @@ if (expectedSha && actualSha !== expectedSha) {
   throw new Error(`sing-box archive checksum mismatch. Expected ${expectedSha}, got ${actualSha}.`);
 }
 
-fs.mkdirSync(extractDir, { recursive: true });
-execFileSync(
-  'powershell.exe',
-  [
-    '-NoProfile',
-    '-NonInteractive',
-    '-ExecutionPolicy',
-    'Bypass',
-    '-Command',
-    `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
-  ],
-  { stdio: 'inherit', windowsHide: true },
-);
+extractZip(zipPath, extractDir);
 
 const foundExe = findFileRecursive(extractDir, 'sing-box.exe');
 if (!foundExe) {
@@ -119,19 +134,7 @@ if (
   if (etExpectedSha && etActualSha !== etExpectedSha) {
     throw new Error(`EasyTier archive checksum mismatch. Expected ${etExpectedSha}, got ${etActualSha}.`);
   }
-  fs.mkdirSync(etExtractDir, { recursive: true });
-  execFileSync(
-    'powershell.exe',
-    [
-      '-NoProfile',
-      '-NonInteractive',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-Command',
-      `Expand-Archive -LiteralPath '${etZipPath.replace(/'/g, "''")}' -DestinationPath '${etExtractDir.replace(/'/g, "''")}' -Force`,
-    ],
-    { stdio: 'inherit', windowsHide: true },
-  );
+  extractZip(etZipPath, etExtractDir);
   for (const [name, dest] of [
     ['easytier-core.exe', etCoreDest],
     ['easytier-cli.exe', etCliDest],

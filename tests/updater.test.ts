@@ -1,0 +1,161 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  callHelperAction,
+  getHelperStatePath,
+  pingHelper,
+  startHelperServer,
+} from '../src/core/service-helper';
+import {
+  compareSemver,
+  createInitialUpdateState,
+  detectAutoUpdateSupport,
+  formatUpdateError,
+  normalizeReleaseNotes,
+} from '../src/core/updater-utils';
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+      // Ignore transient Windows temp lock
+    }
+  }
+});
+
+describe('updater-utils', () => {
+  it('compares semantic versions with optional v prefix and prereleases', () => {
+    expect(compareSemver('1.0.1', '1.0.0')).toBeGreaterThan(0);
+    expect(compareSemver('v1.2.0', '1.1.9')).toBeGreaterThan(0);
+    expect(compareSemver('2.0.0', '1.9.9')).toBeGreaterThan(0);
+    expect(compareSemver('1.0.0', 'v1.0.0')).toBe(0);
+    expect(compareSemver('1.0.0', '1.0.1')).toBeLessThan(0);
+    expect(compareSemver('1.1.0', '1.1.0-beta.1')).toBeGreaterThan(0);
+    expect(compareSemver('1.1.0-beta.2', '1.1.0-beta.1')).toBeGreaterThan(0);
+  });
+
+  it('detects auto-update support across dev, portable, unpacked, and NSIS installed modes', () => {
+    expect(
+      detectAutoUpdateSupport({
+        platform: 'win32',
+        isPackaged: false,
+      }).supported,
+    ).toBe(false);
+
+    expect(
+      detectAutoUpdateSupport({
+        platform: 'win32',
+        isPackaged: true,
+        portableExecutableFile: 'D:\\Tools\\Kiri.exe',
+        hasAppUpdateYml: true,
+      }).supported,
+    ).toBe(false);
+
+    expect(
+      detectAutoUpdateSupport({
+        platform: 'win32',
+        isPackaged: true,
+        hasAppUpdateYml: false,
+      }).supported,
+    ).toBe(false);
+
+    expect(
+      detectAutoUpdateSupport({
+        platform: 'linux',
+        isPackaged: true,
+        hasAppUpdateYml: true,
+      }).supported,
+    ).toBe(false);
+
+    expect(
+      detectAutoUpdateSupport({
+        platform: 'win32',
+        isPackaged: true,
+        hasAppUpdateYml: true,
+      }),
+    ).toEqual({ supported: true, reason: null });
+  });
+
+  it('normalizes release notes and formats friendly error messages', () => {
+    expect(normalizeReleaseNotes('  修复节点测速  ')).toBe('修复节点测速');
+    expect(
+      normalizeReleaseNotes([
+        { version: '1.0.2', note: '新增一键更新' },
+        { version: '1.0.1', note: '修复路由' },
+      ]),
+    ).toBe('v1.0.2\n新增一键更新\n\nv1.0.1\n修复路由');
+    expect(normalizeReleaseNotes('')).toBeNull();
+
+    expect(formatUpdateError(new Error('HTTP 404 Not Found: latest.yml'))).toContain('暂未找到');
+    expect(formatUpdateError(new Error('sha512 checksum mismatch'))).toContain('完整性校验失败');
+    expect(formatUpdateError(new Error('ERR_CONNECTION_RESET'))).toContain('网络或代理');
+    expect(formatUpdateError(new Error('API rate limit exceeded 403'))).toContain('频率受限');
+  });
+
+  it('creates initial update state matching support mode', () => {
+    const supported = createInitialUpdateState('1.0.0', { supported: true, reason: null });
+    expect(supported.phase).toBe('idle');
+    expect(supported.canAutoUpdate).toBe(true);
+    expect(supported.currentVersion).toBe('1.0.0');
+
+    const portable = createInitialUpdateState('1.0.0', {
+      supported: false,
+      reason: '便携版不支持原地覆盖更新',
+    });
+    expect(portable.canAutoUpdate).toBe(false);
+    expect(portable.message).toContain('便携版');
+  });
+});
+
+describe('helper shutdown for update', () => {
+  it('stops service and exits helper without calling uninstall', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-update-helper-'));
+    tempDirs.push(root);
+
+    const stopMock = vi.fn(async () => ({ ok: true, message: '服务已停止。' }));
+    const uninstallMock = vi.fn(async () => ({ ok: true, message: '已卸载' }));
+    let shutdownDone = false;
+
+    const handle = await startHelperServer({
+      root,
+      allowUnprivileged: true,
+      onShutdownComplete: () => {
+        shutdownDone = true;
+      },
+      handlers: {
+        start: async () => ({ ok: true, message: 'ok' }),
+        stop: stopMock,
+        restart: async () => ({ ok: true, message: 'ok' }),
+        enableAutostart: async () => ({ ok: true, message: 'ok' }),
+        disableAutostart: async () => ({ ok: true, message: 'ok' }),
+        saveAndApplyRules: async () => ({ ok: true, message: 'ok' }),
+        setTunEnabled: async () => ({ ok: true, message: 'ok' }),
+        uninstall: uninstallMock,
+      },
+    });
+
+    try {
+      expect((await pingHelper(root, 500)).running).toBe(true);
+      const res = await callHelperAction(root, '/action/shutdown', {}, 5_000);
+      expect(res.ok).toBe(true);
+      expect(stopMock).toHaveBeenCalledTimes(1);
+      expect(uninstallMock).not.toHaveBeenCalled();
+
+      const deadline = Date.now() + 3_000;
+      while (!shutdownDone && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(shutdownDone).toBe(true);
+      expect(fs.existsSync(getHelperStatePath(root))).toBe(false);
+      expect((await pingHelper(root, 300)).running).toBe(false);
+    } finally {
+      await handle.close();
+    }
+  });
+});

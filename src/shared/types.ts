@@ -232,6 +232,33 @@ export interface AppInfo {
   license: string;
 }
 
+export type AppUpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'error'
+  | 'unsupported';
+
+export interface AppUpdateState {
+  phase: AppUpdatePhase;
+  currentVersion: string;
+  availableVersion: string | null;
+  releaseUrl: string;
+  releaseNotes: string | null;
+  progressPercent: number | null;
+  transferredBytes: number | null;
+  totalBytes: number | null;
+  bytesPerSecond: number | null;
+  canAutoUpdate: boolean;
+  unsupportedReason: string | null;
+  message: string;
+  checkedAt: string | null;
+}
+
 export interface KiriApi {
   getDashboard(forceFull?: boolean): Promise<DashboardSnapshot>;
   startService(): Promise<ActionResponse>;
@@ -271,6 +298,11 @@ export interface KiriApi {
   uninstallHelperService(): Promise<ActionResponse>;
   restartElevated(): Promise<ActionResponse>;
   getAppInfo(): Promise<AppInfo>;
+  getUpdateState(): Promise<AppUpdateState>;
+  checkForUpdates(): Promise<AppUpdateState>;
+  startUpdateAndInstall(): Promise<ActionResponse>;
+  openReleasePage(): Promise<ActionResponse>;
+  onUpdateState(listener: (state: AppUpdateState) => void): () => void;
   hideWindow(): void;
   onCloseAttempt(listener: () => void): () => void;
 }

@@ -40,8 +40,20 @@
       "to": "config/settings.json"
     }
   ],
+  "publish": [
+    {
+      "provider": "github",
+      "owner": "zrishen",
+      "repo": "kiri",
+      "releaseType": "release"
+    }
+  ],
   "win": {
     "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      },
       {
         "target": "portable",
         "arch": ["x64"]
@@ -49,8 +61,19 @@
     ],
     "icon": "assets/kiri.ico",
     "requestedExecutionLevel": "asInvoker",
-    "signAndEditExecutable": false,
-    "artifactName": "Kiri.exe"
+    "signAndEditExecutable": false
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "Kiri",
+    "deleteAppDataOnUninstall": false,
+    "installerIcon": "assets/kiri.ico",
+    "uninstallerIcon": "assets/kiri.ico",
+    "artifactName": "Kiri-Setup-${version}.exe"
   },
   "portable": {
     "artifactName": "Kiri.exe"
