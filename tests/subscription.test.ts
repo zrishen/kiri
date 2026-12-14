@@ -83,6 +83,104 @@ describe('subscription parser and updater', () => {
     }
   });
 
+  it('refreshes runtime entry ports, including multiplier nodes, when the subscription updates', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-sub-runtime-'));
+    try {
+      writeJsonAtomic(path.join(tempRoot, 'config', 'settings.json'), { SubscriptionUrl: 'https://sub.test/feed' });
+      writeJsonAtomic(path.join(tempRoot, 'state', 'runtime-outbounds.json'), {
+        updated_at: '2026-12-14T08:00:00+0800',
+        region: '运行时',
+        group: 'runtime',
+        names: {
+          'runtime-000': '🇺🇸 美国 01',
+          'runtime-001': '🇯🇵 日本 2倍消耗',
+          'runtime-002': '未匹配节点',
+        },
+        entry_meta: {
+          'runtime-000': { source: 'sakura-helper-memory', verified_at: '2026-12-14T07:00:00+0800' },
+        },
+        nodes: [
+          {
+            type: 'trojan',
+            tag: 'runtime-000',
+            server: 'rt-us.example.net',
+            server_port: 2000,
+            password: 'old-us',
+            tls: { enabled: true, server_name: 'old-us.sni', insecure: true },
+          },
+          {
+            type: 'trojan',
+            tag: 'runtime-001',
+            server: 'rt-jp.example.net',
+            server_port: 2001,
+            password: 'old-mult',
+            tls: { enabled: true, server_name: 'old-jp.sni', insecure: false },
+          },
+          {
+            type: 'trojan',
+            tag: 'runtime-002',
+            server: 'rt-other.example.net',
+            server_port: 2002,
+            password: 'other',
+            tls: { enabled: true, server_name: 'other.sni', insecure: false },
+          },
+        ],
+      });
+
+      const res = await updateSubscription(tempRoot, {
+        force: true,
+        fetcher: async () => ({
+          body: Buffer.from(sampleLines, 'utf-8'),
+          userinfo: null,
+          name: '测试订阅',
+        }),
+      });
+      expect(res.ok).toBe(true);
+      expect(res.count).toBe(2);
+      expect(res.runtimeSync).toEqual({
+        total: 3,
+        matched: 2,
+        portChanged: 2,
+        updatedAt: expect.any(String),
+      });
+
+      const raw = JSON.parse(
+        fs.readFileSync(path.join(tempRoot, 'state', 'runtime-outbounds.json'), 'utf-8'),
+      );
+      const us = raw.nodes.find((n: { tag: string }) => n.tag === 'runtime-000');
+      expect(us.server).toBe('rt-us.example.net');
+      expect(us.server_port).toBe(443);
+      expect(us.password).toBe('pass-us');
+      expect(us.tls.server_name).toBe('us.sni.test');
+      expect(us.tls.insecure).toBe(true);
+      expect(us.source).toBeUndefined();
+      expect(us.verified_at).toBeUndefined();
+      const mult = raw.nodes.find((n: { tag: string }) => n.tag === 'runtime-001');
+      expect(mult.server).toBe('rt-jp.example.net');
+      expect(mult.server_port).toBe(443);
+      expect(mult.password).toBe('pass-mult');
+      expect(mult.tls.server_name).toBe('jp2.example.net');
+      expect(raw.entry_meta['runtime-000']).toEqual({
+        source: 'subscription-refresh',
+        verified_at: res.runtimeSync?.updatedAt,
+      });
+      expect(raw.entry_meta['runtime-001']).toEqual({
+        source: 'subscription-refresh',
+        verified_at: res.runtimeSync?.updatedAt,
+      });
+      const other = raw.nodes.find((n: { tag: string }) => n.tag === 'runtime-002');
+      expect(other.server_port).toBe(2002);
+      expect(raw.entry_meta['runtime-002']).toBeUndefined();
+
+      const status = JSON.parse(
+        fs.readFileSync(path.join(tempRoot, 'state', 'sakura-subscription.json'), 'utf-8'),
+      );
+      expect(status.runtime_sync).toEqual({ matched: 2, port_changed: 2 });
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it('fetches and decompresses gzip subscription over HTTP and rejects invalid URLs', async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-sub-gzip-'));
     const b64 = Buffer.from(sampleLines, 'utf-8').toString('base64');

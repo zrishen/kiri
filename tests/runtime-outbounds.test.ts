@@ -7,6 +7,7 @@ import {
   RUNTIME_REGION_NAME,
   RuntimeOutboundsPayload,
   runtimeOutboundsPath,
+  syncRuntimeOutboundsFromSubscription,
 } from '../src/core/runtime-outbounds';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -95,6 +96,38 @@ describe('runtime outbounds', () => {
     }
   });
 
+  it('loads entry metadata without leaking it into sing-box outbounds', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-runtime-meta-'));
+    try {
+      fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+      const payload: RuntimeOutboundsPayload = {
+        ...runtime,
+        entry_meta: {
+          'runtime-000': { source: 'sakura-helper-endpoint', verified_at: '2026-12-14T10:00:00Z' },
+        },
+      };
+      fs.writeFileSync(runtimeOutboundsPath(root), JSON.stringify(payload), 'utf-8');
+      const loaded = loadRuntimeOutbounds(root);
+      const loadedNode = loaded?.nodes.find((node) => node.tag === 'runtime-000');
+      expect(loadedNode?.source).toBe('sakura-helper-endpoint');
+      expect(loadedNode?.verified_at).toBe('2026-12-14T10:00:00Z');
+
+      const merged = mergeRuntimeOutbounds(
+        [
+          { type: 'direct', tag: 'direct' },
+          { type: 'selector', tag: 'sakura', outbounds: ['runtime'], default: 'runtime' },
+        ],
+        loaded!,
+      );
+      const outbound = merged.find((item) => item.tag === 'runtime-000') as Record<string, unknown>;
+      expect(outbound.server).toBe('iepl02.ioioioioioio.com');
+      expect(outbound.source).toBeUndefined();
+      expect(outbound.verified_at).toBeUndefined();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('returns null for missing or invalid files', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-runtime-empty-'));
     try {
@@ -102,6 +135,172 @@ describe('runtime outbounds', () => {
       fs.mkdirSync(path.join(root, 'state'), { recursive: true });
       fs.writeFileSync(runtimeOutboundsPath(root), JSON.stringify({ nodes: [] }), 'utf-8');
       expect(loadRuntimeOutbounds(root)).toBeNull();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('syncs runtime ports from a full subscription snapshot without leaking metadata', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-runtime-sync-'));
+    try {
+      fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+      const payload: RuntimeOutboundsPayload = {
+        updated_at: '2026-12-14T08:00:00Z',
+        region: RUNTIME_REGION_NAME,
+        group: RUNTIME_GROUP_TAG,
+        names: {
+          'runtime-000': '🇭🇰|香港-IEPL 02',
+          'runtime-001': '🇺🇸|美国 01',
+          'runtime-002': '🇯🇵 日本 2倍消耗',
+        },
+        entry_meta: {
+          'runtime-000': { source: 'sakura-helper-memory', verified_at: '2026-12-14T07:00:00Z' },
+          'runtime-001': { source: 'sakura-helper-endpoint', verified_at: '2026-12-14T07:00:00Z' },
+        },
+        nodes: [
+          {
+            type: 'trojan',
+            tag: 'runtime-000',
+            server: 'iepl02.ioioioioioio.com',
+            server_port: 20140,
+            password: 'secret-a',
+            tls: { enabled: true, server_name: 'hk.catxstar.com' },
+          },
+          {
+            type: 'trojan',
+            tag: 'runtime-001',
+            server: 'rt-us.example.net',
+            server_port: 2000,
+            password: 'old-pass',
+            tls: { enabled: true, server_name: 'old.sni.test', insecure: true },
+          },
+          {
+            type: 'trojan',
+            tag: 'runtime-002',
+            server: 'rt-jp.example.net',
+            server_port: 3000,
+            password: 'old-mult',
+            tls: { enabled: true, server_name: 'old-mult.sni.test' },
+          },
+        ],
+      };
+      fs.writeFileSync(runtimeOutboundsPath(root), JSON.stringify(payload), 'utf-8');
+      const nowIso = '2026-12-14T10:30:00Z';
+      const result = syncRuntimeOutboundsFromSubscription(
+        root,
+        {
+          outbounds: [
+            {
+              type: 'trojan',
+              tag: 'sakura-000',
+              server: 'sub.example.net',
+              server_port: 443,
+              password: 'new-pass',
+              tls: { enabled: true, server_name: 'new.sni.test', insecure: false },
+            },
+            {
+              type: 'trojan',
+              tag: 'sakura-001',
+              server: 'jp2.example.net',
+              server_port: 8443,
+              password: 'new-mult',
+              tls: { enabled: true, server_name: 'jp2.sni.test', insecure: false },
+            },
+          ],
+          names: { 'sakura-000': '🇺🇸|美国 01', 'sakura-001': '🇯🇵 日本 2倍消耗' },
+        },
+        nowIso,
+      );
+      expect(result).toEqual({ total: 3, matched: 2, portChanged: 2, updatedAt: nowIso });
+
+      const raw = JSON.parse(fs.readFileSync(runtimeOutboundsPath(root), 'utf-8'));
+      expect(raw.updated_at).toBe(nowIso);
+      const us = raw.nodes.find((n: { tag: string }) => n.tag === 'runtime-001');
+      expect(us.server).toBe('rt-us.example.net');
+      expect(us.server_port).toBe(443);
+      expect(us.password).toBe('new-pass');
+      expect(us.tls.server_name).toBe('new.sni.test');
+      expect(us.tls.insecure).toBe(true);
+      expect(us.source).toBeUndefined();
+      expect(us.verified_at).toBeUndefined();
+      const mult = raw.nodes.find((n: { tag: string }) => n.tag === 'runtime-002');
+      expect(mult.server_port).toBe(8443);
+      expect(mult.password).toBe('new-mult');
+      expect(raw.entry_meta['runtime-001']).toEqual({
+        source: 'subscription-refresh',
+        verified_at: nowIso,
+      });
+      expect(raw.entry_meta['runtime-002']).toEqual({
+        source: 'subscription-refresh',
+        verified_at: nowIso,
+      });
+      // Unmatched runtime entry keeps its old port and metadata.
+      const hk = raw.nodes.find((n: { tag: string }) => n.tag === 'runtime-000');
+      expect(hk.server_port).toBe(20140);
+      expect(raw.entry_meta['runtime-000']).toEqual({
+        source: 'sakura-helper-memory',
+        verified_at: '2026-12-14T07:00:00Z',
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('skips ambiguous duplicate subscription names and is a no-op without a runtime file', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-runtime-sync-empty-'));
+    try {
+      fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+      const snapshot = {
+        outbounds: [
+          {
+            type: 'trojan',
+            tag: 'sakura-000',
+            server_port: 443,
+            password: 'pw',
+            tls: { enabled: true, server_name: 'sni.test' },
+          },
+        ],
+        names: { 'sakura-000': 'Node' },
+      };
+      expect(syncRuntimeOutboundsFromSubscription(root, snapshot, '2026-12-14T10:30:00Z')).toBeNull();
+      expect(fs.existsSync(runtimeOutboundsPath(root))).toBe(false);
+
+      fs.writeFileSync(
+        runtimeOutboundsPath(root),
+        JSON.stringify({
+          updated_at: '2026-12-14T08:00:00Z',
+          names: { 'runtime-000': 'Node' },
+          nodes: [
+            {
+              type: 'trojan',
+              tag: 'runtime-000',
+              server: 'rt.example.net',
+              server_port: 1000,
+              password: 'pw',
+              tls: { enabled: true, server_name: 'sni.test' },
+            },
+          ],
+        }),
+        'utf-8',
+      );
+      const duplicateSnapshot = {
+        ...snapshot,
+        outbounds: [
+          ...snapshot.outbounds,
+          {
+            type: 'trojan',
+            tag: 'sakura-001',
+            server_port: 8443,
+            password: 'pw',
+            tls: { enabled: true, server_name: 'sni.test' },
+          },
+        ],
+        names: { 'sakura-000': 'Node', 'sakura-001': 'Node' },
+      };
+      expect(syncRuntimeOutboundsFromSubscription(root, duplicateSnapshot, '2026-12-14T10:30:00Z')).toBeNull();
+      const raw = JSON.parse(fs.readFileSync(runtimeOutboundsPath(root), 'utf-8'));
+      expect(raw.nodes[0].server_port).toBe(1000);
+      expect(raw.updated_at).toBe('2026-12-14T08:00:00Z');
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

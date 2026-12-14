@@ -436,7 +436,7 @@ export async function runSupervisor(root: string): Promise<void> {
         try {
           const cfgPath = path.join(root, 'config', 'config.json');
           const beforeHash = sha256File(cfgPath);
-          await updateSubscription(root, { maxAgeHours: 12 });
+          await updateSubscription(root, { force: true });
           const gen = await generateSingBoxConfig(root, {
             proxyOnly: !tunEnabled,
             outputName: 'config.json',

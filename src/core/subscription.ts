@@ -5,6 +5,10 @@ import zlib from 'node:zlib';
 import { URL } from 'node:url';
 import { formatLocalIsoTimestamp, readJsonSafe, writeJsonAtomic } from './atomic-fs';
 import { loadSettings, updateLocalSettings } from './settings';
+import {
+  RuntimeSubscriptionSyncResult,
+  syncRuntimeOutboundsFromSubscription,
+} from './runtime-outbounds';
 import { RegionSummary } from '../shared/types';
 
 export const MAX_SUBSCRIPTION_BODY = 8 * 1024 * 1024;
@@ -527,7 +531,13 @@ export async function updateSubscription(
     timeoutMs?: number;
     fetcher?: (url: string, timeoutMs: number) => Promise<{ body: Buffer; userinfo: string | null; name: string | null }>;
   } = {},
-): Promise<{ ok: boolean; count: number; activeRegion?: string; error?: string }> {
+): Promise<{
+  ok: boolean;
+  count: number;
+  activeRegion?: string;
+  runtimeSync?: RuntimeSubscriptionSyncResult;
+  error?: string;
+}> {
   const outboundsPath = path.join(root, 'state', 'sakura-outbounds.json');
   const statusPath = path.join(root, 'state', 'sakura-subscription.json');
   const maxAgeHours = options.maxAgeHours ?? 12;
@@ -584,6 +594,17 @@ export async function updateSubscription(
       active_region: activeRegion,
     };
 
+    // Subscription fetches rotate relay ports. Push the fresh ports (including
+    // multiplier nodes omitted from the main payload) into the runtime entries
+    // before rewriting outbounds so both stay in sync.
+    let runtimeSync: RuntimeSubscriptionSyncResult | undefined;
+    try {
+      const parsedAll = options.includeMultiplier ? parsed : parseSubscriptionNodes(text, true);
+      runtimeSync = syncRuntimeOutboundsFromSubscription(root, parsedAll, updatedAt) ?? undefined;
+    } catch {
+      runtimeSync = undefined;
+    }
+
     writeJsonAtomic(outboundsPath, payload);
     writeJsonAtomic(statusPath, {
       updated_at: updatedAt,
@@ -596,10 +617,13 @@ export async function updateSubscription(
       traffic,
       name,
       output: outboundsPath,
+      runtime_sync: runtimeSync
+        ? { matched: runtimeSync.matched, port_changed: runtimeSync.portChanged }
+        : null,
       error: null,
     });
 
-    return { ok: true, count, activeRegion };
+    return { ok: true, count, activeRegion, runtimeSync };
   } catch (err) {
     const previousOutbounds = readJsonSafe<{ count?: number }>(outboundsPath, {});
     const previousCount = Number(previousOutbounds.count ?? 0);

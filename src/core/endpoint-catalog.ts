@@ -7,6 +7,7 @@ import tls from 'node:tls';
 import { formatLocalIsoTimestamp, readJsonSafe, writeJsonAtomic } from './atomic-fs';
 import { getPhysicalIpv4Address } from './network';
 import { AnyOutbound, OutboundsPayload, TrojanOutbound } from './subscription';
+import { AUTO_SELECT_PROBE_URL } from '../shared/probes';
 import { GatewaySettings } from '../shared/types';
 
 export const DEFAULT_DNS_RESOLVERS = ['223.5.5.5', '119.29.29.29', '114.114.114.114'];
@@ -513,7 +514,7 @@ export function renderRuntimeOutbounds(
       type: 'urltest',
       tag,
       outbounds: childrenTags,
-      url: 'http://connect.rom.miui.com/generate_204',
+      url: AUTO_SELECT_PROBE_URL,
       interval: `${Math.max(1, Math.trunc(healthMinutes))}m`,
       tolerance: 50,
       interrupt_exist_connections: false,

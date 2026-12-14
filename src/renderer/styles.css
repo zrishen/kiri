@@ -797,6 +797,10 @@ button,
   color: var(--text-muted);
 }
 
+.stat-tile-kbps {
+  white-space: nowrap;
+}
+
 .stat-tile-split {
   display: flex;
   align-items: flex-end;
@@ -1198,7 +1202,7 @@ button,
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 12px 0;
+  padding: 7px 0;
   border-top: 1px solid var(--divider);
 }
 
@@ -1220,8 +1224,8 @@ button,
 .settings-desc {
   font-size: 12px;
   color: var(--text-secondary);
-  margin-top: 3px;
-  line-height: 1.5;
+  margin-top: 2px;
+  line-height: 1.45;
 }
 
 /* Domestic proxy form */
@@ -1713,6 +1717,26 @@ button,
 
   .switch-item {
     padding: 10px 14px;
+  }
+
+  .settings-card {
+    padding: 10px 16px;
+  }
+
+  .settings-card .card-head {
+    margin-bottom: 6px;
+  }
+
+  .settings-row {
+    padding: 2px 0;
+  }
+
+  .settings-title {
+    font-size: 13px;
+  }
+
+  .settings-desc {
+    display: none;
   }
 
   .mode-card-btn {

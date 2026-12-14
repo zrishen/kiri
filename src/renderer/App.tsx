@@ -80,6 +80,8 @@ function formatDefaultRoute(route: DefaultRoute | string | undefined): string {
       return '国内中转';
     case 'foreign':
       return '海外中转';
+    case 'geoip':
+      return 'GeoIP';
     default:
       return '直连';
   }
@@ -114,28 +116,6 @@ function normalizeUiProxyMode(mode?: string | null): ProxyMode {
       return 'Foreign';
     default:
       return 'Rule';
-  }
-}
-
-function formatHealth(health: string | null): string {
-  if (!health) return '未测速';
-  switch (health.toLowerCase()) {
-    case 'healthy':
-    case 'ok':
-      return '健康';
-    case 'degraded':
-      return '降级';
-    case 'low':
-      return '质量偏低';
-    case 'blocked':
-      return '受限';
-    case 'disconnected':
-      return '断开';
-    case 'unhealthy':
-    case 'failed':
-      return '异常';
-    default:
-      return '未知';
   }
 }
 
@@ -646,21 +626,6 @@ export function App() {
     return snap?.node.name || '未选择节点';
   }, [pendingTag, snap]);
 
-  const activeNodeDetail = useMemo(() => {
-    if (pendingTag) return '切换中…';
-    if (!snap?.node.tag) return '';
-    const parts: string[] = [];
-    if (snap.node.region && !activeNodeName.includes(snap.node.region)) {
-      parts.push(snap.node.region);
-    }
-    parts.push(formatHealth(snap.node.health));
-    if (snap.node.delayMs && snap.node.delayMs > 0) parts.push(`${snap.node.delayMs} ms`);
-    if (snap.node.throughputKbps && snap.node.throughputKbps > 0) {
-      parts.push(`${Math.round(snap.node.throughputKbps)} KB/s`);
-    }
-    return parts.join(' · ');
-  }, [pendingTag, snap, activeNodeName]);
-
   const nodeDotClass = useMemo(() => {
     if (!snap?.node.tag) return 'muted';
     if (!isServiceRunning) return 'muted';
@@ -839,7 +804,7 @@ export function App() {
 
   const handleSelectDefaultRoute = (nextRoute: DefaultRoute) => {
     if (!canOperate || nextRoute === defaultRoute) return;
-    if (nextRoute === 'domestic' && !snap?.mode.domesticConfigured) return;
+    if ((nextRoute === 'domestic' || nextRoute === 'geoip') && !snap?.mode.domesticConfigured) return;
     setDefaultRoute(nextRoute);
   };
 
@@ -943,27 +908,36 @@ export function App() {
   const handleTestLan = async () => {
     const domestic = snap?.rules.domesticUpstream;
     if (!domestic || !String((domestic as Record<string, unknown>).type || '').trim()) {
-      setLanTest({ status: 'error', message: '请先配置国内中转后再测试。' });
+      setLanTest({ status: 'error', message: '虚拟局域网依赖底层中转，请先在线路配置中填写。' });
       return;
     }
-    setLanTest({ status: 'testing', message: '正在测试连通性…' });
+    setLanTest({ status: 'testing', message: '正在测试虚拟局域网…' });
     try {
-      const res = await window.kiri.testDomesticUpstream(domestic);
-      if (!res.ok) {
-        setLanTest({ status: 'error', message: res.message });
-        return;
-      }
       const next = await window.kiri.getDashboard(true);
       const lan = next.virtualLan;
-      const remotePeers = lan.peers.filter((peer) => peer.cost !== 'Local').length;
-      const detail = lan.running
-        ? `虚拟局域网已连接${lan.ipv4 ? `（${lan.ipv4}）` : ''}，${
+      if (lan.running) {
+        const remotePeers = lan.peers.filter((peer) => peer.cost !== 'Local').length;
+        setLanTest({
+          status: 'ok',
+          message: `虚拟局域网已连接${lan.ipv4 ? `（${lan.ipv4}）` : ''}，${
             remotePeers > 0 ? `在线 ${remotePeers} 台其他设备。` : '暂无其他设备在线。'
-          }`
-        : lan.enabled
-          ? `虚拟局域网已启用，暂未连接${lan.error ? `：${lan.error}` : '。'}`
-          : '虚拟局域网未启用。';
-      setLanTest({ status: 'ok', message: `${res.message} ${detail}` });
+          }`,
+        });
+        return;
+      }
+      if (!lan.enabled) {
+        setLanTest({ status: 'error', message: '虚拟局域网未启用，请先在概览页开启。' });
+        return;
+      }
+      const res = await window.kiri.testDomesticUpstream(domestic);
+      if (!res.ok) {
+        setLanTest({
+          status: 'error',
+          message: `虚拟局域网暂未连接，底层链路检查失败：${res.message}`,
+        });
+        return;
+      }
+      setLanTest({ status: 'ok', message: '虚拟局域网已启用，暂未连接。' });
     } catch (err) {
       setLanTest({
         status: 'error',
@@ -1397,7 +1371,14 @@ export function App() {
                           {snap?.subscription.count ? `${snap.subscription.count} 个可用` : '未导入'}
                         </div>
                         <div className="stat-tile-hint">
-                          {snap?.subscription.count ? '订阅节点' : '尚未导入订阅'}
+                          <span className="stat-tile-kbps">
+                            {snap?.subscription.count ? '订阅节点' : '尚未导入订阅'}
+                          </span>
+                          {snap?.node.throughputKbps && snap.node.throughputKbps > 0 ? (
+                            <span className="stat-tile-kbps">
+                              {` · 当前 ${Math.round(snap.node.throughputKbps)} KB/s`}
+                            </span>
+                          ) : null}
                         </div>
                       </div>
                     </button>
@@ -1593,9 +1574,6 @@ export function App() {
                     {nodeMode === 'manual' ? '手动固定' : '自动选线'}
                   </span>
                 </div>
-                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }} title={snap?.node.reasons}>
-                  {!isServiceRunning ? '服务未运行' : activeNodeDetail}
-                </span>
               </div>
 
               <div className="toolbar-row">
@@ -2494,10 +2472,10 @@ export function App() {
                       </button>
                       <button
                         className="btn btn-primary"
-                        disabled={!canOperate}
+                        disabled={!canOperate || !isLanDirty}
                         onClick={() => void handleSaveLan()}
                       >
-                        保存并应用
+                        应用
                       </button>
                     </div>
                   </div>
@@ -2522,6 +2500,14 @@ export function App() {
                           !snap?.mode.domesticConfigured ? '请先在「线路配置」填写国内中转' : undefined,
                         ],
                         ['foreign', '海外中转', false, undefined],
+                        [
+                          'geoip',
+                          'GeoIP',
+                          !snap?.mode.domesticConfigured,
+                          !snap?.mode.domesticConfigured
+                            ? '请先在「线路配置」填写国内中转'
+                            : '内置离线 GeoIP 库：国内 IP 走国内中转，其余走海外中转',
+                        ],
                       ] as Array<[DefaultRoute, string, boolean, string | undefined]>
                     ).map(([routeKey, label, disabled, tip]) => (
                       <button

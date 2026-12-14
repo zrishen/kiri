@@ -12,6 +12,7 @@ import {
 } from '../src/core/endpoint-catalog';
 import { OutboundsPayload } from '../src/core/subscription';
 import { parseDomainLines, validateDomainList } from '../src/shared/domains';
+import { AUTO_SELECT_PROBE_URL } from '../src/shared/probes';
 import { sanitizeLogLine } from '../src/shared/sanitize';
 
 describe('domains, sanitizer, endpoint catalog, and config generator', () => {
@@ -80,8 +81,9 @@ describe('domains, sanitizer, endpoint catalog, and config generator', () => {
     const rendered = renderRuntimeOutbounds(source, catalog, 5, 60);
     const urltest = rendered.outbounds.find(
       (o) => (o as { tag?: string; type?: string }).tag === 'sakura-000' && (o as { type?: string }).type === 'urltest',
-    ) as { outbounds?: string[] } | undefined;
+    ) as { outbounds?: string[]; url?: string } | undefined;
     expect(urltest?.outbounds).toEqual(['sakura-000-ep1', 'sakura-000-ep2', 'sakura-000-ep3']);
+    expect(urltest?.url).toBe(AUTO_SELECT_PROBE_URL);
 
     const ep1 = rendered.outbounds.find((o) => (o as { tag?: string }).tag === 'sakura-000-ep1') as { server?: string };
     expect(ep1.server).toBe('2.2.2.2');
@@ -124,6 +126,25 @@ describe('domains, sanitizer, endpoint catalog, and config generator', () => {
         region_groups: {},
         active_region: '美国',
       });
+      writeJsonAtomic(path.join(tempRoot, 'state', 'runtime-outbounds.json'), {
+        updated_at: new Date().toISOString(),
+        region: '运行时',
+        group: 'runtime',
+        names: { 'runtime-000': 'Test Node' },
+        entry_meta: {
+          'runtime-000': { source: 'sakura-helper-endpoint', verified_at: new Date().toISOString() },
+        },
+        nodes: [
+          {
+            type: 'trojan',
+            tag: 'runtime-000',
+            server: 'rt.example.net',
+            server_port: 8443,
+            password: 'test',
+            tls: { enabled: true, server_name: 'node.test' },
+          },
+        ],
+      });
 
       const gen = await generateSingBoxConfig(tempRoot, {
         skipSingBoxCheck: true,
@@ -133,6 +154,14 @@ describe('domains, sanitizer, endpoint catalog, and config generator', () => {
       });
 
       const cfg = JSON.parse(fs.readFileSync(gen.configPath, 'utf-8'));
+      const sakuraNode = cfg.outbounds.find((o: { tag?: string }) => o.tag === 'sakura-000');
+      expect(sakuraNode?.server).toBe('rt.example.net');
+      expect(sakuraNode?.server_port).toBe(8443);
+      const runtimeNode = cfg.outbounds.find((o: { tag?: string }) => o.tag === 'runtime-000');
+      expect(runtimeNode).toBeTruthy();
+      expect(runtimeNode.server_port).toBe(8443);
+      expect(runtimeNode.source).toBeUndefined();
+      expect(runtimeNode.verified_at).toBeUndefined();
       expect(cfg.inbounds[0].type).toBe('tun');
       expect(cfg.inbounds[0].interface_name).toBe('tun');
       expect(cfg.route.final).toBe('domestic');

@@ -231,7 +231,10 @@ export async function startHelperServer(options: {
             : undefined;
         const domDomains = Array.isArray(body.domesticDomains) ? body.domesticDomains.map(String) : undefined;
         const defRoute =
-          body.defaultRoute === 'direct' || body.defaultRoute === 'domestic' || body.defaultRoute === 'foreign'
+          body.defaultRoute === 'direct' ||
+          body.defaultRoute === 'domestic' ||
+          body.defaultRoute === 'foreign' ||
+          body.defaultRoute === 'geoip'
             ? (body.defaultRoute as DefaultRoute)
             : undefined;
         const result = await serialize(() =>

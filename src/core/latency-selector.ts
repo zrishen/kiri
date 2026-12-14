@@ -19,16 +19,12 @@ import { loadSettings } from './settings';
 import { loadRuntimeOutbounds } from './runtime-outbounds';
 import { OutboundsPayload } from './subscription';
 import { HEALTH_CHECK_DOWNLOAD_DOMAIN } from '../shared/domains';
+import { AUTO_SELECT_PROBE_URL } from '../shared/probes';
 import { GatewaySettings } from '../shared/types';
 
-// Plain HTTP probes avoid an extra inner TLS handshake, so the measured
-// delay is dominated by the proxy path instead of probe overhead. Domestic
-// probe targets are chosen because the local China DoH resolves them to real
-// addresses, while blocked destinations come back polluted.
-const PROBE_URLS = [
-  'http://connect.rom.miui.com/generate_204',
-  'http://www.baidu.com/',
-];
+// Aligned with SakuraCat's URLTest health check. Plain HTTP avoids an extra
+// inner TLS handshake; the probe is made through each node outbound.
+const PROBE_URLS = [AUTO_SELECT_PROBE_URL];
 
 const GOOGLE_OK_STATUSES = new Set([200, 401, 403, 404, 429]);
 const HEALTH_BYTES = 65536;
@@ -446,12 +442,14 @@ export class LatencySelector {
     if (!ctrl) return null;
     try {
       const top = await ctrl.getProxy('sakura', 2000);
-      const groupTag = top?.now || '';
-      if (groupTag.startsWith('sakura-region-')) {
-        const grp = await ctrl.getProxy(groupTag, 2000);
-        if (grp?.now) return this.findMember(data, grp.now);
-      } else if (groupTag) {
-        return this.findMember(data, groupTag);
+      let tag = top?.now || '';
+      for (let depth = 0; depth < 3 && tag; depth += 1) {
+        const member = this.findMember(data, tag);
+        if (member) return member;
+        const group = await ctrl.getProxy(tag, 2000);
+        const next = group?.now || '';
+        if (!next || next === tag) break;
+        tag = next;
       }
     } catch {
       // Ignore
@@ -501,6 +499,10 @@ export class LatencySelector {
     const applied = ok1 && ok2;
     if (applied) {
       this.manualAttempted = sel.node;
+      this.lastHealthCheckAt = 0;
+      this.pendingSwitch = null;
+      this.healthFailures = 0;
+      this.recoveryFailures = 0;
     }
     writeJsonAtomic(path.join(this.root, 'state', 'sakura-selection.json'), {
       ok: applied,
@@ -907,8 +909,7 @@ export class LatencySelector {
   async healthCheckOnce(): Promise<Record<string, unknown> | null> {
     this.settings = loadSettings(this.root, false);
     this.policy = policyFromSettings(this.settings);
-    const sel = loadSelectionState(this.root, this.settings);
-    if (sel.mode === 'manual') return null;
+    const allowSwitch = loadSelectionState(this.root, this.settings).mode !== 'manual';
 
     const data = this.readOutbounds();
     const ctrl = this.getController();
@@ -979,6 +980,12 @@ export class LatencySelector {
     };
     this.lastHealth = record;
     this.lastHealthCheckAt = Date.now();
+
+    if (!allowSwitch) {
+      this.pendingSwitch = null;
+      this.saveHealthState();
+      return record;
+    }
 
     // Handle active 2-round pending switch observation
     if (this.pendingSwitch) {
@@ -1107,13 +1114,20 @@ export class LatencySelector {
       try {
         this.settings = loadSettings(this.root, false);
         const sel = loadSelectionState(this.root, this.settings);
+        const healthIntervalMs = Math.max(60_000, Number(this.settings.SakuraHealthCheckMinutes ?? 5) * 60_000);
         if (sel.mode === 'manual') {
+          let manualReady = true;
           if (this.manualAttempted !== sel.node) {
-            await this.applyManualSelection();
+            manualReady = await this.applyManualSelection();
+          }
+          if (
+            manualReady &&
+            (Date.now() - this.lastHealthCheckAt >= healthIntervalMs || this.lastHealthCheckAt === 0)
+          ) {
+            await this.healthCheckOnce();
           }
         } else {
           const scanIntervalMs = Math.max(60_000, Number(this.settings.SakuraLatencyIntervalMinutes ?? 60) * 60_000);
-          const healthIntervalMs = Math.max(60_000, Number(this.settings.SakuraHealthCheckMinutes ?? 5) * 60_000);
 
           if (!this.pendingSwitch && Date.now() - this.lastFullScanAt >= scanIntervalMs) {
             await this.selectOnce({ apply: true });

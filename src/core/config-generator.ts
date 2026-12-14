@@ -8,8 +8,25 @@ import { getAdapterDnsServers, isPhysicalAdapterUp } from './network';
 import { DEFAULT_SETTINGS, loadSettings, resolveSingBoxBinary } from './settings';
 import { OutboundsPayload } from './subscription';
 import { loadRuntimeOutbounds, mergeRuntimeOutbounds } from './runtime-outbounds';
+import { buildRuntimeEntryIndex, resolveNodeEntryOverride } from './node-entry-map';
 import { HEALTH_CHECK_DOWNLOAD_DOMAIN } from '../shared/domains';
 import { DefaultRoute, ProxyMode } from '../shared/types';
+import geoIpCnCidrs from './data/geoip-cn.json';
+
+const GEOIP_CN_TAG = 'geoip-cn';
+
+function ensureGeoIpRuleSet(filePath: string): void {
+  const content = JSON.stringify({ version: 1, rules: [{ ip_cidr: geoIpCnCidrs }] });
+  let existing = '';
+  try {
+    existing = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    // Missing file: write it below.
+  }
+  if (existing === content) return;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  writeTextAtomic(filePath, content);
+}
 
 export function normalizeDefaultRoute(raw: unknown, hasDomestic: boolean): DefaultRoute {
   switch (String(raw ?? '').trim().toLowerCase()) {
@@ -19,6 +36,10 @@ export function normalizeDefaultRoute(raw: unknown, hasDomestic: boolean): Defau
       return hasDomestic ? 'domestic' : 'direct';
     case 'foreign':
       return 'foreign';
+    case 'geoip':
+      // GeoIP fallback needs both relays to choose between; without a
+      // domestic relay the only remaining proxy fallback is overseas.
+      return hasDomestic ? 'geoip' : 'foreign';
     default:
       return hasDomestic ? 'domestic' : 'direct';
   }
@@ -94,6 +115,8 @@ export async function generateSingBoxConfig(
   const virtualLan = normalizeVirtualLanSettings(settings.VirtualLan);
   const lanRelayActive = virtualLan.enabled && hasDomestic;
   const effectiveDefaultRoute = normalizeDefaultRoute(settings.DefaultRoute, hasDomestic);
+  const geoIpFallback = effectiveDefaultRoute === 'geoip' && hasDomestic;
+  const geoIpRuleSetPath = path.resolve(root, 'state', 'rule-sets', 'geoip-cn.json');
 
   const adapterDns =
     options.directDnsOverride !== undefined
@@ -208,6 +231,14 @@ export async function generateSingBoxConfig(
   // domain_resolver still handles proxy server hostnames).
   routeRules.push({ action: 'resolve', server: 'remote-dns' });
 
+  // GeoIP fallback: after all three whitelists and the final domain
+  // resolution, send Chinese IPs through the domestic relay and let the rest
+  // fall through to the overseas relay. Private/direct/domestic/foreign list
+  // matches above still win.
+  if (geoIpFallback) {
+    routeRules.push({ rule_set: [GEOIP_CN_TAG], action: 'route', outbound: 'domestic' });
+  }
+
   const upstreamFile = path.join(root, 'state', 'sakura-outbounds.json');
   const sourceUpstream = readJsonSafe<OutboundsPayload | null>(upstreamFile, null);
   const hasSakuraGroup = Boolean(
@@ -220,10 +251,30 @@ export async function generateSingBoxConfig(
   // Always use fresh subscription domain outbounds resolved live via china-dns
   // instead of freezing historical IPs in sakura-outbounds.runtime.json.
   const renderedUpstream: OutboundsPayload = sourceUpstream;
+  const runtimeOutbounds = loadRuntimeOutbounds(root);
+  const runtimeEntryIndex = buildRuntimeEntryIndex(runtimeOutbounds);
 
   for (const rawOutbound of renderedUpstream.outbounds) {
     const copy = structuredClone(rawOutbound) as Record<string, unknown>;
     if (copy.type !== 'selector' && copy.type !== 'urltest') {
+      const tag = String(copy.tag || '');
+      const subscriptionName = sourceUpstream.names?.[tag];
+      const tls = copy.tls as { server_name?: unknown } | undefined;
+      const entryOverride = resolveNodeEntryOverride(
+        {
+          name: subscriptionName,
+          type: typeof copy.type === 'string' ? copy.type : undefined,
+          server: typeof copy.server === 'string' ? copy.server : undefined,
+          serverPort: Number(copy.server_port),
+          password: typeof copy.password === 'string' ? copy.password : undefined,
+          sni: typeof tls?.server_name === 'string' ? tls.server_name : undefined,
+        },
+        subscriptionName ? runtimeEntryIndex.get(subscriptionName) : undefined,
+      );
+      if (entryOverride) {
+        copy.server = entryOverride.server;
+        copy.server_port = entryOverride.serverPort;
+      }
       copy.domain_resolver = { server: 'china-dns' };
       if (bindIface) {
         copy.bind_interface = bindIface;
@@ -247,19 +298,18 @@ export async function generateSingBoxConfig(
     outbounds.push(domestic);
   }
 
-  const runtimeOutbounds = loadRuntimeOutbounds(root);
   const renderedOutbounds = runtimeOutbounds
     ? mergeRuntimeOutbounds(outbounds, runtimeOutbounds, 'china-dns', bindIface)
     : outbounds;
 
   const finalOutbound =
-    effectiveDefaultRoute === 'foreign'
+    effectiveDefaultRoute === 'foreign' || effectiveDefaultRoute === 'geoip'
       ? 'sakura'
       : effectiveDefaultRoute === 'domestic' && hasDomestic
         ? 'domestic'
         : 'direct';
   const finalDns =
-    effectiveDefaultRoute === 'foreign'
+    effectiveDefaultRoute === 'foreign' || effectiveDefaultRoute === 'geoip'
       ? 'remote-dns'
       : effectiveDefaultRoute === 'domestic'
         ? 'china-dns'
@@ -314,6 +364,10 @@ export async function generateSingBoxConfig(
     });
   }
 
+  if (geoIpFallback) {
+    ensureGeoIpRuleSet(geoIpRuleSetPath);
+  }
+
   const configObject = {
     log: {
       level: 'warn',
@@ -331,6 +385,18 @@ export async function generateSingBoxConfig(
     outbounds: renderedOutbounds,
     route: {
       auto_detect_interface: true,
+      ...(geoIpFallback
+        ? {
+            rule_set: [
+              {
+                type: 'local',
+                tag: GEOIP_CN_TAG,
+                format: 'source',
+                path: geoIpRuleSetPath,
+              },
+            ],
+          }
+        : {}),
       rules: routeRules,
       final: finalOutbound,
       default_domain_resolver: { server: 'china-dns' },

@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { NODE_DELAY_PROBE_URL } from '../shared/probes';
 import { NodeDelayResult, ProxyMode } from '../shared/types';
 
 export interface ProxyInfoResponse {
@@ -101,7 +102,7 @@ export class ControllerClient {
 
   async probeDelay(
     tag: string,
-    probeUrl = 'http://connect.rom.miui.com/generate_204',
+    probeUrl = NODE_DELAY_PROBE_URL,
     timeoutMs = 5000,
   ): Promise<NodeDelayResult> {
     if (!this.secret) {

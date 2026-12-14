@@ -1,5 +1,5 @@
 export type ProxyMode = 'Rule' | 'Direct' | 'Domestic' | 'Foreign';
-export type DefaultRoute = 'direct' | 'domestic' | 'foreign';
+export type DefaultRoute = 'direct' | 'domestic' | 'foreign' | 'geoip';
 
 export interface VirtualLanSettings {
   enabled: boolean;

@@ -47,6 +47,7 @@ import {
   getWindowsSystemProxyAsync,
 } from './system-proxy';
 import { validateDomainList } from '../shared/domains';
+import { NODE_DELAY_PROBE_URL } from '../shared/probes';
 import {
   ActionResponse,
   DashboardSnapshot,
@@ -273,7 +274,12 @@ export async function collectDashboardSnapshot(
   }
 
   const lastHealth = (healthJson.last_health as Record<string, unknown> | undefined) ?? {};
-  const reasonsRaw = lastHealth.health_reasons ?? selectionJson.health_reasons;
+  const activeNodeTag =
+    (typeof selectionJson.tag === 'string' ? selectionJson.tag : null) ??
+    (typeof modeJson.node === 'string' ? modeJson.node : null);
+  const lastHealthTag = typeof lastHealth.tag === 'string' ? lastHealth.tag : null;
+  const healthMatchesNode = Boolean(activeNodeTag && lastHealthTag && lastHealthTag === activeNodeTag);
+  const reasonsRaw = healthMatchesNode ? lastHealth.health_reasons : [];
   const reasons = Array.isArray(reasonsRaw) ? reasonsRaw.map(String).join('、') : '';
 
   const traffic = subJson.traffic as
@@ -366,8 +372,7 @@ export async function collectDashboardSnapshot(
         (typeof selectionJson.region === 'string' ? selectionJson.region : null) ??
         (typeof modeJson.region === 'string' ? modeJson.region : null),
       health:
-        (typeof lastHealth.health === 'string' ? lastHealth.health : null) ??
-        (typeof selectionJson.health === 'string' ? selectionJson.health : null),
+        healthMatchesNode && typeof lastHealth.health === 'string' ? lastHealth.health : null,
       delayMs:
         typeof selectionJson.delay === 'number'
           ? selectionJson.delay
@@ -375,11 +380,9 @@ export async function collectDashboardSnapshot(
             ? modeJson.delay
             : null,
       throughputKbps:
-        typeof lastHealth.effective_throughput_kbps === 'number'
+        healthMatchesNode && typeof lastHealth.effective_throughput_kbps === 'number'
           ? lastHealth.effective_throughput_kbps
-          : typeof selectionJson.effective_throughput_kbps === 'number'
-            ? selectionJson.effective_throughput_kbps
-            : null,
+          : null,
       reasons,
       selectionMode: nodeSel.mode,
       selectionScope: nodeSel.scope,
@@ -1320,7 +1323,7 @@ export async function probeSingleNodeDelay(root: string, tag: string): Promise<N
     return { tag, status: 'error', delayMs: null, hint: '无法读取 controller secret（服务可能未启动）' };
   }
   const ctrl = new ControllerClient(settings.ControllerPort, secret);
-  const result = await ctrl.probeDelay(tag, 'http://connect.rom.miui.com/generate_204', 5000);
+  const result = await ctrl.probeDelay(tag, NODE_DELAY_PROBE_URL, 5000);
   const cached = recordNodeDelayResult(root, result);
   return cached ? { ...result, timestamp: cached.timestamp } : result;
 }
@@ -1347,7 +1350,12 @@ export function saveKiriRules(
       cleanDomesticCount = cleanDomestic.length;
     }
     if (defaultRoute !== undefined) {
-      if (defaultRoute !== 'direct' && defaultRoute !== 'domestic' && defaultRoute !== 'foreign') {
+      if (
+        defaultRoute !== 'direct' &&
+        defaultRoute !== 'domestic' &&
+        defaultRoute !== 'foreign' &&
+        defaultRoute !== 'geoip'
+      ) {
         throw new Error(`无效的兜底路由策略：${String(defaultRoute)}`);
       }
       patch.DefaultRoute = defaultRoute;

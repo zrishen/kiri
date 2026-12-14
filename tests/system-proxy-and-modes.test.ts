@@ -182,11 +182,13 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     expect(parseDomesticUpstreamJson('not json').ok).toBe(false);
   });
 
-  it('supports 3 domain whitelists, selectable DefaultRoute fallback, and china-dns Trojan resolver', async () => {
+  it('supports 3 domain whitelists, 4 fallback routes including offline GeoIP, and china-dns Trojan resolver', async () => {
     expect(normalizeDefaultRoute('direct', true)).toBe('direct');
     expect(normalizeDefaultRoute('foreign', false)).toBe('foreign');
     expect(normalizeDefaultRoute('domestic', true)).toBe('domestic');
     expect(normalizeDefaultRoute('domestic', false)).toBe('direct');
+    expect(normalizeDefaultRoute('geoip', true)).toBe('geoip');
+    expect(normalizeDefaultRoute('geoip', false)).toBe('foreign');
 
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-3whitelist-test-'));
     try {
@@ -289,6 +291,58 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
       expect(snap.rules.defaultRoute).toBe('direct');
       expect(snap.mode.domesticDomains).toBe(1);
       expect(snap.mode.defaultRoute).toBe('direct');
+
+      // 4th fallback: GeoIP chooses domestic for CN IPs, overseas for the rest
+      writeJsonAtomic(path.join(tempRoot, 'config', 'settings.local.json'), {
+        DirectDomains: ['qq.com'],
+        DomesticDomains: ['corp.cn'],
+        ForeignDomains: ['google.com'],
+        DefaultRoute: 'geoip',
+      });
+      const genAuto = await generateSingBoxConfig(tempRoot, {
+        skipSingBoxCheck: true,
+        skipAdapterCheck: true,
+        directDnsOverride: '192.168.1.1',
+      });
+      const cfgAuto = JSON.parse(fs.readFileSync(genAuto.configPath, 'utf-8'));
+      expect(cfgAuto.route.final).toBe('sakura');
+      expect(cfgAuto.dns.final).toBe('remote-dns');
+      const geoIpRuleSetPath = path.join(tempRoot, 'state', 'rule-sets', 'geoip-cn.json');
+      expect(cfgAuto.route.rule_set).toEqual([
+        {
+          type: 'local',
+          tag: 'geoip-cn',
+          format: 'source',
+          path: geoIpRuleSetPath,
+        },
+      ]);
+      // Offline: the rule-set is generated from embedded data, with no URL.
+      const geoIpRuleSet = JSON.parse(fs.readFileSync(geoIpRuleSetPath, 'utf-8'));
+      expect(geoIpRuleSet.version).toBe(1);
+      expect(geoIpRuleSet.rules).toHaveLength(1);
+      expect(geoIpRuleSet.rules[0].ip_cidr.length).toBeGreaterThan(7000);
+      expect(geoIpRuleSet.rules[0].ip_cidr).toContain('1.0.1.0/24');
+      expect(JSON.stringify(cfgAuto.route.rule_set)).not.toContain('url');
+      const autoRules = cfgAuto.route.rules as Array<{
+        action?: string;
+        rule_set?: string[];
+        domain_suffix?: string[];
+        outbound?: string;
+      }>;
+      const resolveIndex = autoRules.findIndex((rule) => rule.action === 'resolve');
+      const geoipIndex = autoRules.findIndex((rule) => rule.rule_set?.includes('geoip-cn'));
+      expect(resolveIndex).toBeGreaterThanOrEqual(0);
+      expect(geoipIndex).toBeGreaterThan(resolveIndex);
+      expect(autoRules[geoipIndex]?.outbound).toBe('domestic');
+      expect(autoRules.some((rule) => rule.domain_suffix?.includes('qq.com'))).toBe(true);
+      expect(autoRules.some((rule) => rule.domain_suffix?.includes('corp.cn'))).toBe(true);
+      expect(autoRules.some((rule) => rule.domain_suffix?.includes('google.com'))).toBe(true);
+
+      const savedAuto = saveKiriRules(tempRoot, [], [], undefined, [], 'geoip');
+      expect(savedAuto.ok).toBe(true);
+      const snapAuto = await collectDashboardSnapshot(tempRoot, false);
+      expect(snapAuto.rules.defaultRoute).toBe('geoip');
+      expect(snapAuto.mode.defaultRoute).toBe('geoip');
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
