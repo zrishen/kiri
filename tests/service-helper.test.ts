@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { writeJsonAtomic } from '../src/core/atomic-fs';
+import * as network from '../src/core/network';
 import {
   collectDashboardSnapshot,
   getHelperLaunchSpec,
@@ -102,6 +103,7 @@ describe('service-helper loopback IPC', () => {
       },
     });
 
+    const elevatedSpy = vi.spyOn(network, 'isProcessElevated').mockReturnValue(false);
     try {
       // Unauthenticated and wrong-token requests must be rejected with 401
       const noAuth = await rawLoopbackRequest(handle.port, 'GET', '/ping');
@@ -138,6 +140,7 @@ describe('service-helper loopback IPC', () => {
       expect(snap.helper.pid).toBe(process.pid);
       expect(snap.canControlService).toBe(true);
     } finally {
+      elevatedSpy.mockRestore();
       await handle.close();
       const afterClose = await pingHelper(tempRoot, 300);
       expect(afterClose.running).toBe(false);
