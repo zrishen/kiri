@@ -95,8 +95,54 @@ function getLegacySavedRootFile(): string {
   return path.join(localAppData, 'local-gateway-gui', 'root.txt');
 }
 
+function normalizePathForCompare(p: string): string {
+  const resolved = path.resolve(p).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function isBundledResourcesDir(
+  dir: string,
+  resourcesPath: string = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath || '',
+): boolean {
+  try {
+    const resolved = path.resolve(dir);
+    if (resourcesPath && normalizePathForCompare(resolved) === normalizePathForCompare(resourcesPath)) {
+      return true;
+    }
+    if (path.basename(resolved).toLowerCase() === 'resources') {
+      if (
+        fs.existsSync(path.join(resolved, 'app.asar')) ||
+        fs.existsSync(path.join(resolved, 'app')) ||
+        fs.existsSync(path.join(resolved, 'app-update.yml'))
+      ) {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore filesystem errors
+  }
+  return false;
+}
+
+export function isInstalledNsisApp(
+  env: NodeJS.ProcessEnv = process.env,
+  resourcesPath: string = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath || '',
+  execPath: string = process.execPath,
+): boolean {
+  if (String(env.PORTABLE_EXECUTABLE_FILE || '').trim()) return false;
+  if (String(env.PORTABLE_EXECUTABLE_DIR || '').trim()) return false;
+  if (path.basename(execPath).toLowerCase() === 'electron.exe') return false;
+  if (!resourcesPath) return false;
+  try {
+    return fs.existsSync(path.join(resourcesPath, 'app-update.yml'));
+  } catch {
+    return false;
+  }
+}
+
 export function isValidDataRoot(dir: string): boolean {
   try {
+    if (isBundledResourcesDir(dir)) return false;
     return fs.existsSync(path.join(dir, 'config', 'settings.json'));
   } catch {
     return false;
@@ -105,20 +151,59 @@ export function isValidDataRoot(dir: string): boolean {
 
 export function saveRememberedRoot(root: string): void {
   try {
+    if (isBundledResourcesDir(root)) return;
     writeTextAtomic(getSavedRootFile(), path.resolve(root));
   } catch {
     // Non-fatal convenience persistence
   }
 }
 
-export function resolveDataRoot(explicitRoot?: string | null): string {
+function migrateLegacyResourcesConfigIfNeeded(workspaceDir: string, resourcesPath: string): void {
+  try {
+    if (!resourcesPath) return;
+    const legacyLocal = path.join(resourcesPath, 'config', 'settings.local.json');
+    const targetLocal = path.join(workspaceDir, 'config', 'settings.local.json');
+    if (fs.existsSync(legacyLocal) && !fs.existsSync(targetLocal)) {
+      fs.mkdirSync(path.dirname(targetLocal), { recursive: true });
+      fs.copyFileSync(legacyLocal, targetLocal);
+      protectSecretFile(targetLocal);
+    }
+  } catch {
+    // Best-effort migration only
+  }
+}
+
+export interface ResolveDataRootOptions {
+  env?: NodeJS.ProcessEnv;
+  resourcesPath?: string;
+  execPath?: string;
+  cwd?: string;
+}
+
+export function resolveDataRoot(explicitRoot?: string | null, options: ResolveDataRootOptions = {}): string {
   if (explicitRoot && explicitRoot.trim()) {
     const resolved = path.resolve(explicitRoot.trim());
     ensureRootInitialized(resolved);
     return resolved;
   }
 
-  // Portable exe location check (e.g. PORTABLE_EXECUTABLE_DIR from electron-builder)
+  const env = options.env ?? process.env;
+  const resourcesPath =
+    options.resourcesPath ?? ((process as NodeJS.Process & { resourcesPath?: string }).resourcesPath || '');
+  const execPath = options.execPath ?? process.execPath;
+  const cwd = options.cwd ?? process.cwd();
+  const localAppData = env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+
+  // Installed NSIS desktop app: always store user config/state/logs in dedicated user AppData workspace,
+  // completely decoupled from both the install directory (which updates overwrite) and any dev checkout.
+  if (isInstalledNsisApp(env, resourcesPath, execPath)) {
+    const installedWorkspace = path.join(localAppData, 'kiri', 'workspace');
+    ensureRootInitialized(installedWorkspace);
+    migrateLegacyResourcesConfigIfNeeded(installedWorkspace, resourcesPath);
+    return installedWorkspace;
+  }
+
+  // Portable exe / dev checkout location check
   const candidates: string[] = [];
   const walkUp = (startDir: string) => {
     let cursor = path.resolve(startDir);
@@ -129,30 +214,29 @@ export function resolveDataRoot(explicitRoot?: string | null): string {
       cursor = parent;
     }
   };
-  if (process.env.PORTABLE_EXECUTABLE_DIR) {
-    walkUp(process.env.PORTABLE_EXECUTABLE_DIR);
+  if (env.PORTABLE_EXECUTABLE_DIR) {
+    walkUp(env.PORTABLE_EXECUTABLE_DIR);
   }
-  walkUp(process.cwd());
-  walkUp(path.dirname(process.execPath));
+  walkUp(cwd);
+  walkUp(path.dirname(execPath));
   walkUp(__dirname);
 
   for (const candidate of candidates) {
-    if (isValidDataRoot(candidate)) {
+    if (!isBundledResourcesDir(candidate, resourcesPath) && isValidDataRoot(candidate)) {
       return path.resolve(candidate);
     }
   }
 
   for (const savedFile of [getSavedRootFile(), getLegacySavedRootFile()]) {
     const saved = readTextSafe(savedFile, '').trim();
-    if (saved && isValidDataRoot(saved)) {
+    if (saved && !isBundledResourcesDir(saved, resourcesPath) && isValidDataRoot(saved)) {
       return path.resolve(saved);
     }
   }
 
   // Fallback for truly standalone portable execution on a clean PC:
-  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  const standaloneDir = process.env.PORTABLE_EXECUTABLE_DIR
-    ? path.join(process.env.PORTABLE_EXECUTABLE_DIR, 'kiri-data')
+  const standaloneDir = env.PORTABLE_EXECUTABLE_DIR
+    ? path.join(env.PORTABLE_EXECUTABLE_DIR, 'kiri-data')
     : path.join(localAppData, 'kiri', 'workspace');
   ensureRootInitialized(standaloneDir);
   return standaloneDir;
