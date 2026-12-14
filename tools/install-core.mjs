@@ -93,3 +93,44 @@ if (!foundExe) {
 fs.copyFileSync(foundExe, destination);
 const versionOut = execFileSync(destination, ['version'], { encoding: 'utf-8', windowsHide: true });
 console.log(`Installed ${versionOut.split(/\r?\n/)[0]}`);
+
+// Also install optional EasyTier binaries if easytier-source.json is present
+const etSourcePath = path.join(root, 'bin', 'easytier-source.json');
+const etCoreDest = path.join(root, 'bin', 'easytier-core.exe');
+const etCliDest = path.join(root, 'bin', 'easytier-cli.exe');
+const etWintunDest = path.join(root, 'bin', 'wintun.dll');
+if (fs.existsSync(etSourcePath) && (force || !fs.existsSync(etCoreDest) || !fs.existsSync(etCliDest) || !fs.existsSync(etWintunDest))) {
+  const etSource = JSON.parse(fs.readFileSync(etSourcePath, 'utf-8'));
+  const etZipPath = path.join(workDir, 'easytier.zip');
+  const etExtractDir = path.join(workDir, crypto.randomBytes(8).toString('hex'));
+  await downloadFile(etSource.url, etZipPath);
+  const etActualSha = crypto.createHash('sha256').update(fs.readFileSync(etZipPath)).digest('hex').toLowerCase();
+  const etExpectedSha = String(etSource.archive_sha256 || '').toLowerCase();
+  if (etExpectedSha && etActualSha !== etExpectedSha) {
+    throw new Error(`EasyTier archive checksum mismatch. Expected ${etExpectedSha}, got ${etActualSha}.`);
+  }
+  fs.mkdirSync(etExtractDir, { recursive: true });
+  execFileSync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      `Expand-Archive -LiteralPath '${etZipPath.replace(/'/g, "''")}' -DestinationPath '${etExtractDir.replace(/'/g, "''")}' -Force`,
+    ],
+    { stdio: 'inherit', windowsHide: true },
+  );
+  for (const [name, dest] of [
+    ['easytier-core.exe', etCoreDest],
+    ['easytier-cli.exe', etCliDest],
+    ['wintun.dll', etWintunDest],
+  ]) {
+    const found = findFileRecursive(etExtractDir, name);
+    if (!found) throw new Error(`${name} was not found in the EasyTier archive.`);
+    fs.copyFileSync(found, dest);
+  }
+  const etVer = execFileSync(etCoreDest, ['--version'], { encoding: 'utf-8', windowsHide: true });
+  console.log(`Installed ${etVer.split(/\r?\n/)[0]}`);
+}

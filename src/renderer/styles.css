@@ -1619,14 +1619,14 @@ button,
   justify-content: center;
 }
 
-.upstreams-stack > .card:last-child {
+.upstreams-stack > .domestic-card {
   display: flex;
   flex-direction: column;
-  flex: 1;
+  flex: 1 0 auto;
   min-height: 0;
 }
 
-.upstreams-stack > .card:last-child .domestic-actions {
+.upstreams-stack > .domestic-card .domestic-actions {
   margin-top: auto;
   padding-top: 14px;
 }

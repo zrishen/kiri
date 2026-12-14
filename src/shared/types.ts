@@ -1,6 +1,40 @@
 export type ProxyMode = 'Rule' | 'Direct' | 'Domestic' | 'Foreign';
 export type DefaultRoute = 'direct' | 'domestic' | 'foreign';
 
+export interface VirtualLanSettings {
+  enabled: boolean;
+  networkName: string;
+  networkSecret: string;
+  hostname: string;
+  ipv4: string;
+  subnetCidr: string;
+  devName: string;
+  relayPort: number;
+  remoteAddress: string;
+  remotePort: number;
+  rpcPort: number;
+}
+
+export interface VirtualLanPeer {
+  ipv4: string;
+  hostname: string;
+  cost: string;
+  latencyMs: number | null;
+  tunnelProto: string;
+}
+
+export interface VirtualLanSnapshot {
+  enabled: boolean;
+  running: boolean;
+  pid: number | null;
+  binaryPresent: boolean;
+  ipv4: string | null;
+  hostname: string;
+  peers: VirtualLanPeer[];
+  error: string | null;
+  config: VirtualLanSettings;
+}
+
 export interface GatewaySettings {
   PublicPort: number;
   MixedPort: number;
@@ -14,6 +48,7 @@ export interface GatewaySettings {
   ForeignDomains: string[];
   DefaultRoute?: DefaultRoute;
   DomesticUpstream: Record<string, unknown>;
+  VirtualLan?: Partial<VirtualLanSettings>;
   PhysicalInterface: string;
   PythonPath?: string;
   SubscriptionUrl: string;
@@ -98,6 +133,7 @@ export interface DashboardSnapshot {
     supervisorPid: number | null;
     corePid: number | null;
     gatewayPid: number | null;
+    lanPid: number | null;
     updatedAt: string | null;
   };
   ports: {
@@ -175,6 +211,7 @@ export interface DashboardSnapshot {
     defaultRoute: DefaultRoute;
     domesticUpstream: Record<string, unknown>;
   };
+  virtualLan: VirtualLanSnapshot;
   lastRestart: {
     ok: boolean | null;
     phase: string | null;
@@ -225,6 +262,7 @@ export interface KiriApi {
     defaultRoute?: DefaultRoute,
   ): Promise<ActionResponse>;
   testDomesticUpstream(outbound: Record<string, unknown>): Promise<ActionResponse>;
+  saveAndApplyVirtualLan(lan: VirtualLanSettings): Promise<ActionResponse>;
   installHelperService(): Promise<ActionResponse>;
   uninstallHelperService(): Promise<ActionResponse>;
   restartElevated(): Promise<ActionResponse>;

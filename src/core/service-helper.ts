@@ -13,7 +13,7 @@ import {
 } from './atomic-fs';
 import { isProcessElevated } from './network';
 import { ensureRootInitialized } from './settings';
-import { ActionResponse, DefaultRoute } from '../shared/types';
+import { ActionResponse, DefaultRoute, VirtualLanSettings } from '../shared/types';
 
 export const HELPER_TASK_NAME = 'KiriHelper';
 const MAX_IPC_BODY_BYTES = 512 * 1024;
@@ -40,6 +40,7 @@ export interface HelperActionHandlers {
     defaultRoute?: DefaultRoute,
   ): Promise<ActionResponse>;
   setTunEnabled(enabled: boolean): Promise<ActionResponse>;
+  saveAndApplyVirtualLan?(lan: VirtualLanSettings): Promise<ActionResponse>;
   uninstall(): Promise<ActionResponse>;
 }
 
@@ -242,6 +243,20 @@ export async function startHelperServer(options: {
       if (urlPath === '/action/tun') {
         appendRotatingLog(logPath, `Helper IPC: setTunEnabled(${Boolean(body.enabled)})`);
         const result = await serialize(() => options.handlers.setTunEnabled(Boolean(body.enabled)));
+        writeJson(res, 200, result);
+        return;
+      }
+      if (urlPath === '/action/lan/save-and-apply') {
+        appendRotatingLog(logPath, 'Helper IPC: saveAndApplyVirtualLan');
+        if (!options.handlers.saveAndApplyVirtualLan) {
+          writeJson(res, 501, { ok: false, message: 'helper does not support virtual lan' });
+          return;
+        }
+        const lan =
+          body.lan && typeof body.lan === 'object' && !Array.isArray(body.lan)
+            ? (body.lan as VirtualLanSettings)
+            : ({} as VirtualLanSettings);
+        const result = await serialize(() => options.handlers.saveAndApplyVirtualLan!(lan));
         writeJson(res, 200, result);
         return;
       }

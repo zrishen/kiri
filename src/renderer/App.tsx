@@ -23,6 +23,7 @@ import {
   KiriApi,
   NodeDelayResult,
   ProxyMode,
+  VirtualLanSettings,
 } from '../shared/types';
 
 declare global {
@@ -223,7 +224,7 @@ export function App() {
   const actionEpochRef = useRef(0);
   const activeActionRef = useRef(false);
 
-  // Upstreams page state (Subscription + Domestic VPS)
+  // Upstreams page state (Subscription + Domestic VPS + Virtual LAN)
   const [importUrl, setImportUrl] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const [domesticText, setDomesticText] = useState('{}');
@@ -237,6 +238,9 @@ export function App() {
     message: string;
   } | null>(null);
   const [showCredential, setShowCredential] = useState(false);
+  const [lanConfig, setLanConfig] = useState<VirtualLanSettings | null>(null);
+  const [savedLanConfig, setSavedLanConfig] = useState<VirtualLanSettings | null>(null);
+  const [showLanSecret, setShowLanSecret] = useState(false);
 
   // Rules page state (3 whitelists + selectable fallback route)
   const [directText, setDirectText] = useState('');
@@ -270,6 +274,9 @@ export function App() {
     foreignText !== savedForeignText;
   const isRulesDirty = isRuleTextsDirty || defaultRoute !== savedDefaultRoute;
   const isDomesticDirty = domesticText !== savedDomesticText;
+  const isLanDirty =
+    Boolean(lanConfig && savedLanConfig && JSON.stringify(lanConfig) !== JSON.stringify(savedLanConfig));
+  const lanEnabled = Boolean(snap?.virtualLan?.enabled);
 
   const showTransientStatus = useCallback((message: string, isError: boolean) => {
     // 用户已关闭过的同类错误不再被后台轮询反复弹回；有新的用户操作时重置。
@@ -361,6 +368,10 @@ export function App() {
           setDomesticForm(emptyDomesticForm());
           setDomesticMode('json');
           setDomesticJsonError(domFormRes.error);
+        }
+        if (next.virtualLan?.config) {
+          setLanConfig(next.virtualLan.config);
+          setSavedLanConfig(next.virtualLan.config);
         }
         editorsInitializedRef.current = true;
       }
@@ -991,6 +1002,37 @@ export function App() {
         : '未安装';
   const domesticEmpty = domesticText.trim() === '' || domesticText.trim() === '{}';
 
+  const handleToggleLan = async () => {
+    const base = lanConfig ?? snap?.virtualLan?.config;
+    if (!base) return;
+    const nextEnabled = !lanEnabled;
+    if (nextEnabled && (!base.networkSecret || base.networkSecret.trim().length < 6)) {
+      setTab('upstreams');
+      showTransientStatus('请先在线路配置页填写虚拟局域网密钥后再开启。', true);
+      return;
+    }
+    const nextCfg: VirtualLanSettings = { ...base, enabled: nextEnabled };
+    const res = await runAction(nextEnabled ? '开启虚拟局域网' : '关闭虚拟局域网', () =>
+      window.kiri.saveAndApplyVirtualLan(nextCfg),
+    );
+    if (res.ok) {
+      setLanConfig(nextCfg);
+      setSavedLanConfig(nextCfg);
+      showTransientStatus(res.message, false);
+    }
+  };
+
+  const handleSaveLan = async () => {
+    if (!lanConfig) return;
+    const res = await runAction('保存并应用虚拟局域网', () =>
+      window.kiri.saveAndApplyVirtualLan(lanConfig),
+    );
+    if (res.ok) {
+      setSavedLanConfig(lanConfig);
+      showTransientStatus(res.message, false);
+    }
+  };
+
   const showToast = statusVisible && Boolean(statusMessage);
 
   return (
@@ -1013,7 +1055,7 @@ export function App() {
             [
               ['overview', '概览', null],
               ['nodes', '节点', snap?.catalog.nodes.length ? String(snap.catalog.nodes.length) : null],
-              ['upstreams', '线路配置', isDomesticDirty ? '•' : null],
+              ['upstreams', '线路配置', isDomesticDirty || isLanDirty ? '•' : null],
               ['rules', '分流规则', isRulesDirty ? '•' : null],
             ] as Array<[TabKey, string, string | null]>
           ).map(([key, label, badge]) => (
@@ -1243,6 +1285,38 @@ export function App() {
                           setTunSwitching(false);
                         });
                       }}
+                    >
+                      <span className="toggle-knob" />
+                    </button>
+                  </div>
+
+                  <div className="switch-item">
+                    <div>
+                      <div className="switch-title">
+                        <span>虚拟局域网</span>
+                        {lanEnabled && snap?.virtualLan?.running && (
+                          <span className="pill ok">
+                            {snap.virtualLan.ipv4 || '连接中'}
+                          </span>
+                        )}
+                        {lanEnabled && snap?.virtualLan?.error && !snap?.virtualLan?.running && (
+                          <span className="pill warn">未就绪</span>
+                        )}
+                      </div>
+                      <div className="switch-desc">
+                        {lanEnabled && snap?.virtualLan?.running
+                          ? `纯中转（Reality）· ${snap.virtualLan.peers.length} 台节点在线`
+                          : '复用国内 Reality 通道组建内网（零 P2P）'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={lanEnabled}
+                      className={`toggle-switch ${lanEnabled ? 'on' : ''}`}
+                      disabled={!canOperate || !snap?.mode.domesticConfigured}
+                      title={!snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内代理' : undefined}
+                      onClick={() => void handleToggleLan()}
                     >
                       <span className="toggle-knob" />
                     </button>
@@ -1714,7 +1788,7 @@ export function App() {
               </section>
 
               {/* Card 2: Domestic VPS Upstream */}
-              <section className="card">
+              <section className="card domestic-card">
                 <div className="card-head">
                   <div className="card-title">国内代理</div>
                   <div className="row-gap">
@@ -2126,6 +2200,147 @@ export function App() {
                   </div>
                 </div>
               </section>
+
+              {/* Card 3: Virtual LAN (EasyTier Stealth Relay over Reality) */}
+              {lanConfig && (
+                <section className="card">
+                  <div className="card-head">
+                    <div className="row-gap">
+                      <div className="card-title">虚拟局域网（EasyTier 纯中转）</div>
+                      {snap?.virtualLan?.running ? (
+                        <span className="pill ok">
+                          已连接{snap.virtualLan.ipv4 ? ` · ${snap.virtualLan.ipv4}` : ''}
+                        </span>
+                      ) : lanConfig.enabled ? (
+                        <span className="pill warn">已启用（等待连接）</span>
+                      ) : (
+                        <span className="pill">未启用</span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={lanConfig.enabled}
+                      className={`toggle-switch ${lanConfig.enabled ? 'on' : ''}`}
+                      disabled={!canOperate}
+                      onClick={() => setLanConfig({ ...lanConfig, enabled: !lanConfig.enabled })}
+                    >
+                      <span className="toggle-knob" />
+                    </button>
+                  </div>
+
+                  <div className="card-hint" style={{ marginBottom: 12 }}>
+                    禁用 P2P / UDP 打洞 / STUN，全部局域网流量通过上方「国内代理（Reality）」通道中转，不暴露额外端口。
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                    <div>
+                      <div className="card-hint" style={{ marginBottom: 4 }}>网络名称</div>
+                      <input
+                        className="input"
+                        style={{ width: '100%' }}
+                        value={lanConfig.networkName}
+                        onChange={(e) => setLanConfig({ ...lanConfig, networkName: e.target.value })}
+                        placeholder="kiri-lan"
+                      />
+                    </div>
+                    <div>
+                      <div className="card-hint" style={{ marginBottom: 4 }}>网络密钥</div>
+                      <div className="row-gap">
+                        <input
+                          className="input"
+                          style={{ flex: 1 }}
+                          type={showLanSecret ? 'text' : 'password'}
+                          value={lanConfig.networkSecret}
+                          onChange={(e) => setLanConfig({ ...lanConfig, networkSecret: e.target.value })}
+                          placeholder="所有端点填写相同密钥"
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-secondary sm"
+                          onClick={() => setShowLanSecret((v) => !v)}
+                        >
+                          {showLanSecret ? '隐藏' : '显示'}
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <div className="card-hint" style={{ marginBottom: 4 }}>本机名称</div>
+                      <input
+                        className="input"
+                        style={{ width: '100%' }}
+                        value={lanConfig.hostname}
+                        onChange={(e) => setLanConfig({ ...lanConfig, hostname: e.target.value })}
+                        placeholder="例如：home-pc"
+                      />
+                    </div>
+                    <div>
+                      <div className="card-hint" style={{ marginBottom: 4 }}>本机虚拟 IP（留空则自动分配）</div>
+                      <input
+                        className="input"
+                        style={{ width: '100%' }}
+                        value={lanConfig.ipv4}
+                        onChange={(e) => setLanConfig({ ...lanConfig, ipv4: e.target.value })}
+                        placeholder="留空自动 DHCP，或填 10.144.144.2"
+                      />
+                    </div>
+                  </div>
+
+                  {snap?.virtualLan?.error && (
+                    <div style={{ marginTop: 10, color: 'var(--rose)', fontSize: 12 }}>
+                      状态提示：{snap.virtualLan.error}
+                    </div>
+                  )}
+
+                  {snap?.virtualLan?.peers && snap.virtualLan.peers.length > 0 && (
+                    <div className="sub-summary" style={{ marginTop: 12 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}>
+                        在线设备（{snap.virtualLan.peers.length}）
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                        {snap.virtualLan.peers.map((p, i) => (
+                          <div
+                            key={`${p.ipv4}-${p.hostname}-${i}`}
+                            className="row-gap"
+                            style={{ justifyContent: 'space-between' }}
+                          >
+                            <span>
+                              <strong style={{ fontFamily: 'Consolas, monospace' }}>{p.ipv4}</strong> · {p.hostname}
+                            </span>
+                            <span style={{ color: 'var(--text-secondary)' }}>
+                              {p.cost === 'Local'
+                                ? '本机'
+                                : `${p.cost}${p.latencyMs !== null ? ` · ${p.latencyMs} ms` : ''}`}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="row-gap" style={{ justifyContent: 'space-between', marginTop: 14 }}>
+                    <span style={{ fontSize: 12, color: isLanDirty ? 'var(--amber)' : 'var(--text-muted)' }}>
+                      {isLanDirty ? '有未保存修改' : '已保存'}
+                    </span>
+                    <div className="row-gap">
+                      <button
+                        className="btn btn-secondary sm"
+                        disabled={!canOperate || !isLanDirty || !savedLanConfig}
+                        onClick={() => savedLanConfig && setLanConfig(savedLanConfig)}
+                      >
+                        撤销
+                      </button>
+                      <button
+                        className="btn btn-primary"
+                        disabled={!canOperate}
+                        onClick={() => void handleSaveLan()}
+                      >
+                        保存并应用
+                      </button>
+                    </div>
+                  </div>
+                </section>
+              )}
             </div>
           )}
 
