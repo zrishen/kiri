@@ -99,7 +99,17 @@ const etSourcePath = path.join(root, 'bin', 'easytier-source.json');
 const etCoreDest = path.join(root, 'bin', 'easytier-core.exe');
 const etCliDest = path.join(root, 'bin', 'easytier-cli.exe');
 const etWintunDest = path.join(root, 'bin', 'wintun.dll');
-if (fs.existsSync(etSourcePath) && (force || !fs.existsSync(etCoreDest) || !fs.existsSync(etCliDest) || !fs.existsSync(etWintunDest))) {
+const etPacketDest = path.join(root, 'bin', 'Packet.dll');
+const etWinDivertDest = path.join(root, 'bin', 'WinDivert64.sys');
+if (
+  fs.existsSync(etSourcePath) &&
+  (force ||
+    !fs.existsSync(etCoreDest) ||
+    !fs.existsSync(etCliDest) ||
+    !fs.existsSync(etWintunDest) ||
+    !fs.existsSync(etPacketDest) ||
+    !fs.existsSync(etWinDivertDest))
+) {
   const etSource = JSON.parse(fs.readFileSync(etSourcePath, 'utf-8'));
   const etZipPath = path.join(workDir, 'easytier.zip');
   const etExtractDir = path.join(workDir, crypto.randomBytes(8).toString('hex'));
@@ -126,6 +136,8 @@ if (fs.existsSync(etSourcePath) && (force || !fs.existsSync(etCoreDest) || !fs.e
     ['easytier-core.exe', etCoreDest],
     ['easytier-cli.exe', etCliDest],
     ['wintun.dll', etWintunDest],
+    ['Packet.dll', etPacketDest],
+    ['WinDivert64.sys', etWinDivertDest],
   ]) {
     const found = findFileRecursive(etExtractDir, name);
     if (!found) throw new Error(`${name} was not found in the EasyTier archive.`);

@@ -28,6 +28,14 @@
       "to": "bin/wintun.dll"
     },
     {
+      "from": "bin/Packet.dll",
+      "to": "bin/Packet.dll"
+    },
+    {
+      "from": "bin/WinDivert64.sys",
+      "to": "bin/WinDivert64.sys"
+    },
+    {
       "from": "config/settings.json",
       "to": "config/settings.json"
     }
