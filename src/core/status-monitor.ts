@@ -123,7 +123,7 @@ export class StatusMonitor {
       mode,
       foreign: 'subscription',
       embedded_state: embeddedState,
-      nodes: Number(outbounds?.count ?? 0) + (runtime?.nodes.length ?? 0),
+      nodes: Number(outbounds?.count ?? 0),
       region: regionName,
       region_group: activeRegionGroup,
       node: finalNodeTag,

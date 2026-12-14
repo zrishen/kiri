@@ -40,7 +40,7 @@ import {
 } from './service-helper';
 import { loadSettings, resolveSingBoxBinary, updateLocalSettings } from './settings';
 import { importSubscriptionUrl, OutboundsPayload, updateSubscription } from './subscription';
-import { loadRuntimeOutbounds, RUNTIME_REGION_CODE } from './runtime-outbounds';
+import { loadRuntimeOutbounds } from './runtime-outbounds';
 import {
   disableWindowsSystemProxy,
   enableWindowsSystemProxy,
@@ -254,25 +254,9 @@ export async function collectDashboardSnapshot(
       }
     }
   }
-  const runtime = loadRuntimeOutbounds(root);
-  if (runtime) {
-    for (const node of runtime.nodes) {
-      nodes.push({
-        tag: node.tag,
-        name: runtime.names[node.tag] || node.tag,
-        region: runtime.region,
-        group: runtime.group,
-      });
-    }
-    regions.push({
-      name: runtime.region,
-      code: RUNTIME_REGION_CODE,
-      group: runtime.group,
-      nodes: runtime.nodes.map((node) => node.tag),
-      count: runtime.nodes.length,
-    });
-  }
-
+  // runtime-outbounds.json is an internal entry-override layer: config-generator
+  // remaps subscription nodes onto these servers/ports. Do not expose the same
+  // nodes a second time as a separate catalog group.
   const lastHealth = (healthJson.last_health as Record<string, unknown> | undefined) ?? {};
   const activeNodeTag =
     (typeof selectionJson.tag === 'string' ? selectionJson.tag : null) ??

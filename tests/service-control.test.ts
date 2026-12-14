@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { writeJsonAtomic } from '../src/core/atomic-fs';
 import {
   buildAutostartTaskScript,
+  collectDashboardSnapshot,
   getGuiLaunchSpec,
   getSupervisorLaunchSpec,
   saveKiriRules,
@@ -91,6 +92,65 @@ describe('service-control', () => {
 
       const badDomestic = saveKiriRules(tempRoot, [], ['google.com'], { type: 'selector', outbounds: [] });
       expect(badDomestic.ok).toBe(false);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('hides runtime entry overrides from the node catalog while keeping subscription nodes', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-catalog-test-'));
+    try {
+      writeJsonAtomic(path.join(tempRoot, 'config', 'settings.json'), {
+        PublicPort: 58813,
+        MixedPort: 52563,
+        DnsPort: 52564,
+        ControllerPort: 52543,
+        TunEnabled: false,
+        PhysicalInterface: '',
+      });
+      writeJsonAtomic(path.join(tempRoot, 'state', 'sakura-outbounds.json'), {
+        version: 2,
+        updated_at: new Date().toISOString(),
+        count: 1,
+        entries: 1,
+        outbounds: [
+          {
+            type: 'trojan',
+            tag: 'sakura-000',
+            server: '198.51.100.5',
+            server_port: 443,
+            password: 'test',
+            tls: { enabled: true, server_name: 'node.test', insecure: false },
+          },
+          { type: 'selector', tag: 'sakura', outbounds: ['sakura-000'], default: 'sakura-000', interrupt_exist_connections: false },
+        ],
+        names: { 'sakura-000': 'Test Node' },
+        regions: [{ name: '美国', code: 'us', group: 'sakura-region-us', count: 1, nodes: ['sakura-000'] }],
+        region_groups: {
+          美国: { name: '美国', code: 'us', group: 'sakura-region-us', count: 1, nodes: ['sakura-000'] },
+        },
+        active_region: '美国',
+      });
+      writeJsonAtomic(path.join(tempRoot, 'state', 'runtime-outbounds.json'), {
+        updated_at: new Date().toISOString(),
+        region: '运行时',
+        group: 'runtime',
+        names: { 'runtime-000': 'Test Node' },
+        nodes: [
+          {
+            type: 'trojan',
+            tag: 'runtime-000',
+            server: 'rt.example.net',
+            server_port: 8443,
+            password: 'test',
+            tls: { enabled: true, server_name: 'node.test' },
+          },
+        ],
+      });
+
+      const snap = await collectDashboardSnapshot(tempRoot, false);
+      expect(snap.catalog.nodes.map((node) => node.tag)).toEqual(['sakura-000']);
+      expect(snap.catalog.regions.some((region) => region.name === '运行时')).toBe(false);
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
