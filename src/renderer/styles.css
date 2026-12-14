@@ -580,6 +580,61 @@ button,
   gap: 16px;
 }
 
+.overview-switch-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.switch-tile {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 13px 14px;
+  border-radius: 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  min-width: 0;
+  min-height: 0;
+}
+
+.switch-tile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.switch-tile-head .switch-title {
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.switch-tile-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.switch-tile-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+}
+
+.switch-tile .switch-desc {
+  margin-top: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .switch-item {
   display: flex;
   align-items: center;
@@ -741,24 +796,6 @@ button,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-
-.stat-tile-arrow {
-  position: absolute;
-  top: 14px;
-  right: 16px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--accent);
-  opacity: 0;
-  transform: translateX(-3px);
-  transition: opacity 0.14s ease, transform 0.14s ease;
-}
-
-.stat-tile:hover .stat-tile-arrow,
-.stat-tile:focus-visible .stat-tile-arrow {
-  opacity: 1;
-  transform: translateX(0);
 }
 
 .stat-tile-label {
@@ -1192,6 +1229,41 @@ button,
 }
 
 /* App settings card */
+.settings-card {
+  padding: 14px 18px;
+  flex: none;
+}
+
+.settings-grid-3 {
+  display: grid;
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.48fr) minmax(0, 0.88fr);
+  align-items: center;
+}
+
+.settings-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 0;
+  padding-right: 18px;
+}
+
+.settings-cell + .settings-cell {
+  border-left: 1px solid var(--divider);
+  padding-left: 18px;
+}
+
+.settings-cell:last-child {
+  padding-right: 0;
+}
+
+.settings-desc-ellipsis {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .settings-list {
   display: flex;
   flex-direction: column;
@@ -1672,8 +1744,14 @@ button,
   height: 0;
 }
 
-/* Vertical fill: overview and upstreams pages */
-.overview-stack,
+/* Vertical fill: overview (strictly no scroll) and upstreams pages */
+.overview-stack {
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  gap: 14px;
+}
+
 .upstreams-stack {
   flex: 1 0 auto;
   min-height: 0;
@@ -1682,6 +1760,7 @@ button,
 .overview-grid {
   flex: 1;
   min-height: 0;
+  gap: 14px;
 }
 
 .overview-grid > .card {
@@ -1690,12 +1769,9 @@ button,
   min-height: 0;
 }
 
-.overview-grid > .card:first-child > .switch-item {
-  flex: 1;
-}
-
 .stat-tiles {
   flex: 1;
+  min-height: 0;
   grid-auto-rows: minmax(0, 1fr);
 }
 
@@ -1740,20 +1816,15 @@ button,
     gap: 12px;
   }
 
-  .switch-item {
+  .switch-item,
+  .switch-tile,
+  .stat-tile {
     padding: 10px 14px;
+    gap: 6px;
   }
 
   .settings-card {
-    padding: 10px 16px;
-  }
-
-  .settings-card .card-head {
-    margin-bottom: 6px;
-  }
-
-  .settings-row {
-    padding: 2px 0;
+    padding: 11px 16px;
   }
 
   .settings-title {
@@ -1761,7 +1832,7 @@ button,
   }
 
   .settings-desc {
-    display: none;
+    font-size: 12px;
   }
 
   .mode-card-btn {

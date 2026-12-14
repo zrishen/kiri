@@ -1020,29 +1020,6 @@ export function App() {
       });
   };
 
-  const handleHelperAction = (action: 'install' | 'uninstall') => {
-    if (!canOperate) return;
-    const execute = () => {
-      void runAction(action === 'install' ? '安装后台服务' : '卸载后台服务', () =>
-        action === 'install'
-          ? window.kiri.installHelperService()
-          : window.kiri.uninstallHelperService(),
-      ).then((res) => {
-        if (res.ok) showTransientStatus(res.message, false);
-      });
-    };
-    if (action === 'uninstall') {
-      askConfirm(
-        '卸载后台服务后，需要管理员权限的操作会重新弹出授权。确认卸载？',
-        execute,
-        true,
-        '卸载后台服务',
-      );
-    } else {
-      execute();
-    }
-  };
-
   const handleCheckUpdates = () => {
     void window.kiri
       .checkForUpdates()
@@ -1075,13 +1052,6 @@ export function App() {
       });
   };
 
-  const helperStatusText = !snap
-    ? '读取中…'
-    : snap.helper.running
-      ? '运行中'
-      : snap.helper.installed
-        ? '已安装，未运行'
-        : '未安装';
   const domesticEmpty = domesticText.trim() === '' || domesticText.trim() === '{}';
 
   const handleToggleLan = async () => {
@@ -1222,7 +1192,7 @@ export function App() {
           </div>
         )}
 
-        <div className={`content-wrap ${tab === 'nodes' || tab === 'rules' ? 'no-scroll' : ''}`}>
+        <div className={`content-wrap ${tab === 'overview' || tab === 'nodes' || tab === 'rules' ? 'no-scroll' : ''}`}>
           {tab === 'overview' && (
             <div className="overview-stack">
               {/* 4-Mode Selector Card */}
@@ -1237,7 +1207,6 @@ export function App() {
                     aria-label={`当前节点：${activeNodeName}，前往节点页`}
                   >
                     <span className="node-pill-text">当前节点：{activeNodeName}</span>
-                    <span aria-hidden="true">→</span>
                   </button>
                 </div>
 
@@ -1297,132 +1266,191 @@ export function App() {
                 </div>
               </section>
 
-              {/* Lower 2-Column Controls */}
+              {/* Mid 2-Column Symmetric Controls */}
               <div className="overview-grid">
                 <section className="card">
                   <div className="card-head">
-                    <div className="card-title">流量接管</div>
+                    <div className="card-title">流量与连接</div>
                   </div>
 
-                  <div className="switch-item">
-                    <div>
-                      <div className="switch-title">
-                        <span>系统代理</span>
+                  <div className="overview-switch-grid">
+                    <div className="switch-tile">
+                      <div className="switch-tile-head">
+                        <div className="switch-title">
+                          <span>系统代理</span>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={systemProxyOn}
+                          aria-label="系统代理"
+                          className={`toggle-switch ${systemProxyOn ? 'on' : ''}`}
+                          disabled={!canOperate}
+                          onClick={() => {
+                            const next = !systemProxyOn;
+                            const apply = () => {
+                              setOptimisticSystemProxy(next);
+                              void runActionFast(() => window.kiri.setSystemProxy(next)).then((res) => {
+                                if (!res.ok) setOptimisticSystemProxy(null);
+                              });
+                            };
+                            if (next && snap?.systemProxy.enabled && !snap.systemProxy.ownedByKiri) {
+                              askConfirm(
+                                `当前系统代理由其他软件设置为 ${snap.systemProxy.server || '未知地址'}，开启 Kiri 系统代理会覆盖它。继续？`,
+                                apply,
+                              );
+                            } else {
+                              apply();
+                            }
+                          }}
+                        >
+                          <span className="toggle-knob" />
+                        </button>
                       </div>
-                      {(systemProxyOn || snap?.systemProxy.enabled) && (
+                      <div className="switch-tile-meta">
+                        <div className="switch-tile-status">
+                          {systemProxyOn ? (
+                            <span className="pill ok">已接管</span>
+                          ) : snap?.systemProxy.enabled ? (
+                            <span className="pill warn">其他代理</span>
+                          ) : (
+                            <span className="pill">未开启</span>
+                          )}
+                        </div>
                         <div className="switch-desc">
                           {systemProxyOn
-                            ? '已由 Kiri 接管'
-                            : `当前为 ${snap?.systemProxy.server || '其他代理'}`}
+                            ? '浏览器走本地代理'
+                            : snap?.systemProxy.enabled
+                              ? `当前为 ${snap.systemProxy.server || '其他软件'}`
+                              : '免管理员接管浏览器'}
                         </div>
-                      )}
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={systemProxyOn}
-                      aria-label="系统代理"
-                      className={`toggle-switch ${systemProxyOn ? 'on' : ''}`}
-                      disabled={!canOperate}
-                      onClick={() => {
-                        const next = !systemProxyOn;
-                        const apply = () => {
-                          setOptimisticSystemProxy(next);
-                          void runActionFast(() => window.kiri.setSystemProxy(next)).then((res) => {
-                            if (!res.ok) setOptimisticSystemProxy(null);
-                          });
-                        };
-                        if (next && snap?.systemProxy.enabled && !snap.systemProxy.ownedByKiri) {
-                          askConfirm(
-                            `当前系统代理由其他软件设置为 ${snap.systemProxy.server || '未知地址'}，开启 Kiri 系统代理会覆盖它。继续？`,
-                            apply,
-                          );
-                        } else {
-                          apply();
-                        }
-                      }}
-                    >
-                      <span className="toggle-knob" />
-                    </button>
-                  </div>
 
-                  <div className="switch-item">
-                    <div className="switch-title">
-                      <span>TUN 模式</span>
-                      {tunEnabled && snap?.network.tunUp && <span className="pill ok">运行中</span>}
-                      {tunEnabled && snap?.network.otherTun && (
-                        <span className="pill warn">冲突：{snap.network.otherTun}</span>
-                      )}
+                    <div className="switch-tile">
+                      <div className="switch-tile-head">
+                        <div className="switch-title">
+                          <span>TUN 模式</span>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={tunEnabled}
+                          aria-label="TUN 模式"
+                          className={`toggle-switch ${tunEnabled ? 'on' : ''}`}
+                          disabled={!canOperate || tunSwitching}
+                          onClick={() => {
+                            const next = !tunEnabled;
+                            setOptimisticTun(next);
+                            tunSwitchTargetRef.current = next;
+                            setTunSwitching(true);
+                            if (tunSwitchTimerRef.current !== null) {
+                              window.clearTimeout(tunSwitchTimerRef.current);
+                            }
+                            tunSwitchTimerRef.current = window.setTimeout(() => {
+                              tunSwitchTimerRef.current = null;
+                              tunSwitchTargetRef.current = null;
+                              setTunSwitching(false);
+                              setOptimisticTun(null);
+                              showTransientStatus('TUN 切换超时，请稍后重试。', true);
+                              void refresh(true);
+                            }, 60000);
+                            void runActionFast(() => window.kiri.setTunEnabled(next)).then((res) => {
+                              if (res.ok) return;
+                              tunSwitchTargetRef.current = null;
+                              if (tunSwitchTimerRef.current !== null) {
+                                window.clearTimeout(tunSwitchTimerRef.current);
+                                tunSwitchTimerRef.current = null;
+                              }
+                              setOptimisticTun(null);
+                              setTunSwitching(false);
+                            });
+                          }}
+                        >
+                          <span className="toggle-knob" />
+                        </button>
+                      </div>
+                      <div className="switch-tile-meta">
+                        <div className="switch-tile-status">
+                          {tunEnabled && snap?.network.tunUp ? (
+                            <span className="pill ok">运行中</span>
+                          ) : tunEnabled && snap?.network.otherTun ? (
+                            <span className="pill warn">冲突：{snap.network.otherTun}</span>
+                          ) : tunSwitching ? (
+                            <span className="pill warn">切换中</span>
+                          ) : (
+                            <span className="pill">未开启</span>
+                          )}
+                        </div>
+                        <div className="switch-desc">全机虚拟网卡透明接管</div>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={tunEnabled}
-                      aria-label="TUN 模式"
-                      className={`toggle-switch ${tunEnabled ? 'on' : ''}`}
-                      disabled={!canOperate || tunSwitching}
-                      onClick={() => {
-                        const next = !tunEnabled;
-                        setOptimisticTun(next);
-                        tunSwitchTargetRef.current = next;
-                        setTunSwitching(true);
-                        if (tunSwitchTimerRef.current !== null) {
-                          window.clearTimeout(tunSwitchTimerRef.current);
-                        }
-                        tunSwitchTimerRef.current = window.setTimeout(() => {
-                          tunSwitchTimerRef.current = null;
-                          tunSwitchTargetRef.current = null;
-                          setTunSwitching(false);
-                          setOptimisticTun(null);
-                          showTransientStatus('TUN 切换超时，请稍后重试。', true);
-                          void refresh(true);
-                        }, 60000);
-                        void runActionFast(() => window.kiri.setTunEnabled(next)).then((res) => {
-                          if (res.ok) return;
-                          tunSwitchTargetRef.current = null;
-                          if (tunSwitchTimerRef.current !== null) {
-                            window.clearTimeout(tunSwitchTimerRef.current);
-                            tunSwitchTimerRef.current = null;
-                          }
-                          setOptimisticTun(null);
-                          setTunSwitching(false);
-                        });
-                      }}
-                    >
-                      <span className="toggle-knob" />
-                    </button>
-                  </div>
 
-                  <div className="switch-item">
-                    <div>
-                      <div className="switch-title">
-                        <span>虚拟局域网</span>
-                        {lanEnabled && snap?.virtualLan?.running && (
-                          <span className="pill ok">
-                            {snap.virtualLan.ipv4 || '连接中'}
+                    <div className="switch-tile">
+                      <div className="switch-tile-head">
+                        <div className="switch-title">
+                          <span>虚拟局域网</span>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={lanEnabled}
+                          aria-label="虚拟局域网"
+                          className={`toggle-switch ${lanEnabled ? 'on' : ''}`}
+                          disabled={!canOperate || !snap?.mode.domesticConfigured}
+                          title={!snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内中转' : undefined}
+                          onClick={() => void handleToggleLan()}
+                        >
+                          <span className="toggle-knob" />
+                        </button>
+                      </div>
+                      <div className="switch-tile-meta">
+                        <div className="switch-tile-status">
+                          {lanEnabled && snap?.virtualLan?.running ? (
+                            <span className="pill ok">{snap.virtualLan.ipv4 || '连接中'}</span>
+                          ) : lanEnabled && snap?.virtualLan?.error ? (
+                            <span className="pill warn">未就绪</span>
+                          ) : (
+                            <span className="pill">未开启</span>
+                          )}
+                        </div>
+                        <div className="switch-desc">
+                          {lanEnabled && snap?.virtualLan?.running
+                            ? `纯中转 · ${snap.virtualLan.peers.length} 台在线`
+                            : '复用国内 Reality 组网'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="switch-tile">
+                      <div className="switch-tile-head">
+                        <div className="switch-title">
+                          <span>国外节点拨号</span>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={sakuraViaDomestic}
+                          aria-label="节点经国内中转拨号"
+                          className={`toggle-switch ${sakuraViaDomestic ? 'on' : ''}`}
+                          disabled={!canOperate || !snap?.mode.domesticConfigured}
+                          title={!snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内中转' : undefined}
+                          onClick={handleToggleSakuraViaDomestic}
+                        >
+                          <span className="toggle-knob" />
+                        </button>
+                      </div>
+                      <div className="switch-tile-meta">
+                        <div className="switch-tile-status">
+                          <span className={`pill ${sakuraViaDomestic ? 'ok' : ''}`}>
+                            {sakuraViaDomestic ? '经国内中转' : '直连'}
                           </span>
-                        )}
-                        {lanEnabled && snap?.virtualLan?.error && !snap?.virtualLan?.running && (
-                          <span className="pill warn">未就绪</span>
-                        )}
-                      </div>
-                      <div className="switch-desc">
-                        {lanEnabled && snap?.virtualLan?.running
-                          ? `纯中转（Reality）· ${snap.virtualLan.peers.length} 台节点在线`
-                          : '复用国内 Reality 通道组建内网（零 P2P）'}
+                        </div>
+                        <div className="switch-desc">
+                          {sakuraViaDomestic ? '海外节点先走国内中转' : '海外节点直接连接'}
+                        </div>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={lanEnabled}
-                      className={`toggle-switch ${lanEnabled ? 'on' : ''}`}
-                      disabled={!canOperate || !snap?.mode.domesticConfigured}
-                      title={!snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内中转' : undefined}
-                      onClick={() => void handleToggleLan()}
-                    >
-                      <span className="toggle-knob" />
-                    </button>
                   </div>
                 </section>
 
@@ -1453,7 +1481,6 @@ export function App() {
                           </svg>
                           海外中转
                         </span>
-                        <span className="stat-tile-arrow" aria-hidden="true">→</span>
                       </div>
                       <div className="stat-tile-body">
                         <div
@@ -1491,7 +1518,6 @@ export function App() {
                           </svg>
                           国内中转
                         </span>
-                        <span className="stat-tile-arrow" aria-hidden="true">→</span>
                       </div>
                       <div className="stat-tile-body">
                         <div
@@ -1524,7 +1550,6 @@ export function App() {
                           </svg>
                           分流白名单
                         </span>
-                        <span className="stat-tile-arrow" aria-hidden="true">→</span>
                       </div>
                       <div className="stat-tile-body">
                         <div className="stat-tile-split">
@@ -1564,7 +1589,6 @@ export function App() {
                           </svg>
                           默认兜底
                         </span>
-                        <span className="stat-tile-arrow" aria-hidden="true">→</span>
                       </div>
                       <div className="stat-tile-body">
                         <div className="stat-tile-value">{formatDefaultRoute(snap?.mode.defaultRoute)}</div>
@@ -1572,20 +1596,15 @@ export function App() {
                       </div>
                     </button>
                   </div>
-
                 </section>
               </div>
 
               <section className="card settings-card">
-                <div className="card-head">
-                  <div className="card-title">应用设置</div>
-                  <span className="card-hint">版本 {appInfo?.version ?? '读取中…'}</span>
-                </div>
-                <div className="settings-list">
-                  <div className="settings-row">
+                <div className="settings-grid-3">
+                  <div className="settings-cell">
                     <div className="settings-copy">
                       <div className="settings-title">开机自启</div>
-                      <div className="settings-desc">随 Windows 登录启动 Kiri 控制台。</div>
+                      <div className="settings-desc">随 Windows 登录启动</div>
                     </div>
                     <button
                       type="button"
@@ -1600,60 +1619,27 @@ export function App() {
                     </button>
                   </div>
 
-                  <div className="settings-row">
-                    <div className="settings-copy">
-                      <div className="settings-title">后台服务</div>
-                      <div className="settings-desc">
-                        {snap?.helper.running
-                          ? '后台服务已就绪，后续免管理员操作。'
-                          : '用于 TUN、开机自启等需要管理员权限的操作，安装时会请求授权。'}
-                      </div>
-                    </div>
-                    <div className="row-gap">
-                      <span
-                        className={`pill ${
-                          snap?.helper.running ? 'ok' : snap?.helper.installed ? 'warn' : ''
-                        }`}
-                      >
-                        {helperStatusText}
-                      </span>
-                      {snap?.helper.installed ? (
-                        <button
-                          type="button"
-                          className="btn btn-secondary sm"
-                          disabled={!canOperate}
-                          onClick={() => handleHelperAction('uninstall')}
-                        >
-                          卸载
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn btn-secondary sm"
-                          disabled={!canOperate || !snap}
-                          onClick={() => handleHelperAction('install')}
-                        >
-                          安装
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="settings-row">
+                  <div className="settings-cell">
                     <div className="settings-copy">
                       <div className="settings-title-row">
                         <span className="settings-title">软件更新</span>
                         {updateState?.phase === 'available' && updateState.availableVersion && (
                           <span className="pill accent">v{updateState.availableVersion}</span>
                         )}
-                        {updateState?.phase === 'not-available' && <span className="pill ok">已是最新</span>}
-                        {updateState?.phase === 'error' && <span className="pill danger">检查失败</span>}
+                        {updateState?.phase === 'not-available' && <span className="pill ok">最新</span>}
+                        {updateState?.phase === 'error' && <span className="pill danger">失败</span>}
                       </div>
-                      <div className="settings-desc">
-                        {updateState?.message ?? '从 GitHub Releases 检查并自动安装新版本。'}
+                      <div className="settings-desc settings-desc-ellipsis" title={updateState?.message ?? undefined}>
+                        {updateState?.message ?? `当前 v${appInfo?.version ?? '—'}`}
                       </div>
                       {updateState?.phase === 'downloading' && (
-                        <div className="update-progress-track" role="progressbar" aria-valuenow={updateState.progressPercent ?? 0} aria-valuemin={0} aria-valuemax={100}>
+                        <div
+                          className="update-progress-track"
+                          role="progressbar"
+                          aria-valuenow={updateState.progressPercent ?? 0}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                        >
                           <div
                             className="update-progress-fill"
                             style={{ width: `${Math.max(4, updateState.progressPercent ?? 0)}%` }}
@@ -1661,43 +1647,39 @@ export function App() {
                         </div>
                       )}
                     </div>
-                    <div className="row-gap">
-                      {updateState && (updateState.phase === 'available' || updateState.phase === 'downloaded') ? (
-                        <button
-                          type="button"
-                          className="btn btn-primary sm"
-                          onClick={handleOneClickUpdate}
-                        >
-                          {updateState.canAutoUpdate ? '立即更新' : '前往下载'}
-                        </button>
-                      ) : updateState && (updateState.phase === 'downloading' || updateState.phase === 'installing') ? (
-                        <button type="button" className="btn btn-secondary sm" disabled>
-                          {updateState.phase === 'installing'
-                            ? '正在安装…'
-                            : `下载中 ${updateState.progressPercent ?? 0}%`}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn btn-secondary sm"
-                          disabled={updateState?.phase === 'checking'}
-                          onClick={handleCheckUpdates}
-                        >
-                          {updateState?.phase === 'checking' ? '检查中…' : '检查更新'}
-                        </button>
-                      )}
-                    </div>
+                    {updateState && (updateState.phase === 'available' || updateState.phase === 'downloaded') ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary sm"
+                        onClick={handleOneClickUpdate}
+                      >
+                        {updateState.canAutoUpdate ? '立即更新' : '前往下载'}
+                      </button>
+                    ) : updateState && (updateState.phase === 'downloading' || updateState.phase === 'installing') ? (
+                      <button type="button" className="btn btn-secondary sm" disabled>
+                        {updateState.phase === 'installing'
+                          ? '安装中…'
+                          : `${updateState.progressPercent ?? 0}%`}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-secondary sm"
+                        disabled={updateState?.phase === 'checking'}
+                        onClick={handleCheckUpdates}
+                      >
+                        {updateState?.phase === 'checking' ? '检查中…' : '检查更新'}
+                      </button>
+                    )}
                   </div>
 
-                  <div className="settings-row">
+                  <div className="settings-cell">
                     <div className="settings-copy">
-                      <div className="settings-title">关于</div>
-                      <div className="settings-desc">
-                        Kiri {appInfo?.version ?? '—'} · GPL-3.0-or-later
-                      </div>
+                      <div className="settings-title">关于 Kiri</div>
+                      <div className="settings-desc">v{appInfo?.version ?? '—'} · GPL-3.0</div>
                     </div>
                     <button type="button" className="btn btn-secondary sm" onClick={openAbout}>
-                      关于 Kiri
+                      详情
                     </button>
                   </div>
                 </div>
@@ -2433,36 +2415,6 @@ export function App() {
                       应用
                     </button>
                   </div>
-                </div>
-              </section>
-
-              {/* Card 3b: Node dialing path */}
-              <section className="card">
-                <div className="card-head">
-                  <div className="card-title">国外节点拨号</div>
-                  <span className={`pill ${sakuraViaDomestic ? 'ok' : ''}`}>
-                    {sakuraViaDomestic ? '经国内中转' : '直连'}
-                  </span>
-                </div>
-                <div className="form-toggle-row">
-                  <div>
-                    <div className="settings-title">节点经国内中转拨号</div>
-                    <div className="card-hint">
-                      开启后，海外节点会先通过上方国内中转建立连接。国内中转不可用时海外节点也会失败。
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={sakuraViaDomestic}
-                    aria-label="节点经国内中转拨号"
-                    className={`toggle-switch ${sakuraViaDomestic ? 'on' : ''}`}
-                    disabled={!canOperate || !snap?.mode.domesticConfigured}
-                    title={!snap?.mode.domesticConfigured ? '请先配置国内中转' : undefined}
-                    onClick={handleToggleSakuraViaDomestic}
-                  >
-                    <span className="toggle-knob" />
-                  </button>
                 </div>
               </section>
 

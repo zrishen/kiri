@@ -60,13 +60,15 @@ import {
 
 export const AUTOSTART_TASK_NAME = 'KiriService';
 
-function isPidAlive(pid: number | undefined): boolean {
+export function isPidAlive(pid: number | undefined): boolean {
   if (!pid || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    // On Windows, signaling an elevated process from a non-elevated GUI throws EPERM,
+    // which confirms the process is alive (ESRCH means it no longer exists).
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
   }
 }
 

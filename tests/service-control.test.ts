@@ -1,13 +1,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { writeJsonAtomic } from '../src/core/atomic-fs';
 import {
   buildAutostartTaskScript,
   collectDashboardSnapshot,
   getGuiLaunchSpec,
   getSupervisorLaunchSpec,
+  isPidAlive,
   saveKiriRules,
   writeDiagnosticSnapshot,
 } from '../src/core/service-control';
@@ -208,6 +209,24 @@ describe('service-control', () => {
       expect(snap.network.tunUp).toBe(false);
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('treats EPERM from process.kill(pid, 0) as alive for elevated child processes on Windows', () => {
+    const spy = vi.spyOn(process, 'kill').mockImplementation((pid: number) => {
+      if (pid === 42424) {
+        const err = Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+        throw err;
+      }
+      const err = Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+      throw err;
+    });
+    try {
+      expect(isPidAlive(42424)).toBe(true);
+      expect(isPidAlive(99999)).toBe(false);
+      expect(isPidAlive(0)).toBe(false);
+    } finally {
+      spy.mockRestore();
     }
   });
 });
