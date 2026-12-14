@@ -16,6 +16,18 @@
       "to": "bin/sing-box.exe"
     },
     {
+      "from": "bin/easytier-core.exe",
+      "to": "bin/easytier-core.exe"
+    },
+    {
+      "from": "bin/easytier-cli.exe",
+      "to": "bin/easytier-cli.exe"
+    },
+    {
+      "from": "bin/wintun.dll",
+      "to": "bin/wintun.dll"
+    },
+    {
       "from": "config/settings.json",
       "to": "config/settings.json"
     }

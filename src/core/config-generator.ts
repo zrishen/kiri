@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { readJsonSafe, readTextSafe, stableStringify, writeJsonAtomic, writeTextAtomic } from './atomic-fs';
+import { normalizeVirtualLanSettings } from './easytier';
 import { getAdapterDnsServers, isPhysicalAdapterUp } from './network';
 import { loadSettings, resolveSingBoxBinary } from './settings';
 import { OutboundsPayload } from './subscription';
@@ -82,6 +83,8 @@ export async function generateSingBoxConfig(
     throw new Error('DomesticUpstream 必须是单条出站对象，不能为 selector 或 urltest。');
   }
   const hasDomestic = Boolean(domesticType);
+  const virtualLan = normalizeVirtualLanSettings(settings.VirtualLan);
+  const lanRelayActive = virtualLan.enabled && hasDomestic;
   const effectiveDefaultRoute = normalizeDefaultRoute(settings.DefaultRoute, hasDomestic);
 
   const adapterDns =
@@ -164,12 +167,19 @@ export async function generateSingBoxConfig(
     { inbound: ['dns-in'], action: 'hijack-dns' },
     { port: 53, action: 'hijack-dns' },
     { action: 'sniff', timeout: '300ms' },
+  ];
+  if (lanRelayActive) {
+    // Route local EasyTier relay traffic straight into the domestic Reality tunnel
+    // regardless of proxy mode (Rule / Direct / Domestic / Foreign) or ip_is_private.
+    routeRules.push({ inbound: ['lan-relay-in'], action: 'route', outbound: 'domestic' });
+  }
+  routeRules.push(
     { ip_is_private: true, action: 'route', outbound: 'direct' },
     { domain_suffix: ['lan', 'local'], action: 'route', outbound: 'direct' },
     { clash_mode: 'Direct', action: 'route', outbound: 'direct' },
     { clash_mode: 'Domestic', action: 'route', outbound: hasDomestic ? 'domestic' : 'direct' },
     { clash_mode: 'Foreign', action: 'route', outbound: 'sakura' },
-  ];
+  );
   if (directDomains.length > 0) {
     routeRules.push({ domain_suffix: directDomains, action: 'route', outbound: 'direct' });
   }
@@ -250,10 +260,24 @@ export async function generateSingBoxConfig(
     { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: Number(settings.MixedPort) },
     { type: 'direct', tag: 'dns-in', listen: '127.0.0.1', listen_port: Number(settings.DnsPort) },
   ];
+  if (lanRelayActive) {
+    inbounds.push({
+      type: 'direct',
+      tag: 'lan-relay-in',
+      listen: '127.0.0.1',
+      listen_port: virtualLan.relayPort,
+      override_address: virtualLan.remoteAddress,
+      override_port: virtualLan.remotePort,
+    });
+  }
 
   if (enableTun) {
     if (!String(settings.TunName || '').trim()) {
       throw new Error('TunName 不能为空。');
+    }
+    const tunExclude = ['127.0.0.0/8', '::1/128'];
+    if (virtualLan.enabled && virtualLan.subnetCidr && !tunExclude.includes(virtualLan.subnetCidr)) {
+      tunExclude.push(virtualLan.subnetCidr);
     }
     inbounds.unshift({
       type: 'tun',
@@ -265,7 +289,7 @@ export async function generateSingBoxConfig(
       strict_route: false,
       dns_mode: 'native',
       stack: 'mixed',
-      route_exclude_address: ['127.0.0.0/8', '::1/128'],
+      route_exclude_address: tunExclude,
     });
   }
 

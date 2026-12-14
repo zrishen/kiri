@@ -13,6 +13,12 @@ import {
 } from './atomic-fs';
 import { normalizeDefaultRoute } from './config-generator';
 import { ControllerClient } from './controller-client';
+import {
+  normalizeVirtualLanSettings,
+  queryEasyTierPeers,
+  resolveEasyTierCoreBinary,
+  validateVirtualLanSettings,
+} from './easytier';
 import { LatencySelector, loadSelectionState, saveSelectionState } from './latency-selector';
 import {
   detectConflictingTuns,
@@ -47,6 +53,7 @@ import {
   NodeCatalogEntry,
   NodeDelayResult,
   ProxyMode,
+  VirtualLanSettings,
 } from '../shared/types';
 
 export const AUTOSTART_TASK_NAME = 'KiriService';
@@ -201,7 +208,12 @@ export async function collectDashboardSnapshot(
   const outboundsJson = readJsonSafe<OutboundsPayload | null>(path.join(stateDir, 'sakura-outbounds.json'), null);
   const nodeSel = loadSelectionState(root, settings);
 
-  const [publicOpen, mixedOpen, controllerOpen, httpProbe, helperPing, otherTuns, systemProxy, taskInfo] =
+  const lanCfg = normalizeVirtualLanSettings(settings.VirtualLan);
+  const lanPid = typeof statusJson.LanPid === 'number' ? statusJson.LanPid : null;
+  const lanRunning = Boolean(lanPid && isPidAlive(lanPid));
+  const lanBinaryPresent = fs.existsSync(resolveEasyTierCoreBinary(root));
+
+  const [publicOpen, mixedOpen, controllerOpen, httpProbe, helperPing, otherTuns, systemProxy, taskInfo, lanQuery] =
     await Promise.all([
       probeTcpPort('127.0.0.1', settings.PublicPort, 350),
       probeTcpPort('127.0.0.1', settings.MixedPort, 350),
@@ -213,6 +225,9 @@ export async function collectDashboardSnapshot(
       forceFull
         ? Promise.all([getAutostartInfoAsync(), getHelperTaskInfoAsync()])
         : Promise.resolve(null),
+      lanRunning
+        ? queryEasyTierPeers(root, lanCfg.rpcPort, 1200)
+        : Promise.resolve({ ok: false, ipv4: null, peers: [], error: null }),
     ]);
 
   if (taskInfo) {
@@ -306,6 +321,7 @@ export async function collectDashboardSnapshot(
       supervisorPid: typeof statusJson.SupervisorPid === 'number' ? statusJson.SupervisorPid : null,
       corePid: typeof statusJson.CorePid === 'number' ? statusJson.CorePid : null,
       gatewayPid: typeof statusJson.GatewayPid === 'number' ? statusJson.GatewayPid : null,
+      lanPid,
       updatedAt: typeof statusJson.UpdatedAt === 'string' ? statusJson.UpdatedAt : null,
     },
     ports: {
@@ -389,6 +405,22 @@ export async function collectDashboardSnapshot(
       foreignDomains: settings.ForeignDomains,
       defaultRoute: effectiveDefaultRoute,
       domesticUpstream: settings.DomesticUpstream,
+    },
+    virtualLan: {
+      enabled: lanCfg.enabled,
+      running: lanRunning,
+      pid: lanRunning ? lanPid : null,
+      binaryPresent: lanBinaryPresent,
+      ipv4: lanQuery.ipv4 || (lanRunning && lanCfg.ipv4 ? lanCfg.ipv4.split('/')[0] : null),
+      hostname: lanCfg.hostname,
+      peers: lanQuery.peers,
+      error:
+        typeof statusJson.LanError === 'string' && statusJson.LanError.trim()
+          ? statusJson.LanError.trim()
+          : lanRunning && !lanQuery.ok
+            ? lanQuery.error
+            : null,
+      config: lanCfg,
     },
     lastRestart: {
       ok: typeof restartJson.Ok === 'boolean' ? restartJson.Ok : null,
@@ -727,6 +759,7 @@ export async function runKiriHelperDaemon(
       saveAndApplyRules: (direct, foreign, domestic, domesticDomains, defaultRoute) =>
         saveAndApplyKiriRules(root, direct, foreign, domestic, domesticDomains, defaultRoute),
       setTunEnabled: (enabled) => setKiriTunEnabled(root, enabled),
+      saveAndApplyVirtualLan: (lan) => saveAndApplyVirtualLan(root, lan),
       uninstall: async () => unregisterHelperTaskElevated(root),
     },
   });
@@ -756,8 +789,10 @@ export async function ensureKiriServiceRunning(root: string): Promise<ActionResp
 export async function startKiriService(root: string): Promise<ActionResponse> {
   const settings = loadSettings(root, true);
   const tunEnabled = settings.TunEnabled !== false;
+  const lanEnabled = Boolean(settings.VirtualLan?.enabled);
+  const needsElevation = tunEnabled || lanEnabled;
 
-  if (tunEnabled) {
+  if (needsElevation) {
     const priv = await ensurePrivilegedOrHelper(root);
     if (!priv.ok) return priv;
     if (priv.viaHelper) {
@@ -797,12 +832,13 @@ export async function startKiriService(root: string): Promise<ActionResponse> {
 export async function stopKiriService(root: string): Promise<ActionResponse> {
   const settings = loadSettings(root, false);
   const tunEnabled = settings.TunEnabled !== false;
+  const lanEnabled = Boolean(settings.VirtualLan?.enabled);
 
   // 只在 helper 已在运行时借它执行；不为了停止服务去安装 helper（退出流程不应再弹 UAC）。
   // helper 进程自身（无论是否提权）走下面的直接停止路径，避免 HTTP 自我调用。
   const helperState = readJsonSafe<{ Pid?: number }>(getHelperStatePath(root), {});
   const helperIsSelf = helperState.Pid === process.pid;
-  if (tunEnabled && !isProcessElevated() && !helperIsSelf) {
+  if ((tunEnabled || lanEnabled) && !isProcessElevated() && !helperIsSelf) {
     const helper = await pingHelper(root, 300);
     if (helper.running) {
       const res = await callHelperAction(root, '/action/stop');
@@ -836,7 +872,8 @@ export async function stopKiriService(root: string): Promise<ActionResponse> {
 export async function restartKiriService(root: string): Promise<ActionResponse> {
   const settingsCheck = loadSettings(root, false);
   const tunEnabled = settingsCheck.TunEnabled !== false;
-  if (tunEnabled) {
+  const lanEnabled = Boolean(settingsCheck.VirtualLan?.enabled);
+  if (tunEnabled || lanEnabled) {
     const priv = await ensurePrivilegedOrHelper(root);
     if (!priv.ok) return priv;
     if (priv.viaHelper) {
@@ -1329,7 +1366,8 @@ export async function saveAndApplyKiriRules(
 ): Promise<ActionResponse> {
   const settings = loadSettings(root, false);
   const tunEnabled = settings.TunEnabled !== false;
-  if (tunEnabled) {
+  const lanEnabled = Boolean(settings.VirtualLan?.enabled);
+  if (tunEnabled || lanEnabled) {
     const priv = await ensurePrivilegedOrHelper(root);
     if (!priv.ok) return priv;
     if (priv.viaHelper) {
@@ -1353,6 +1391,74 @@ export async function saveAndApplyKiriRules(
   }
   writeTextAtomic(path.join(root, 'state', 'core-reload.request'), 'reload\n');
   return { ok: true, message: '规则已应用。' };
+}
+
+export async function saveAndApplyVirtualLan(
+  root: string,
+  rawLan: VirtualLanSettings,
+): Promise<ActionResponse> {
+  let clean: VirtualLanSettings;
+  try {
+    clean = validateVirtualLanSettings(rawLan);
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+  }
+
+  const settings = loadSettings(root, false);
+  const hasDomestic = Boolean(settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim());
+  if (clean.enabled && !hasDomestic) {
+    return { ok: false, message: '请先配置「国内代理」（Reality 通道），虚拟局域网依赖它进行纯中转。' };
+  }
+  if (clean.enabled && !fs.existsSync(resolveEasyTierCoreBinary(root))) {
+    return { ok: false, message: '未找到内置 easytier-core.exe，请先执行 npm run install:core。' };
+  }
+
+  const wasEnabled = Boolean(settings.VirtualLan?.enabled);
+  const status = readJsonSafe<{ Phase?: string }>(path.join(root, 'state', 'status.json'), {});
+  const isRunning =
+    (Boolean(status.Phase) && status.Phase !== 'stopped') ||
+    (await probeTcpPort('127.0.0.1', settings.PublicPort, 300));
+
+  const needsHelper = clean.enabled || (isRunning && wasEnabled);
+  if (needsHelper) {
+    const priv = await ensurePrivilegedOrHelper(root);
+    if (!priv.ok) return priv;
+    if (priv.viaHelper) {
+      return callHelperAction(root, '/action/lan/save-and-apply', { lan: clean });
+    }
+  }
+
+  updateLocalSettings(root, { VirtualLan: clean });
+  appendRotatingLog(
+    path.join(root, 'logs', 'gui.log'),
+    `Action: saveAndApplyVirtualLan(enabled=${clean.enabled}, network=${clean.networkName})`,
+  );
+
+  if (!isRunning) {
+    if (clean.enabled) {
+      const startRes = await startKiriService(root);
+      if (!startRes.ok) return startRes;
+      return { ok: true, message: '虚拟局域网配置已保存并启动服务。' };
+    }
+    return { ok: true, message: '虚拟局域网配置已保存。' };
+  }
+
+  if (clean.enabled) {
+    const runtime = readJsonSafe<{ Elevated?: boolean }>(path.join(root, 'state', 'runtime.json'), {});
+    if (runtime.Elevated !== true) {
+      const restartRes = await restartKiriService(root);
+      if (!restartRes.ok) return restartRes;
+      return { ok: true, message: '虚拟局域网已启用并重启服务生效。' };
+    }
+  }
+
+  // Reload sing-box core (to add/remove lan-relay-in & TUN exclusion) and restart EasyTier cleanly
+  writeTextAtomic(path.join(root, 'state', 'core-reload.request'), 'reload\n');
+  writeTextAtomic(path.join(root, 'state', 'lan-reload.request'), 'reload\n');
+  return {
+    ok: true,
+    message: clean.enabled ? '虚拟局域网已保存，正在通过 Reality 通道连接…' : '虚拟局域网已关闭。',
+  };
 }
 
 function getEphemeralLoopbackPort(): Promise<number> {

@@ -29,6 +29,7 @@ const api: KiriApi = {
       defaultRoute,
     ),
   testDomesticUpstream: (outbound) => ipcRenderer.invoke('kiri:test-domestic-upstream', outbound),
+  saveAndApplyVirtualLan: (lan) => ipcRenderer.invoke('kiri:save-and-apply-lan', lan),
   installHelperService: () => ipcRenderer.invoke('kiri:install-helper'),
   uninstallHelperService: () => ipcRenderer.invoke('kiri:uninstall-helper'),
   restartElevated: () => ipcRenderer.invoke('kiri:restart-elevated'),

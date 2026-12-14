@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { GatewaySettings } from '../shared/types';
 import { protectSecretFile, readJsonSafe, readTextSafe, writeJsonAtomic, writeTextAtomic } from './atomic-fs';
+import { DEFAULT_VIRTUAL_LAN, normalizeVirtualLanSettings } from './easytier';
 import { detectDefaultPhysicalInterface } from './network';
 
 export const DEFAULT_SETTINGS: GatewaySettings = {
@@ -29,6 +30,7 @@ export const DEFAULT_SETTINGS: GatewaySettings = {
     'twitter.com',
   ],
   DomesticUpstream: {},
+  VirtualLan: { ...DEFAULT_VIRTUAL_LAN },
   PhysicalInterface: '',
   SubscriptionUrl: '',
   SakuraRegion: '美国',
@@ -186,6 +188,10 @@ export function loadSettings(root: string, autoDetectInterface = true): GatewayS
   if (!merged.DomesticUpstream || typeof merged.DomesticUpstream !== 'object' || Array.isArray(merged.DomesticUpstream)) {
     merged.DomesticUpstream = {};
   }
+  merged.VirtualLan = normalizeVirtualLanSettings({
+    ...(base.VirtualLan || {}),
+    ...(local.VirtualLan || {}),
+  });
 
   if (!merged.PhysicalInterface && autoDetectInterface) {
     merged.PhysicalInterface = detectDefaultPhysicalInterface(merged.TunName) || '';

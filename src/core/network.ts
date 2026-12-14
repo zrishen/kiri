@@ -219,7 +219,7 @@ export function detectDefaultPhysicalInterface(ownTunName = 'tun'): string {
     `$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric
      foreach ($r in $routes) {
        $a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue
-       if ($a -and $a.Status -eq 'Up' -and $a.Name -notin @('${ownTunName}', 'tun0', 'Meta') -and $a.InterfaceDescription -notmatch '(?i)sing-tun|Meta Tunnel|Mihomo|Clash|TAP-Windows|ZeroTier') {
+       if ($a -and $a.Status -eq 'Up' -and $a.Name -notin @('${ownTunName}', 'tun0', 'Meta', 'kiri-lan') -and $a.InterfaceDescription -notmatch '(?i)sing-tun|Meta Tunnel|Mihomo|Clash|TAP-Windows|ZeroTier|Wintun') {
          @{ Name = $a.Name } | ConvertTo-Json -Compress
          break
        }
@@ -234,7 +234,7 @@ export function detectDefaultPhysicalInterface(ownTunName = 'tun'): string {
     if (
       name.toLowerCase() !== ownLower &&
       !OTHER_TUN_NAMES.has(name.toLowerCase()) &&
-      !/zerotier|vethernet|loopback|vmware|virtualbox/i.test(name) &&
+      !/zerotier|vethernet|loopback|vmware|virtualbox|kiri-lan|easytier/i.test(name) &&
       addrs?.some((a) => a.family === 'IPv4' && !a.internal && !a.address.startsWith('169.254.'))
     ) {
       return name;

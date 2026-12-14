@@ -10,6 +10,12 @@ import {
 } from './atomic-fs';
 import { generateSingBoxConfig } from './config-generator';
 import { HealthRecordForRefresh, reloadDecision } from './core-refresh';
+import {
+  getEasyTierSpawnArgs,
+  normalizeVirtualLanSettings,
+  resolveEasyTierCoreBinary,
+  writeEasyTierConfig,
+} from './easytier';
 import { cleanStaleProbeProcesses, killProcessTree } from './isolated-probes';
 import {
   detectConflictingTuns,
@@ -57,8 +63,9 @@ export async function runSupervisor(root: string): Promise<void> {
   ensureRootInitialized(root);
   const initialSettings = loadSettings(root, true);
   const initialTunEnabled = initialSettings.TunEnabled !== false;
-  if (initialTunEnabled && !isProcessElevated()) {
-    throw new Error('Kiri TUN supervisor requires administrator privileges when TunEnabled is true.');
+  const initialLanEnabled = Boolean(initialSettings.VirtualLan?.enabled);
+  if ((initialTunEnabled || initialLanEnabled) && !isProcessElevated()) {
+    throw new Error('Kiri supervisor requires administrator privileges when TUN or Virtual LAN is enabled.');
   }
 
   const stateDir = path.join(root, 'state');
@@ -67,6 +74,7 @@ export async function runSupervisor(root: string): Promise<void> {
   const stopPath = path.join(stateDir, 'service.stop');
   const gatewayRestartPath = path.join(stateDir, 'gateway-restart.request');
   const coreReloadPath = path.join(stateDir, 'core-reload.request');
+  const lanReloadPath = path.join(stateDir, 'lan-reload.request');
   const runtimePath = path.join(stateDir, 'runtime.json');
   const statusPath = path.join(stateDir, 'status.json');
   const gatewayStatePath = path.join(stateDir, 'gateway.json');
@@ -83,7 +91,7 @@ export async function runSupervisor(root: string): Promise<void> {
   }
   writeJsonAtomic(lockPath, { pid: process.pid, startedAt: new Date().toISOString() });
 
-  for (const stale of [stopPath, gatewayRestartPath, coreReloadPath]) {
+  for (const stale of [stopPath, gatewayRestartPath, coreReloadPath, lanReloadPath]) {
     try {
       if (fs.existsSync(stale)) fs.unlinkSync(stale);
     } catch {
@@ -94,8 +102,11 @@ export async function runSupervisor(root: string): Promise<void> {
 
   let coreProc: ChildProcess | null = null;
   let gatewayProc: ChildProcess | null = null;
+  let lanProc: ChildProcess | null = null;
   let coreRetryAt = 0;
   let gatewayRetryAt = 0;
+  let lanRetryAt = 0;
+  let lastLanError: string | null = null;
   let lastGatewayPid = 0;
   let pendingCoreRefresh = false;
   let coreRefreshCheckAt = 0;
@@ -154,9 +165,21 @@ export async function runSupervisor(root: string): Promise<void> {
           // Leave the request for the next tick if it cannot be removed yet.
         }
       }
+      let lanReloadRequested = false;
+      if (fs.existsSync(lanReloadPath)) {
+        try {
+          fs.unlinkSync(lanReloadPath);
+          lanReloadRequested = true;
+        } catch {
+          // Leave the request for the next tick if it cannot be removed yet.
+        }
+      }
 
       const settings = loadSettings(root, true);
       const tunEnabled = settings.TunEnabled !== false;
+      const lanCfg = normalizeVirtualLanSettings(settings.VirtualLan);
+      const hasDomestic = Boolean(settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim());
+      const wantLan = lanCfg.enabled && hasDomestic && Boolean(lanCfg.networkSecret) && isProcessElevated();
       const otherTuns = tunEnabled ? detectConflictingTuns(settings.TunName) : [];
       const physicalUp = tunEnabled
         ? Boolean(settings.PhysicalInterface) && isPhysicalAdapterUp(settings.PhysicalInterface)
@@ -166,10 +189,26 @@ export async function runSupervisor(root: string): Promise<void> {
       // Reload core on request (rules changed) without restarting supervisor/gateway
       if (coreReloadRequested && coreProc) {
         log(`Reloading sing-box core (PID ${coreProc.pid}) on request.`);
+        if (lanProc) {
+          log(`Stopping EasyTier (PID ${lanProc.pid}) before core reload.`);
+          const lp = lanProc;
+          lanProc = stopChild(lanProc);
+          await waitForExit(lp, 3000);
+          lanRetryAt = 0;
+        }
         const proc = coreProc;
         coreProc = stopChild(coreProc);
         await waitForExit(proc, 4000);
         coreRetryAt = 0;
+      }
+
+      // Reload EasyTier on explicit request
+      if (lanReloadRequested && lanProc) {
+        log(`Reloading EasyTier (PID ${lanProc.pid}) on request.`);
+        const lp = lanProc;
+        lanProc = stopChild(lanProc);
+        await waitForExit(lp, 3000);
+        lanRetryAt = 0;
       }
 
       // Check core status
@@ -276,6 +315,71 @@ export async function runSupervisor(root: string): Promise<void> {
         }
       }
 
+      // Manage embedded EasyTier virtual LAN process (stealth relay via sing-box domestic inbound)
+      if (lanProc && lanProc.exitCode !== null) {
+        log(`EasyTier exited (code ${lanProc.exitCode}); retrying in 4s.`);
+        lastLanError = `EasyTier 异常退出（exit ${lanProc.exitCode}）`;
+        lanProc = null;
+        lanRetryAt = Date.now() + 4000;
+      } else if (lanProc && (!wantLan || !coreProc || coreProc.exitCode !== null)) {
+        log(`Stopping EasyTier (PID ${lanProc.pid}).`);
+        const lp = lanProc;
+        lanProc = stopChild(lanProc);
+        await waitForExit(lp, 3000);
+        lastLanError = null;
+      }
+
+      if (!lanCfg.enabled) {
+        lastLanError = null;
+      } else if (!hasDomestic) {
+        lastLanError = '虚拟局域网依赖国内代理（Reality）通道，请先配置国内代理。';
+      } else if (!lanCfg.networkSecret) {
+        lastLanError = '请先填写虚拟局域网密钥。';
+      } else if (!isProcessElevated()) {
+        lastLanError = '虚拟局域网需要管理员权限创建虚拟网卡。';
+      }
+
+      if (wantLan && !lanProc && coreProc && coreProc.exitCode === null && Date.now() >= lanRetryAt) {
+        try {
+          const relayReady = await probeTcpPort('127.0.0.1', lanCfg.relayPort, 400);
+          if (!relayReady) {
+            lanRetryAt = Date.now() + 1000;
+          } else {
+            const etCore = resolveEasyTierCoreBinary(root);
+            if (!fs.existsSync(etCore)) {
+              throw new Error(`未找到 easytier-core.exe：${etCore}`);
+            }
+            const etConfigPath = writeEasyTierConfig(root, lanCfg);
+            const etArgs = getEasyTierSpawnArgs(etConfigPath, lanCfg.rpcPort);
+            const staleLan = removeStaleWintunDevice(lanCfg.devName);
+            if (staleLan.state === 'removed') {
+              log(`Removed stale WinTun device for EasyTier interface ${lanCfg.devName}.`);
+            }
+            lanProc = spawn(etCore, etArgs, {
+              cwd: path.dirname(etCore),
+              stdio: ['ignore', 'pipe', 'pipe'],
+              windowsHide: true,
+            });
+            const etLogPath = path.join(root, 'logs', 'easytier.log');
+            const pipeEtLog = (chunk: Buffer) => {
+              for (const line of String(chunk).split(/\r?\n/)) {
+                if (line.trim()) appendRotatingLog(etLogPath, line);
+              }
+            };
+            lanProc.stdout?.on('data', pipeEtLog);
+            lanProc.stderr?.on('data', pipeEtLog);
+            lastLanError = null;
+            log(`EasyTier started (PID ${lanProc.pid}) via Reality relay 127.0.0.1:${lanCfg.relayPort}.`);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          lastLanError = msg;
+          log(`EasyTier start postponed: ${msg}`);
+          lanProc = stopChild(lanProc);
+          lanRetryAt = Date.now() + 8000;
+        }
+      }
+
       // Check gateway restart request
       if (fs.existsSync(gatewayRestartPath)) {
         try {
@@ -376,6 +480,8 @@ export async function runSupervisor(root: string): Promise<void> {
         SupervisorPid: process.pid,
         CorePid: coreProc?.pid ?? null,
         GatewayPid: gatewayProc?.pid ?? null,
+        LanPid: lanProc?.pid ?? null,
+        LanError: lastLanError,
         PublicPort: settings.PublicPort,
         UpdatedAt: new Date().toISOString(),
       });
@@ -386,6 +492,7 @@ export async function runSupervisor(root: string): Promise<void> {
     failed = true;
     log(`Supervisor fatal error: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
+    lanProc = stopChild(lanProc);
     gatewayProc = stopChild(gatewayProc);
     coreProc = stopChild(coreProc);
     updateGatewayState();

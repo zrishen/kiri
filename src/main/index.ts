@@ -17,6 +17,7 @@ import {
   restartKiriService,
   runKiriHelperDaemon,
   saveAndApplyKiriRules,
+  saveAndApplyVirtualLan,
   saveKiriRules,
   selectKiriManualNode,
   setKiriProxyMode,
@@ -31,7 +32,7 @@ import {
 import { createSerialQueue } from '../core/serial-queue';
 import { resolveDataRoot, saveRememberedRoot } from '../core/settings';
 import { runSupervisor } from '../core/supervisor';
-import { ActionResponse, DefaultRoute, ProxyMode } from '../shared/types';
+import { ActionResponse, DefaultRoute, ProxyMode, VirtualLanSettings } from '../shared/types';
 
 interface CliOptions {
   root: string | null;
@@ -395,6 +396,9 @@ if (cli.helper) {
     );
     ipcMain.handle('kiri:test-domestic-upstream', (_e, outbound: Record<string, unknown>) =>
       testDomesticUpstreamConnectivity(dataRoot, outbound),
+    );
+    ipcMain.handle('kiri:save-and-apply-lan', (_e, lan: VirtualLanSettings) =>
+      runSerialized(() => saveAndApplyVirtualLan(dataRoot, lan)),
     );
     ipcMain.handle('kiri:install-helper', () => runSerialized(() => installKiriHelperService(dataRoot)));
     ipcMain.handle('kiri:uninstall-helper', () => runSerialized(() => uninstallKiriHelperService(dataRoot)));
