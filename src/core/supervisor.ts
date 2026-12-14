@@ -332,7 +332,7 @@ export async function runSupervisor(root: string): Promise<void> {
       if (!lanCfg.enabled) {
         lastLanError = null;
       } else if (!hasDomestic) {
-        lastLanError = '虚拟局域网依赖国内代理（Reality）通道，请先配置国内代理。';
+        lastLanError = '虚拟局域网依赖国内中转（Reality）通道，请先配置国内中转。';
       } else if (!lanCfg.networkSecret) {
         lastLanError = '请先填写虚拟局域网密钥。';
       } else if (!isProcessElevated()) {

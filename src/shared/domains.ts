@@ -106,12 +106,12 @@ export function parseDomesticUpstreamJson(rawText: string): {
   } catch (err) {
     return {
       ok: false,
-      error: `国内代理 JSON 格式错误：${err instanceof Error ? err.message : String(err)}`,
+      error: `国内中转 JSON 格式错误：${err instanceof Error ? err.message : String(err)}`,
     };
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { ok: false, error: '国内代理配置必须是 JSON 对象。' };
+    return { ok: false, error: '国内中转配置必须是 JSON 对象。' };
   }
 
   let obj = parsed as Record<string, unknown>;
@@ -130,7 +130,7 @@ export function parseDomesticUpstreamJson(rawText: string): {
 
   const typeVal = String(obj.type || '').trim();
   if (!typeVal) {
-    return { ok: false, error: '国内代理配置缺少必填字段 "type"（例如 vless / trojan / shadowsocks）。' };
+    return { ok: false, error: '国内中转配置缺少必填字段 "type"（例如 vless / trojan / shadowsocks）。' };
   }
   if (typeVal === 'selector' || typeVal === 'urltest') {
     return { ok: false, error: 'DomesticUpstream 必须是单条出站对象，不能为 selector 或 urltest。' };

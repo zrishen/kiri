@@ -716,7 +716,11 @@ button,
 
 .stat-tile {
   position: relative;
-  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px;
   border-radius: 12px;
   background: var(--bg-subtle);
   border: 1px solid var(--border);
@@ -732,10 +736,17 @@ button,
   box-shadow: 0 2px 10px rgba(68, 55, 45, 0.06);
 }
 
+.stat-tile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .stat-tile-arrow {
   position: absolute;
-  top: 10px;
-  right: 12px;
+  top: 14px;
+  right: 16px;
   font-size: 13px;
   font-weight: 600;
   color: var(--accent);
@@ -751,18 +762,64 @@ button,
 }
 
 .stat-tile-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   color: var(--text-muted);
 }
 
+.stat-tile-icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  opacity: 0.85;
+}
+
+.stat-tile-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
 .stat-tile-value {
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 700;
   color: var(--text-primary);
-  margin-top: 3px;
+  line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.stat-tile-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.stat-tile-split {
+  display: flex;
+  align-items: flex-end;
+  gap: 16px;
+}
+
+.stat-tile-split span {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.stat-tile-split b {
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.1;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-tile-split small {
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .divider {
@@ -1589,7 +1646,7 @@ button,
 /* Vertical fill: overview and upstreams pages */
 .overview-stack,
 .upstreams-stack {
-  flex: 1;
+  flex: 1 0 auto;
   min-height: 0;
 }
 
@@ -1616,7 +1673,7 @@ button,
 .stat-tile {
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: space-between;
 }
 
 .upstreams-stack > .domestic-card {
