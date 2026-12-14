@@ -141,7 +141,11 @@ describe('service-helper loopback IPC', () => {
       await handle.close();
       const afterClose = await pingHelper(tempRoot, 300);
       expect(afterClose.running).toBe(false);
-      fs.rmSync(tempRoot, { recursive: true, force: true });
+      try {
+        fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch {
+        // Ignore transient Windows Defender/icacls lock on temp directory cleanup
+      }
     }
   });
 });
