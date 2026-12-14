@@ -2230,7 +2230,7 @@ export function App() {
                   </div>
 
                   <div className="card-hint" style={{ marginBottom: 12 }}>
-                    禁用 P2P / UDP 打洞 / STUN，全部局域网流量通过上方「国内代理（Reality）」通道中转，不暴露额外端口。
+                    经上方「国内代理」通道中转，不暴露额外端口。
                   </div>
 
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
@@ -2253,7 +2253,7 @@ export function App() {
                           type={showLanSecret ? 'text' : 'password'}
                           value={lanConfig.networkSecret}
                           onChange={(e) => setLanConfig({ ...lanConfig, networkSecret: e.target.value })}
-                          placeholder="所有端点填写相同密钥"
+                          placeholder="各端点保持一致"
                         />
                         <button
                           type="button"
@@ -2271,24 +2271,24 @@ export function App() {
                         style={{ width: '100%' }}
                         value={lanConfig.hostname}
                         onChange={(e) => setLanConfig({ ...lanConfig, hostname: e.target.value })}
-                        placeholder="例如：home-pc"
+                        placeholder="home-pc"
                       />
                     </div>
                     <div>
-                      <div className="card-hint" style={{ marginBottom: 4 }}>本机虚拟 IP（留空则自动分配）</div>
+                      <div className="card-hint" style={{ marginBottom: 4 }}>本机虚拟 IP</div>
                       <input
                         className="input"
                         style={{ width: '100%' }}
                         value={lanConfig.ipv4}
                         onChange={(e) => setLanConfig({ ...lanConfig, ipv4: e.target.value })}
-                        placeholder="留空自动 DHCP，或填 10.144.144.2"
+                        placeholder="留空自动分配"
                       />
                     </div>
                   </div>
 
                   {snap?.virtualLan?.error && (
                     <div style={{ marginTop: 10, color: 'var(--rose)', fontSize: 12 }}>
-                      状态提示：{snap.virtualLan.error}
+                      {snap.virtualLan.error}
                     </div>
                   )}
 
