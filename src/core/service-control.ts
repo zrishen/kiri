@@ -22,8 +22,8 @@ import {
 import { LatencySelector, loadSelectionState, saveSelectionState } from './latency-selector';
 import { recordNodeDelayResult } from './node-delays';
 import {
-  detectConflictingTuns,
   detectConflictingTunsAsync,
+  detectConflictingTunsFast,
   isOwnTunUp,
   isProcessElevated,
   probeTcpPort,
@@ -740,10 +740,10 @@ function spawnElevatedHelperRespawnWatcher(root: string, watchPid: number): void
 async function waitForHelperPing(root: string, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if ((await pingHelper(root, 400)).running) {
+    if ((await pingHelper(root, 250)).running) {
       return true;
     }
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 150));
   }
   return false;
 }
@@ -773,8 +773,10 @@ async function ensurePrivilegedOrHelper(
     appendRotatingLog(path.join(root, 'logs', 'gui.log'), 'Action: startHelperTask (existing)');
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
-      await startHelperTaskSilently();
-      if (await waitForHelperPing(root, 2_500)) {
+      const startPromise = startHelperTaskSilently();
+      const ready = await waitForHelperPing(root, 2_500);
+      await startPromise;
+      if (ready) {
         return { ok: true, viaHelper: true };
       }
     }
@@ -918,7 +920,7 @@ export async function runKiriHelperDaemon(
 
 export async function shutdownHelperForUpdate(
   root: string,
-  options: { restartAfterUpdate?: boolean; watchPid?: number } = {},
+  options: { restartAfterUpdate?: boolean; watchPid?: number; skipServiceStop?: boolean } = {},
 ): Promise<ActionResponse> {
   const helper = await pingHelper(root, 400);
   if (!helper.running) {
@@ -932,6 +934,7 @@ export async function shutdownHelperForUpdate(
       {
         restartAfterUpdate: Boolean(options.restartAfterUpdate),
         watchPid: options.watchPid ?? process.pid,
+        skipStop: Boolean(options.skipServiceStop),
       },
       35_000,
     );
@@ -967,7 +970,7 @@ export async function ensureKiriServiceRunning(root: string): Promise<ActionResp
 }
 
 export async function startKiriService(root: string): Promise<ActionResponse> {
-  const settings = loadSettings(root, true);
+  const settings = loadSettings(root, false);
   const tunEnabled = settings.TunEnabled !== false;
   const lanEnabled = Boolean(settings.VirtualLan?.enabled);
   const needsElevation = tunEnabled || lanEnabled;
@@ -981,7 +984,7 @@ export async function startKiriService(root: string): Promise<ActionResponse> {
   }
 
   if (tunEnabled) {
-    const otherTuns = detectConflictingTuns(settings.TunName);
+    const otherTuns = detectConflictingTunsFast(settings.TunName);
     if (otherTuns.length > 0) {
       return {
         ok: false,
@@ -1038,13 +1041,13 @@ export async function stopKiriService(root: string): Promise<ActionResponse> {
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     const status = readJsonSafe<{ Phase?: string; SupervisorPid?: number }>(statusPath, {});
-    const portOpen = await probeTcpPort('127.0.0.1', settings.PublicPort, 300);
+    const portOpen = await probeTcpPort('127.0.0.1', settings.PublicPort, 200);
     const supervisorAlive = isPidAlive(status.SupervisorPid);
     if (!portOpen && (!supervisorAlive || status.Phase === 'stopped')) {
       await disableWindowsSystemProxy(settings.PublicPort, true).catch(() => undefined);
       return { ok: true, message: '服务已停止。' };
     }
-    await new Promise((r) => setTimeout(r, 400));
+    await new Promise((r) => setTimeout(r, 150));
   }
   return { ok: false, message: '等待服务停止超时，请稍后重试。' };
 }

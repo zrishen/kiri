@@ -491,7 +491,11 @@ if (cli.helper) {
           stopRes.ok ? 'Action: stopService (for update)' : `Action: stopService (for update) failed: ${stopRes.message}`,
         );
         const helperRes = await settleSoon(
-          shutdownHelperForUpdate(dataRoot, { restartAfterUpdate: true, watchPid: process.pid }),
+          shutdownHelperForUpdate(dataRoot, {
+            restartAfterUpdate: true,
+            watchPid: process.pid,
+            skipServiceStop: stopRes.ok,
+          }),
           8_000,
           {
             ok: false,

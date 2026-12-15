@@ -285,14 +285,21 @@ export async function startHelperServer(options: {
           typeof body.watchPid === 'number' && Number.isInteger(body.watchPid) && body.watchPid > 0
             ? body.watchPid
             : 0;
+        const skipStop = Boolean(body.skipStop);
         appendRotatingLog(
           logPath,
-          `Helper IPC: shutdown (for update, restartAfterUpdate=${restartAfterUpdate}, watchPid=${watchPid})`,
+          `Helper IPC: shutdown (for update, restartAfterUpdate=${restartAfterUpdate}, watchPid=${watchPid}, skipStop=${skipStop})`,
         );
-        const result = await serialize(() => options.handlers.stop());
+        const result = skipStop
+          ? { ok: true, message: '' }
+          : await serialize(() => options.handlers.stop());
         writeJson(res, 200, {
           ok: true,
-          message: result.ok ? '后台服务已停止并释放文件锁。' : `后台服务正在退出（${result.message}）。`,
+          message: result.ok
+            ? skipStop
+              ? '后台服务正在退出。'
+              : '后台服务已停止并释放文件锁。'
+            : `后台服务正在退出（${result.message}）。`,
         });
         setTimeout(() => {
           void handle.close().finally(() => {

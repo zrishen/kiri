@@ -213,8 +213,71 @@ export function isPhysicalAdapterUp(adapterName: string): boolean {
   return up.some((a) => String(a.Name).toLowerCase() === adapterName.toLowerCase());
 }
 
+function isExcludedPhysicalInterfaceName(name: string, ownTunNameLower: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower === ownTunNameLower ||
+    OTHER_TUN_NAMES.has(lower) ||
+    OTHER_TUN_NAME_REGEX.test(name) ||
+    /zerotier|vethernet|loopback|vmware|virtualbox|kiri-lan|easytier|sing-tun|mihomo|clash|wintun/i.test(name)
+  );
+}
+
+function detectDefaultPhysicalInterfaceFast(ownTunName: string): string | null {
+  if (process.platform !== 'win32') return null;
+  try {
+    const out = execFileSync('route.exe', ['print', '-4'], {
+      windowsHide: true,
+      timeout: 4000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const text = out.toString('latin1');
+    const aliasByIp = new Map<string, string>();
+    for (const [name, addrs] of Object.entries(os.networkInterfaces())) {
+      for (const addr of addrs ?? []) {
+        if (addr.family === 'IPv4' && !addr.internal && !addr.address.startsWith('169.254.')) {
+          aliasByIp.set(addr.address, name);
+        }
+      }
+    }
+    const ownLower = ownTunName.toLowerCase();
+    const candidates: Array<{ name: string; metric: number }> = [];
+    for (const line of text.split(/\r?\n/)) {
+      const match = /^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(\d+)\s*$/.exec(
+        line,
+      );
+      if (!match) continue;
+      const name = aliasByIp.get(match[2]);
+      if (!name || isExcludedPhysicalInterfaceName(name, ownLower)) continue;
+      candidates.push({ name, metric: Number(match[3]) });
+    }
+    candidates.sort((a, b) => a.metric - b.metric);
+    return candidates[0]?.name ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const defaultInterfaceCache = new Map<string, { name: string; at: number }>();
+const DEFAULT_INTERFACE_CACHE_TTL_MS = 30_000;
+
 export function detectDefaultPhysicalInterface(ownTunName = 'tun'): string {
   const ownLower = ownTunName.toLowerCase();
+  const now = Date.now();
+  const cached = defaultInterfaceCache.get(ownLower);
+  if (cached && now - cached.at < DEFAULT_INTERFACE_CACHE_TTL_MS) {
+    const interfaces = os.networkInterfaces();
+    if (Object.keys(interfaces).some((name) => name.toLowerCase() === cached.name.toLowerCase())) {
+      return cached.name;
+    }
+  }
+
+  const fast = detectDefaultPhysicalInterfaceFast(ownTunName);
+  if (fast) {
+    defaultInterfaceCache.set(ownLower, { name: fast, at: Date.now() });
+    return fast;
+  }
+
   const result = runPowerShellJson<{ Name?: string } | null>(
     `$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric
      foreach ($r in $routes) {
@@ -226,17 +289,17 @@ export function detectDefaultPhysicalInterface(ownTunName = 'tun'): string {
      }`,
     null,
   );
-  if (result?.Name && result.Name.toLowerCase() !== ownLower) {
+  if (result?.Name && !isExcludedPhysicalInterfaceName(result.Name, ownLower)) {
+    defaultInterfaceCache.set(ownLower, { name: result.Name, at: Date.now() });
     return result.Name;
   }
   // Fallback to os.networkInterfaces
   for (const [name, addrs] of Object.entries(os.networkInterfaces())) {
     if (
-      name.toLowerCase() !== ownLower &&
-      !OTHER_TUN_NAMES.has(name.toLowerCase()) &&
-      !/zerotier|vethernet|loopback|vmware|virtualbox|kiri-lan|easytier/i.test(name) &&
+      !isExcludedPhysicalInterfaceName(name, ownLower) &&
       addrs?.some((a) => a.family === 'IPv4' && !a.internal && !a.address.startsWith('169.254.'))
     ) {
+      defaultInterfaceCache.set(ownLower, { name, at: Date.now() });
       return name;
     }
   }
@@ -264,12 +327,20 @@ export function getPhysicalIpv4Address(interfaceName: string): string {
 
 export function getAdapterDnsServers(interfaceName: string): string[] {
   if (!interfaceName || process.platform !== 'win32') return [];
-  const raw = runPowerShellJson<string | string[]>(
-    `@(Get-DnsClientServerAddress -InterfaceAlias '${interfaceName.replace(/'/g, "''")}' -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { @($_.ServerAddresses) } | Where-Object { $_ -and $_ -notmatch '^127\\.' } | Select-Object -Unique) | ConvertTo-Json -Compress`,
-    [],
-  );
-  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
-  return list.map((s) => String(s).trim()).filter(Boolean);
+  try {
+    const out = execFileSync('netsh.exe', ['interface', 'ipv4', 'show', 'dnsservers', `name=${interfaceName}`], {
+      windowsHide: true,
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const ips = out.toString('latin1').match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) ?? [];
+    const unique = Array.from(
+      new Set(ips.filter((ip) => !ip.startsWith('127.') && ip !== '0.0.0.0')),
+    );
+    return unique;
+  } catch {
+    return [];
+  }
 }
 
 export function flushSystemDnsCache(): void {
@@ -305,10 +376,7 @@ export interface StaleWintunResult {
  * makes sing-box wait for its 20s start timeout before giving up. The record
  * is only removed when it is not present (i.e. no live adapter uses it).
  */
-export function removeStaleWintunDevice(tunName: string): StaleWintunResult {
-  if (process.platform !== 'win32' || !String(tunName || '').trim()) {
-    return { state: 'skipped' };
-  }
+function removeStaleWintunDeviceViaPowerShell(tunName: string): StaleWintunResult {
   const instanceId = `SWD\\WINTUN\\{${wintunGuidForDeviceName(tunName)}}`;
   const escaped = instanceId.replace(/'/g, "''");
   const result = runPowerShellJson<{ state?: string; message?: string }>(
@@ -330,6 +398,45 @@ export function removeStaleWintunDevice(tunName: string): StaleWintunResult {
     return { state, message: result.message };
   }
   return { state: 'failed', message: 'Unexpected PnP query result.' };
+}
+
+export function removeStaleWintunDevice(tunName: string): StaleWintunResult {
+  const name = String(tunName || '').trim();
+  if (process.platform !== 'win32' || !name) {
+    return { state: 'skipped' };
+  }
+  const liveAliases = Object.keys(os.networkInterfaces()).map((key) => key.toLowerCase());
+  if (liveAliases.includes(name.toLowerCase())) {
+    return { state: 'present' };
+  }
+  const instanceId = `SWD\\WINTUN\\{${wintunGuidForDeviceName(name)}}`;
+  let listing = '';
+  try {
+    listing = execFileSync('pnputil.exe', ['/enum-devices', '/class', 'Net'], {
+      windowsHide: true,
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).toString('latin1');
+  } catch {
+    return removeStaleWintunDeviceViaPowerShell(name);
+  }
+  if (!listing.toLowerCase().includes(instanceId.toLowerCase())) {
+    return { state: 'absent' };
+  }
+  try {
+    execFileSync('pnputil.exe', ['/remove-device', instanceId], {
+      windowsHide: true,
+      timeout: 8000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { state: 'removed' };
+  } catch (err) {
+    const e = err as { stdout?: unknown; stderr?: unknown; message?: string };
+    const stdout = e.stdout === undefined ? '' : Buffer.from(e.stdout as Buffer).toString('latin1');
+    const stderr = e.stderr === undefined ? '' : Buffer.from(e.stderr as Buffer).toString('latin1');
+    const detail = `${stdout}${stderr}`.trim();
+    return { state: 'failed', message: detail || e.message || 'pnputil remove failed' };
+  }
 }
 
 export function probeTcpPort(host: string, port: number, timeoutMs = 1000): Promise<boolean> {

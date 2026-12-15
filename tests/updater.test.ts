@@ -166,6 +166,47 @@ describe('helper shutdown for update', () => {
     }
   });
 
+  it('skips the duplicate service stop during helper shutdown for update', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-update-helper-skip-'));
+    tempDirs.push(root);
+    const stopMock = vi.fn(async () => ({ ok: true, message: 'stopped' }));
+    let shutdownInfo: HelperShutdownInfo | null = null;
+    const handle = await startHelperServer({
+      root,
+      allowUnprivileged: true,
+      onShutdownComplete: (info) => {
+        shutdownInfo = info;
+      },
+      handlers: {
+        start: async () => ({ ok: true, message: 'ok' }),
+        stop: stopMock,
+        restart: async () => ({ ok: true, message: 'ok' }),
+        enableAutostart: async () => ({ ok: true, message: 'ok' }),
+        disableAutostart: async () => ({ ok: true, message: 'ok' }),
+        saveAndApplyRules: async () => ({ ok: true, message: 'ok' }),
+        setTunEnabled: async () => ({ ok: true, message: 'ok' }),
+        uninstall: async () => ({ ok: true, message: 'ok' }),
+      },
+    });
+    try {
+      const res = await callHelperAction(
+        root,
+        '/action/shutdown',
+        { restartAfterUpdate: true, watchPid: 4321, skipStop: true },
+        5_000,
+      );
+      expect(res.ok).toBe(true);
+      expect(stopMock).not.toHaveBeenCalled();
+      const deadline = Date.now() + 3_000;
+      while (!shutdownInfo && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(shutdownInfo).toEqual({ restartAfterUpdate: true, watchPid: 4321 });
+    } finally {
+      await handle.close();
+    }
+  });
+
   it('builds a hidden two-phase helper respawn script for zero-UAC updates', () => {
     const script = buildHelperRespawnScript('KiriHelper', 'Kiri', 30, 90, {
       watchPid: 12345,

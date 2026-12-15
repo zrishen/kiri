@@ -20,7 +20,7 @@ import {
 } from './easytier';
 import { cleanStaleProbeProcesses, killProcessTree } from './isolated-probes';
 import {
-  detectConflictingTuns,
+  detectConflictingTunsAsync,
   flushSystemDnsCache,
   isPhysicalAdapterUp,
   isProcessElevated,
@@ -185,7 +185,7 @@ export async function runSupervisor(root: string): Promise<void> {
       const lanCfg = normalizeVirtualLanSettings(settings.VirtualLan);
       const hasDomestic = Boolean(settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim());
       const wantLan = lanCfg.enabled && hasDomestic && Boolean(lanCfg.networkSecret) && isProcessElevated();
-      const otherTuns = tunEnabled ? detectConflictingTuns(settings.TunName) : [];
+      const otherTuns = tunEnabled ? await detectConflictingTunsAsync(settings.TunName) : [];
       const physicalUp = tunEnabled
         ? Boolean(settings.PhysicalInterface) && isPhysicalAdapterUp(settings.PhysicalInterface)
         : true;
@@ -521,7 +521,7 @@ export async function runSupervisor(root: string): Promise<void> {
         UpdatedAt: new Date().toISOString(),
       });
 
-      await new Promise((r) => setTimeout(r, 750));
+      await new Promise((r) => setTimeout(r, 300));
     }
   } catch (err) {
     failed = true;
