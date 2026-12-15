@@ -83,9 +83,15 @@ export function protectSecretFile(filePath: string): void {
   try {
     const resolved = path.resolve(filePath);
     const userInfo = os.userInfo();
+    const rawUser = String(process.env.USERNAME || userInfo.username || '').trim();
     const identity = process.env.USERDOMAIN
       ? `${process.env.USERDOMAIN}\\${userInfo.username}`
       : userInfo.username;
+    // Boot-time service runs under SYSTEM; leave inherited user/Administrators ACLs
+    // intact so the interactive user can still read settings and logs afterwards.
+    if (/^(system|nt authority\\system)$/i.test(rawUser) || /^nt authority\\system$/i.test(identity)) {
+      return;
+    }
     execFileSync('icacls.exe', [resolved, '/inheritance:d'], { stdio: 'ignore', windowsHide: true });
     execFileSync('icacls.exe', [resolved, '/grant:r', `${identity}:(F)`], { stdio: 'ignore', windowsHide: true });
     execFileSync('icacls.exe', [resolved, '/remove:g', '*S-1-5-11', '*S-1-5-32-545', '*S-1-1-0'], {

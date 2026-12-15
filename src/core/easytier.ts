@@ -46,6 +46,11 @@ export function normalizeVirtualLanSettings(raw?: Partial<VirtualLanSettings> | 
 const IPV4_OR_CIDR_RE = /^(\d{1,3}\.){3}\d{1,3}(\/([1-9]|[12]\d|3[0-2]))?$/;
 const CIDR_RE = /^(\d{1,3}\.){3}\d{1,3}\/([1-9]|[12]\d|3[0-2])$/;
 
+function getSubnetPrefix(cidr: string): number | null {
+  const match = CIDR_RE.exec(String(cidr || '').trim());
+  return match ? Number(match[2]) : null;
+}
+
 function isValidIpv4Parts(ipWithOptionalMask: string): boolean {
   const ip = ipWithOptionalMask.split('/')[0];
   return ip.split('.').every((part) => {
@@ -64,7 +69,7 @@ export function validateVirtualLanSettings(raw: Partial<VirtualLanSettings>): Vi
   }
   if (cfg.ipv4) {
     if (!IPV4_OR_CIDR_RE.test(cfg.ipv4) || !isValidIpv4Parts(cfg.ipv4)) {
-      throw new Error(`本机虚拟 IP 格式无效：${cfg.ipv4}（示例：10.144.144.2 或 10.144.144.2/24，留空则自动分配）`);
+      throw new Error(`本机虚拟 IP 格式无效：${cfg.ipv4}（示例：10.144.144.2 或 10.144.144.2/24，留空则自动分配并固定）`);
     }
   }
   if (!CIDR_RE.test(cfg.subnetCidr) || !isValidIpv4Parts(cfg.subnetCidr)) {
@@ -114,7 +119,8 @@ export function buildEasyTierConfigToml(lan: VirtualLanSettings): string {
     `hostname = "${tomlEscape(lan.hostname)}"`,
   ];
   if (lan.ipv4) {
-    const ipWithMask = lan.ipv4.includes('/') ? lan.ipv4 : `${lan.ipv4}/24`;
+    const prefix = getSubnetPrefix(lan.subnetCidr) ?? 24;
+    const ipWithMask = lan.ipv4.includes('/') ? lan.ipv4 : `${lan.ipv4}/${prefix}`;
     lines.push(`ipv4 = "${tomlEscape(ipWithMask)}"`);
     lines.push('dhcp = false');
   } else {

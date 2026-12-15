@@ -272,7 +272,6 @@ export function App() {
     Boolean(lanConfig && savedLanConfig && JSON.stringify(lanConfig) !== JSON.stringify(savedLanConfig));
   const lanEnabled = Boolean(snap?.virtualLan?.enabled);
   const sakuraViaDomestic = Boolean(snap?.rules.sakuraViaDomestic);
-  const assignedLanIp = snap?.virtualLan?.running ? snap?.virtualLan?.ipv4 ?? null : null;
 
   const showTransientStatus = useCallback((message: string, isError: boolean) => {
     // 用户已关闭过的同类错误不再被后台轮询反复弹回；有新的用户操作时重置。
@@ -1691,7 +1690,7 @@ export function App() {
                   <div className="settings-cell">
                     <div className="settings-copy">
                       <div className="settings-title">开机自启</div>
-                      <div className="settings-desc">随 Windows 登录启动</div>
+                      <div className="settings-desc">开机后台运行，登录后打开控制台</div>
                     </div>
                     <button
                       type="button"
@@ -2646,14 +2645,12 @@ export function App() {
                         className="input"
                         value={lanConfig.ipv4}
                         onChange={(e) => setLanConfig({ ...lanConfig, ipv4: e.target.value })}
-                        placeholder="留空自动分配"
+                        placeholder="留空自动固定分配"
                         spellCheck={false}
                       />
-                      {!lanConfig.ipv4 && assignedLanIp && (
-                        <div className="card-hint" style={{ marginTop: 4 }}>
-                          当前自动分配 {assignedLanIp}
-                        </div>
-                      )}
+                      <div className="card-hint" style={{ marginTop: 4 }}>
+                        留空会自动分配并固定，重启后保持不变（也可手动填写）
+                      </div>
                     </div>
                   </div>
 

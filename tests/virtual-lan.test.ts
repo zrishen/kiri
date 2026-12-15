@@ -10,7 +10,7 @@ import {
   parseEasyTierPeersJson,
   validateVirtualLanSettings,
 } from '../src/core/easytier';
-import { DEFAULT_SETTINGS } from '../src/core/settings';
+import { DEFAULT_SETTINGS, loadSettings, updateLocalSettings } from '../src/core/settings';
 
 const tempDirs: string[] = [];
 
@@ -109,6 +109,46 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
     const args = getEasyTierSpawnArgs('C:\\kiri\\state\\easytier.toml', 15888);
     expect(args).toContain('--stun-servers');
     expect(args).toContain('--stun-servers-v6');
+  });
+
+  it('builds a static IPv4 config once a pinned address is present', () => {
+    const explicit = validateVirtualLanSettings({
+      enabled: true,
+      networkSecret: 'secret-123',
+      hostname: 'my-pc',
+      ipv4: '10.144.144.9',
+      subnetCidr: '10.144.144.0/24',
+    });
+    expect(explicit.ipv4).toBe('10.144.144.9');
+    const toml = buildEasyTierConfigToml(explicit);
+    expect(toml).toContain('ipv4 = "10.144.144.9/24"');
+    expect(toml).toContain('dhcp = false');
+    expect(toml).not.toContain('dhcp = true');
+
+    const subnet16 = normalizeVirtualLanSettings({
+      hostname: 'my-pc',
+      ipv4: '10.20.3.4',
+      subnetCidr: '10.20.0.0/16',
+    });
+    expect(buildEasyTierConfigToml(subnet16)).toContain('ipv4 = "10.20.3.4/16"');
+  });
+
+  it('persists a pinned virtual IP into local settings without losing the network secret', () => {
+    const root = createTestRoot(true);
+    const settings = loadSettings(root, false);
+    const pinned = validateVirtualLanSettings({
+      ...settings.VirtualLan,
+      ipv4: '10.144.144.2',
+    });
+    updateLocalSettings(root, { VirtualLan: pinned });
+
+    const reloaded = loadSettings(root, false);
+    expect(reloaded.VirtualLan?.ipv4).toBe('10.144.144.2');
+    expect(reloaded.VirtualLan?.networkSecret).toBe('super-secret-key-123');
+    expect(reloaded.VirtualLan?.enabled).toBe(true);
+    expect(buildEasyTierConfigToml(normalizeVirtualLanSettings(reloaded.VirtualLan))).toContain(
+      'ipv4 = "10.144.144.2/24"',
+    );
   });
 
   it('rejects weak secrets when enabled and parses peers JSON', () => {

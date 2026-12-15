@@ -13,7 +13,9 @@ import { HealthRecordForRefresh, reloadDecision } from './core-refresh';
 import {
   getEasyTierSpawnArgs,
   normalizeVirtualLanSettings,
+  queryEasyTierPeers,
   resolveEasyTierCoreBinary,
+  validateVirtualLanSettings,
   writeEasyTierConfig,
 } from './easytier';
 import { cleanStaleProbeProcesses, killProcessTree } from './isolated-probes';
@@ -25,7 +27,7 @@ import {
   probeTcpPort,
   removeStaleWintunDevice,
 } from './network';
-import { ensureRootInitialized, loadSettings, resolveDataRoot, resolveSingBoxBinary } from './settings';
+import { ensureRootInitialized, loadSettings, resolveDataRoot, resolveSingBoxBinary, updateLocalSettings } from './settings';
 import { restoreManualNodeSelection } from './selection-restore';
 import { updateSubscription } from './subscription';
 import { disableWindowsSystemProxy } from './system-proxy';
@@ -106,6 +108,9 @@ export async function runSupervisor(root: string): Promise<void> {
   let coreRetryAt = 0;
   let gatewayRetryAt = 0;
   let lanRetryAt = 0;
+  let lanPinAttempts = 0;
+  let lanPinNextAt = 0;
+  let lanPinned = false;
   let lastLanError: string | null = null;
   let lastGatewayPid = 0;
   let pendingCoreRefresh = false;
@@ -369,6 +374,9 @@ export async function runSupervisor(root: string): Promise<void> {
             lanProc.stdout?.on('data', pipeEtLog);
             lanProc.stderr?.on('data', pipeEtLog);
             lastLanError = null;
+            lanPinAttempts = 0;
+            lanPinNextAt = Date.now() + 2500;
+            lanPinned = false;
             log(`EasyTier started (PID ${lanProc.pid}) via Reality relay 127.0.0.1:${lanCfg.relayPort}.`);
           }
         } catch (err) {
@@ -377,6 +385,33 @@ export async function runSupervisor(root: string): Promise<void> {
           log(`EasyTier start postponed: ${msg}`);
           lanProc = stopChild(lanProc);
           lanRetryAt = Date.now() + 8000;
+        }
+      }
+
+      // Pin the first DHCP-assigned virtual LAN address into local settings so
+      // subsequent EasyTier restarts keep the same fixed IP instead of re-leasing.
+      if (
+        wantLan &&
+        lanProc &&
+        lanProc.exitCode === null &&
+        !lanCfg.ipv4 &&
+        !lanPinned &&
+        lanPinAttempts < 60 &&
+        Date.now() >= lanPinNextAt
+      ) {
+        lanPinAttempts += 1;
+        lanPinNextAt = Date.now() + 3000;
+        const queried = await queryEasyTierPeers(root, lanCfg.rpcPort, 1500);
+        if (queried.ok && queried.ipv4) {
+          try {
+            const pinnedLan = validateVirtualLanSettings({ ...lanCfg, ipv4: queried.ipv4 });
+            updateLocalSettings(root, { VirtualLan: pinnedLan });
+            writeEasyTierConfig(root, pinnedLan);
+            lanPinned = true;
+            log(`Pinned Virtual LAN IP ${pinnedLan.ipv4} (saved to settings.local.json).`);
+          } catch (err) {
+            log(`Failed to pin Virtual LAN IP: ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
       }
 

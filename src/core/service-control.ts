@@ -59,6 +59,7 @@ import {
 } from '../shared/types';
 
 export const AUTOSTART_TASK_NAME = 'KiriService';
+export const BACKGROUND_TASK_NAME = 'KiriBackground';
 
 export function isPidAlive(pid: number | undefined): boolean {
   if (!pid || pid <= 0) return false;
@@ -909,6 +910,9 @@ export async function runKiriHelperDaemon(
   };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
+  if (!options.allowUnprivileged) {
+    void syncAutostartTasksOnHelperStart(path.resolve(root));
+  }
   return handle;
 }
 
@@ -1329,18 +1333,74 @@ export function buildAutostartTaskScript(
   `;
 }
 
+export function buildBackgroundTaskScript(
+  root: string,
+  spec: SupervisorLaunchSpec = getSupervisorLaunchSpec(root),
+  taskName: string = BACKGROUND_TASK_NAME,
+): string {
+  const quotePs = (value: string) => `'${value.replace(/'/g, "''")}'`;
+  const envLines: string[] = [];
+  if (spec.env?.ELECTRON_RUN_AS_NODE) {
+    envLines.push(`$env:ELECTRON_RUN_AS_NODE = ${quotePs(spec.env.ELECTRON_RUN_AS_NODE)}`);
+  }
+  const argumentString = spec.args.map((arg) => `"${arg.replace(/"/g, '\\"')}"`).join(' ');
+  const launchLine = [
+    `$child = Start-Process -FilePath ${quotePs(spec.executable)} -ArgumentList ${quotePs(argumentString)} -WorkingDirectory ${quotePs(root)} -WindowStyle Hidden -PassThru -Wait`,
+    'exit $child.ExitCode',
+  ].join('\n');
+  const inner = [
+    "$ErrorActionPreference = 'Stop'",
+    ...envLines,
+    launchLine,
+  ].join('\n');
+  const encoded = Buffer.from(inner, 'utf16le').toString('base64');
+  const safeRoot = root.replace(/'/g, "''");
+  const safeTask = taskName.replace(/'/g, "''");
+  return `
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    $psExe = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+    $action = New-ScheduledTaskAction -Execute $psExe -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand ${encoded}' -WorkingDirectory '${safeRoot}'
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName '${safeTask}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+  `;
+}
+
+async function syncAutostartTasksOnHelperStart(root: string): Promise<void> {
+  if (process.platform !== 'win32' || !isProcessElevated()) return;
+  try {
+    const info = await getAutostartInfoAsync();
+    if (!info.installed || !info.enabled) return;
+    const script = `${buildAutostartTaskScript(root)}\n${buildBackgroundTaskScript(root)}`;
+    const res = await runPowerShellScript(script, 30_000);
+    appendRotatingLog(
+      path.join(root, 'logs', 'helper.log'),
+      res.ok
+        ? 'Autostart tasks synced (console + boot background).'
+        : `Autostart tasks sync failed: ${res.error ?? 'unknown error'}`,
+    );
+  } catch (err) {
+    appendRotatingLog(
+      path.join(root, 'logs', 'helper.log'),
+      `Autostart tasks sync failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 export async function enableKiriAutostart(root: string): Promise<ActionResponse> {
   const priv = await ensurePrivilegedOrHelper(root);
   if (!priv.ok) return priv;
   if (priv.viaHelper) {
     return callHelperAction(root, '/action/autostart/enable');
   }
-  const script = buildAutostartTaskScript(root);
-  const res = await runPowerShellScript(script, 15_000);
+  const script = `${buildAutostartTaskScript(root)}\n${buildBackgroundTaskScript(root)}`;
+  const res = await runPowerShellScript(script, 20_000);
   if (!res.ok) {
     return { ok: false, message: `注册开机自启失败：${res.error ?? '未知错误'}` };
   }
-  return { ok: true, message: '开机自启已启用。' };
+  return { ok: true, message: '开机自启已启用（后台服务随系统启动，登录后打开控制台）。' };
 }
 
 export async function disableKiriAutostart(root: string): Promise<ActionResponse> {
@@ -1352,6 +1412,9 @@ export async function disableKiriAutostart(root: string): Promise<ActionResponse
   const script = `
       if (Get-ScheduledTask -TaskName '${AUTOSTART_TASK_NAME}' -ErrorAction SilentlyContinue) {
         Disable-ScheduledTask -TaskName '${AUTOSTART_TASK_NAME}' -ErrorAction SilentlyContinue | Out-Null
+      }
+      if (Get-ScheduledTask -TaskName '${BACKGROUND_TASK_NAME}' -ErrorAction SilentlyContinue) {
+        Disable-ScheduledTask -TaskName '${BACKGROUND_TASK_NAME}' -ErrorAction SilentlyContinue | Out-Null
       }
     `;
   const res = await runPowerShellScript(script, 10_000);

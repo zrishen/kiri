@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { writeJsonAtomic } from '../src/core/atomic-fs';
 import {
   buildAutostartTaskScript,
+  buildBackgroundTaskScript,
   collectDashboardSnapshot,
   getGuiLaunchSpec,
   getSupervisorLaunchSpec,
@@ -76,6 +77,44 @@ describe('service-control', () => {
     );
     expect(script).not.toContain('--supervisor');
     expect(script).not.toContain('ELECTRON_RUN_AS_NODE');
+  });
+
+  it('registers a boot-time SYSTEM background supervisor task without UAC', () => {
+    const spec = getSupervisorLaunchSpec(
+      'D:\\code\\kiri',
+      {},
+      'D:\\Apps\\Kiri\\Kiri.exe',
+      'D:\\Apps\\Kiri\\resources\\app.asar\\dist\\core\\supervisor.js',
+    );
+    const script = buildBackgroundTaskScript('D:\\code\\kiri', spec);
+    expect(script).toContain("Register-ScheduledTask -TaskName 'KiriBackground'");
+    expect(script).toContain('New-ScheduledTaskTrigger -AtStartup');
+    expect(script).toContain(
+      "-UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest",
+    );
+    const encoded = /-EncodedCommand ([A-Za-z0-9+/=]+)/.exec(script)?.[1];
+    expect(encoded).toBeTruthy();
+    const inner = Buffer.from(encoded!, 'base64').toString('utf16le');
+    expect(inner).toContain("$env:ELECTRON_RUN_AS_NODE = '1'");
+    expect(inner).toContain("Start-Process -FilePath 'D:\\Apps\\Kiri\\Kiri.exe'");
+    expect(inner).toContain(
+      "-ArgumentList '\"D:\\Apps\\Kiri\\resources\\app.asar\\dist\\core\\supervisor.js\" \"--root\" \"D:\\code\\kiri\"'",
+    );
+    expect(inner).toContain('-WorkingDirectory \'D:\\code\\kiri\' -WindowStyle Hidden -PassThru -Wait');
+    expect(inner).not.toContain('--supervisor');
+
+    const portableSpec = getSupervisorLaunchSpec(
+      'D:\\code\\kiri',
+      { PORTABLE_EXECUTABLE_FILE: 'D:\\Portable\\Kiri.exe' },
+      'C:\\Temp\\random\\Kiri.exe',
+      'C:\\Temp\\random\\resources\\app.asar\\dist\\core\\supervisor.js',
+    );
+    const portableScript = buildBackgroundTaskScript('D:\\code\\kiri', portableSpec);
+    const portableEncoded = /-EncodedCommand ([A-Za-z0-9+/=]+)/.exec(portableScript)?.[1];
+    const portableInner = Buffer.from(portableEncoded!, 'base64').toString('utf16le');
+    expect(portableInner).toContain("Start-Process -FilePath 'D:\\Portable\\Kiri.exe'");
+    expect(portableInner).toContain("-ArgumentList '\"--supervisor\" \"--root\" \"D:\\code\\kiri\"'");
+    expect(portableInner).not.toContain('ELECTRON_RUN_AS_NODE');
   });
 
   it('validates and saves routing rules into settings.local.json', () => {
