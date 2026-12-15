@@ -181,18 +181,21 @@ export interface ResolveDataRootOptions {
 }
 
 export function resolveDataRoot(explicitRoot?: string | null, options: ResolveDataRootOptions = {}): string {
-  if (explicitRoot && explicitRoot.trim()) {
-    const resolved = path.resolve(explicitRoot.trim());
-    ensureRootInitialized(resolved);
-    return resolved;
-  }
-
   const env = options.env ?? process.env;
   const resourcesPath =
     options.resourcesPath ?? ((process as NodeJS.Process & { resourcesPath?: string }).resourcesPath || '');
   const execPath = options.execPath ?? process.execPath;
   const cwd = options.cwd ?? process.cwd();
   const localAppData = env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+
+  if (explicitRoot && explicitRoot.trim()) {
+    const resolved = path.resolve(explicitRoot.trim());
+    // Ignore stale --root pointing at Electron's bundled resources/ dir (e.g. legacy v1.0.0 KiriService autostart task)
+    if (!isBundledResourcesDir(resolved, resourcesPath)) {
+      ensureRootInitialized(resolved);
+      return resolved;
+    }
+  }
 
   // Installed NSIS desktop app: always store user config/state/logs in dedicated user AppData workspace,
   // completely decoupled from both the install directory (which updates overwrite) and any dev checkout.

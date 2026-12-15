@@ -104,7 +104,7 @@ describe('service-control', () => {
         true,
       );
       expect(viaWithoutDomestic.ok).toBe(false);
-      expect(viaWithoutDomestic.message).toContain('国内中转');
+      expect(viaWithoutDomestic.message).toContain('国内代理');
 
       const domestic = {
         type: 'vless',

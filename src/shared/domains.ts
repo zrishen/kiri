@@ -106,12 +106,12 @@ export function parseDomesticUpstreamJson(rawText: string): {
   } catch (err) {
     return {
       ok: false,
-      error: `国内中转 JSON 格式错误：${err instanceof Error ? err.message : String(err)}`,
+      error: `国内代理 JSON 格式错误：${err instanceof Error ? err.message : String(err)}`,
     };
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { ok: false, error: '国内中转配置必须是 JSON 对象。' };
+    return { ok: false, error: '国内代理配置必须是 JSON 对象。' };
   }
 
   let obj = parsed as Record<string, unknown>;
@@ -130,11 +130,128 @@ export function parseDomesticUpstreamJson(rawText: string): {
 
   const typeVal = String(obj.type || '').trim();
   if (!typeVal) {
-    return { ok: false, error: '国内中转配置缺少必填字段 "type"（例如 vless / trojan / shadowsocks）。' };
+    return { ok: false, error: '国内代理配置缺少必填字段 "type"（例如 vless / trojan / shadowsocks）。' };
   }
   if (typeVal === 'selector' || typeVal === 'urltest') {
     return { ok: false, error: 'DomesticUpstream 必须是单条出站对象，不能为 selector 或 urltest。' };
   }
 
   return { ok: true, value: obj };
+}
+
+export interface RuleBundleData {
+  direct: string[];
+  domestic: string[];
+  foreign: string[];
+}
+
+export function serializeRuleBundle(bundle: RuleBundleData): string {
+  return `${JSON.stringify(
+    {
+      direct: bundle.direct,
+      domestic: bundle.domestic,
+      foreign: bundle.foreign,
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+export function parseRuleBundleImport(rawText: string): {
+  ok: boolean;
+  bundle?: RuleBundleData;
+  error?: string;
+} {
+  const trimmed = String(rawText ?? '').replace(/^\uFEFF/, '').trim();
+  if (!trimmed) {
+    return { ok: true, bundle: { direct: [], domestic: [], foreign: [] } };
+  }
+
+  // Format 1: JSON object { direct, domestic, foreign }
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, error: '导入 JSON 必须是包含 direct / domestic / foreign 的对象。' };
+      }
+      const readList = (key: string, altKey: string, label: string): string[] => {
+        const raw = parsed[key] ?? parsed[altKey];
+        if (raw === undefined || raw === null) return [];
+        if (typeof raw === 'string') {
+          const res = parseDomainLines(raw, label);
+          if (!res.ok) throw new Error(res.error);
+          return res.domains;
+        }
+        if (Array.isArray(raw)) {
+          return validateDomainList(raw, label);
+        }
+        throw new Error(`${label}格式不正确。`);
+      };
+      return {
+        ok: true,
+        bundle: {
+          direct: readList('direct', 'DirectDomains', '直连'),
+          domestic: readList('domestic', 'DomesticDomains', '国内代理'),
+          foreign: readList('foreign', 'ForeignDomains', '海外代理'),
+        },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `导入文件解析失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  // Format 2: Sectioned text ([direct] / [domestic] / [foreign] or Chinese headings)
+  const lines = trimmed.split(/\r?\n/);
+  const hasSectionHeader = lines.some((line) => /^\s*\[[^\]]+\]\s*$/.test(line));
+  if (hasSectionHeader) {
+    const buckets: Record<keyof RuleBundleData, string[]> = {
+      direct: [],
+      domestic: [],
+      foreign: [],
+    };
+    const seen: Record<keyof RuleBundleData, Set<string>> = {
+      direct: new Set(),
+      domestic: new Set(),
+      foreign: new Set(),
+    };
+    let current: keyof RuleBundleData | null = null;
+    for (let i = 0; i < lines.length; i += 1) {
+      const raw = lines[i].trim();
+      if (!raw || raw.startsWith('#')) continue;
+      const sectionMatch = raw.match(/^\[([^\]]+)\]$/);
+      if (sectionMatch) {
+        const key = sectionMatch[1].trim().toLowerCase();
+        if (key === 'direct' || key === '直连') current = 'direct';
+        else if (key === 'domestic' || key === '国内' || key === '国内代理' || key === '国内中转') current = 'domestic';
+        else if (key === 'foreign' || key === '海外' || key === '海外代理' || key === '国外代理' || key === '海外中转') current = 'foreign';
+        else return { ok: false, error: `第 ${i + 1} 行未知分组：${raw}` };
+        continue;
+      }
+      if (!current) {
+        return { ok: false, error: `第 ${i + 1} 行缺少分组标题（[direct] / [domestic] / [foreign]）。` };
+      }
+      const normalized = normalizeSingleDomain(raw);
+      if (!normalized) {
+        return { ok: false, error: `第 ${i + 1} 行不是有效域名：${raw}` };
+      }
+      if (!seen[current].has(normalized)) {
+        seen[current].add(normalized);
+        buckets[current].push(normalized);
+      }
+    }
+    return { ok: true, bundle: buckets };
+  }
+
+  // Format 3: Plain domain list -> import into foreign list
+  const plain = parseDomainLines(trimmed, '导入名单');
+  if (!plain.ok) {
+    return { ok: false, error: plain.error };
+  }
+  return {
+    ok: true,
+    bundle: { direct: [], domestic: [], foreign: plain.domains },
+  };
 }

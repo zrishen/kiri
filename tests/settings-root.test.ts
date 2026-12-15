@@ -70,6 +70,15 @@ describe('resolveDataRoot isolation for NSIS installed app', () => {
     expect(
       JSON.parse(fs.readFileSync(path.join(expectedWorkspace, 'config', 'settings.local.json'), 'utf-8')),
     ).toEqual({ DefaultRoute: 'foreign' });
+
+    // Even if a legacy v1.0.0 autostart task passes --root <install>/resources, ignore it and use workspace
+    const resolvedFromLegacyFlag = resolveDataRoot(resourcesDir, {
+      env: { LOCALAPPDATA: fakeLocalAppData },
+      resourcesPath: resourcesDir,
+      execPath: exePath,
+      cwd: installDir,
+    });
+    expect(resolvedFromLegacyFlag).toBe(expectedWorkspace);
   });
 
   it('keeps portable and dev builds out of NSIS-only mode', () => {

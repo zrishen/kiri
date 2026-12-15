@@ -1033,8 +1033,8 @@ export async function restartGatewayWorkerOnly(root: string): Promise<ActionResp
 const PROXY_MODE_LABELS: Record<ProxyMode, string> = {
   Rule: '规则分流',
   Direct: '全部直连',
-  Domestic: '国内中转',
-  Foreign: '海外中转',
+  Domestic: '国内代理',
+  Foreign: '海外代理',
 };
 
 export async function setKiriProxyMode(root: string, mode: ProxyMode): Promise<ActionResponse> {
@@ -1045,7 +1045,7 @@ export async function setKiriProxyMode(root: string, mode: ProxyMode): Promise<A
   const domesticDomainsList = Array.isArray(settings.DomesticDomains) ? settings.DomesticDomains : [];
   const effectiveDefaultRoute = normalizeDefaultRoute(settings.DefaultRoute, domesticConfigured);
   if (mode === 'Domestic' && !domesticConfigured) {
-    return { ok: false, message: '请先在线路配置中填写国内中转。' };
+    return { ok: false, message: '请先在线路配置中填写国内代理。' };
   }
 
   writeTextAtomic(path.join(root, 'state', 'proxy-mode.txt'), `${mode}\n`);
@@ -1371,7 +1371,7 @@ export function saveKiriRules(
     };
     let cleanDomesticCount = 0;
     if (domesticDomains !== undefined) {
-      const cleanDomestic = validateDomainList(domesticDomains, '国内中转域名');
+      const cleanDomestic = validateDomainList(domesticDomains, '国内代理域名');
       patch.DomesticDomains = cleanDomestic;
       cleanDomesticCount = cleanDomestic.length;
     }
@@ -1388,24 +1388,24 @@ export function saveKiriRules(
     }
     if (domesticUpstream !== undefined) {
       if (typeof domesticUpstream !== 'object' || domesticUpstream === null || Array.isArray(domesticUpstream)) {
-        throw new Error('国内中转配置格式无效。');
+        throw new Error('国内代理配置格式无效。');
       }
       const typeVal = String(domesticUpstream.type || '').trim();
       if (typeVal === 'selector' || typeVal === 'urltest') {
-        throw new Error('国内中转只支持单条服务器配置。');
+        throw new Error('国内代理只支持单条服务器配置。');
       }
       patch.DomesticUpstream = domesticUpstream;
     }
     if (sakuraViaDomestic !== undefined) {
       if (typeof sakuraViaDomestic !== 'boolean') {
-        throw new Error('节点经国内中转拨号开关状态无效。');
+        throw new Error('节点经国内代理拨号开关状态无效。');
       }
       if (sakuraViaDomestic) {
         const current = loadSettings(root, false);
         const effectiveDomestic =
           domesticUpstream !== undefined ? domesticUpstream : current.DomesticUpstream;
         if (!effectiveDomestic || !String(effectiveDomestic.type || '').trim()) {
-          throw new Error('请先配置国内中转，再开启「节点经国内中转拨号」。');
+          throw new Error('请先配置国内代理，再开启「节点经国内代理拨号」。');
         }
       }
       patch.SakuraViaDomestic = sakuraViaDomestic;
@@ -1482,7 +1482,7 @@ export async function saveAndApplyVirtualLan(
   const settings = loadSettings(root, false);
   const hasDomestic = Boolean(settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim());
   if (clean.enabled && !hasDomestic) {
-    return { ok: false, message: '请先配置「国内中转」（Reality 通道），虚拟局域网依赖它进行纯中转。' };
+    return { ok: false, message: '请先配置「国内代理」（Reality 通道），虚拟局域网依赖它进行纯中转。' };
   }
   if (clean.enabled && !fs.existsSync(resolveEasyTierCoreBinary(root))) {
     return { ok: false, message: '未找到内置 easytier-core.exe，请先执行 npm run install:core。' };
@@ -1552,14 +1552,14 @@ export async function testDomesticUpstreamConnectivity(
   outbound: Record<string, unknown>,
 ): Promise<ActionResponse> {
   if (!outbound || typeof outbound !== 'object' || Array.isArray(outbound)) {
-    return { ok: false, message: '国内中转配置必须是 JSON 对象。' };
+    return { ok: false, message: '国内代理配置必须是 JSON 对象。' };
   }
   const typeVal = String(outbound.type || '').trim();
   if (!typeVal) {
-    return { ok: false, message: '请先填写国内中转配置后再测试。' };
+    return { ok: false, message: '请先填写国内代理配置后再测试。' };
   }
   if (typeVal === 'selector' || typeVal === 'urltest') {
-    return { ok: false, message: '国内中转只支持单条服务器配置。' };
+    return { ok: false, message: '国内代理只支持单条服务器配置。' };
   }
 
   const singBox = resolveSingBoxBinary(root);
@@ -1593,7 +1593,7 @@ export async function testDomesticUpstreamConnectivity(
         timeout: 8000,
       });
     } catch {
-      return { ok: false, message: '国内中转配置校验未通过，请检查填写内容。' };
+      return { ok: false, message: '国内代理配置校验未通过，请检查填写内容。' };
     }
 
     // 2. End-to-end proxy handshake probe over isolated local mixed port
@@ -1612,7 +1612,7 @@ export async function testDomesticUpstreamConnectivity(
       await new Promise((r) => setTimeout(r, 100));
     }
     if (!listening) {
-      return { ok: false, message: '国内中转测试启动失败，请稍后重试。' };
+      return { ok: false, message: '国内代理测试启动失败，请稍后重试。' };
     }
 
     const started = Date.now();
@@ -1632,7 +1632,7 @@ export async function testDomesticUpstreamConnectivity(
           resolve(res.statusCode ?? 0);
         },
       );
-      req.on('timeout', () => req.destroy(new Error('连接国内中转超时（8 秒）')));
+      req.on('timeout', () => req.destroy(new Error('连接国内代理超时（8 秒）')));
       req.on('error', reject);
       req.end();
     });
@@ -1641,20 +1641,20 @@ export async function testDomesticUpstreamConnectivity(
     if (statusCode >= 200 && statusCode < 500) {
       return {
         ok: true,
-        message: `国内中转连通正常，耗时 ${elapsedMs} ms。`,
+        message: `国内代理连通正常，耗时 ${elapsedMs} ms。`,
       };
     }
     return {
       ok: false,
-      message: '国内中转返回异常响应，请检查服务端配置。',
+      message: '国内代理返回异常响应，请检查服务端配置。',
     };
   } catch (err) {
     return {
       ok: false,
       message:
         err instanceof Error && err.message.includes('超时')
-          ? '国内中转连接超时，请检查服务器、端口和凭据。'
-          : '国内中转连通测试失败，请检查服务器、端口和凭据。',
+          ? '国内代理连接超时，请检查服务器、端口和凭据。'
+          : '国内代理连通测试失败，请检查服务器、端口和凭据。',
     };
   } finally {
     if (child && child.exitCode === null) {

@@ -5,6 +5,8 @@ import {
   normalizeSingleDomain,
   parseDomesticUpstreamJson,
   parseDomainLines,
+  parseRuleBundleImport,
+  serializeRuleBundle,
 } from '../shared/domains';
 import {
   buildDomesticOutbound,
@@ -78,9 +80,9 @@ function formatTestTimestamp(value: string): string {
 function formatDefaultRoute(route: DefaultRoute | string | undefined): string {
   switch (String(route || '').toLowerCase()) {
     case 'domestic':
-      return '国内中转';
+      return '国内代理';
     case 'foreign':
-      return '海外中转';
+      return '海外代理';
     case 'geoip':
       return 'GeoIP';
     default:
@@ -95,10 +97,10 @@ function formatProxyMode(mode: string): string {
     case 'direct':
       return '全部直连';
     case 'domestic':
-      return '国内中转';
+      return '国内代理';
     case 'foreign':
     case 'global':
-      return '海外中转';
+      return '海外代理';
     case '':
       return '规则分流';
     default:
@@ -237,6 +239,8 @@ export function App() {
   const [savedForeignText, setSavedForeignText] = useState('');
   const [savedDefaultRoute, setSavedDefaultRoute] = useState<DefaultRoute>('direct');
   const [ruleErrors, setRuleErrors] = useState<RuleErrors>({});
+  const [ruleSearchQuery, setRuleSearchQuery] = useState('');
+  const ruleFileInputRef = useRef<HTMLInputElement | null>(null);
   const editorsInitializedRef = useRef(false);
 
   // 关于信息与软件更新
@@ -755,9 +759,9 @@ export function App() {
   };
 
   const persistRules = useCallback(async () => {
-    const directRes = parseDomainLines(directText, '直连白名单');
-    const domesticRes = parseDomainLines(domesticDomainsText, '国内中转白名单');
-    const foreignRes = parseDomainLines(foreignText, '海外中转白名单');
+    const directRes = parseDomainLines(directText, '直连');
+    const domesticRes = parseDomainLines(domesticDomainsText, '国内代理');
+    const foreignRes = parseDomainLines(foreignText, '海外代理');
     const nextErrors: RuleErrors = {};
     if (!directRes.ok) nextErrors.direct = toRuleError(directRes.error);
     if (!domesticRes.ok) nextErrors.domestic = toRuleError(domesticRes.error);
@@ -835,7 +839,7 @@ export function App() {
     if (next === 'form') {
       const parsed = parseDomesticUpstreamJson(domesticText);
       if (!parsed.ok) {
-        setDomesticJsonError(parsed.error || '国内中转 JSON 格式无效');
+        setDomesticJsonError(parsed.error || '国内代理 JSON 格式无效');
         return;
       }
       const formRes = parseDomesticForm(parsed.value ?? {});
@@ -860,7 +864,7 @@ export function App() {
     }
     const parsed = parseDomesticUpstreamJson(domesticText);
     if (!parsed.ok) {
-      setDomesticJsonError(parsed.error || '国内中转 JSON 格式无效');
+      setDomesticJsonError(parsed.error || '国内代理 JSON 格式无效');
       return { ok: false, value: {} };
     }
     setDomesticJsonError(null);
@@ -878,7 +882,7 @@ export function App() {
     const prettyText = Object.keys(cleanObj).length > 0 ? JSON.stringify(cleanObj, null, 2) : '';
 
     const execute = () => {
-      void runAction('应用国内中转', () =>
+      void runAction('应用国内代理', () =>
         window.kiri.saveAndApplyRules(
           currentDirect,
           currentForeign,
@@ -901,12 +905,12 @@ export function App() {
   const handleToggleSakuraViaDomestic = () => {
     if (!canOperate) return;
     if (!snap?.mode.domesticConfigured) {
-      showTransientStatus('请先配置国内中转，再开启「节点经国内中转拨号」。', true);
+      showTransientStatus('请先配置国内代理，再开启「节点经国内代理拨号」。', true);
       return;
     }
     const next = !sakuraViaDomestic;
     const execute = () => {
-      void runAction(next ? '开启节点经国内中转拨号' : '关闭节点经国内中转拨号', () =>
+      void runAction(next ? '开启节点经国内代理拨号' : '关闭节点经国内代理拨号', () =>
         window.kiri.saveAndApplyRules(
           snap?.rules.directDomains ?? [],
           snap?.rules.foreignDomains ?? [],
@@ -929,7 +933,7 @@ export function App() {
     const collected = collectDomesticOutbound();
     if (!collected.ok) return;
     if (Object.keys(collected.value).length === 0) {
-      setDomesticTest({ status: 'error', message: '请先填写国内中转配置后再测试。' });
+      setDomesticTest({ status: 'error', message: '请先填写国内代理配置后再测试。' });
       return;
     }
     setDomesticTest({ status: 'testing', message: '正在测试连通性…' });
@@ -947,7 +951,7 @@ export function App() {
   const handleTestLan = async () => {
     const domestic = snap?.rules.domesticUpstream;
     if (!domestic || !String((domestic as Record<string, unknown>).type || '').trim()) {
-      setLanTest({ status: 'error', message: '虚拟局域网依赖底层中转，请先在线路配置中填写。' });
+      setLanTest({ status: 'error', message: '虚拟局域网依赖国内代理，请先在线路配置中填写。' });
       return;
     }
     setLanTest({ status: 'testing', message: '正在测试虚拟局域网…' });
@@ -996,7 +1000,7 @@ export function App() {
   const handleFormatDomestic = () => {
     const domRes = parseDomesticUpstreamJson(domesticText);
     if (!domRes.ok) {
-      setDomesticJsonError(domRes.error || '国内中转 JSON 格式无效');
+      setDomesticJsonError(domRes.error || '国内代理 JSON 格式无效');
       return;
     }
     const obj = domRes.value ?? {};
@@ -1020,6 +1024,94 @@ export function App() {
       });
   };
 
+  const handleImportAllRules = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      const parsed = parseRuleBundleImport(await file.text());
+      if (!parsed.ok || !parsed.bundle) {
+        showTransientStatus(parsed.error || '导入文件格式不正确。', true);
+        return;
+      }
+      const mergeInto = (currentText: string, incoming: string[]) => {
+        if (incoming.length === 0) return { next: currentText, added: 0 };
+        const existing = new Set(
+          currentText
+            .split(/\r?\n/)
+            .map((line) => normalizeSingleDomain(line))
+            .filter((domain): domain is string => Boolean(domain)),
+        );
+        const additions = incoming.filter((domain) => !existing.has(domain));
+        if (additions.length === 0) return { next: currentText, added: 0 };
+        const base = currentText.trimEnd();
+        return {
+          next: base ? `${base}\n${additions.join('\n')}` : additions.join('\n'),
+          added: additions.length,
+        };
+      };
+
+      const dRes = mergeInto(directText, parsed.bundle.direct);
+      const mRes = mergeInto(domesticDomainsText, parsed.bundle.domestic);
+      const fRes = mergeInto(foreignText, parsed.bundle.foreign);
+      if (dRes.added > 0) {
+        setDirectText(dRes.next);
+        clearRuleError('direct');
+      }
+      if (mRes.added > 0) {
+        setDomesticDomainsText(mRes.next);
+        clearRuleError('domestic');
+      }
+      if (fRes.added > 0) {
+        setForeignText(fRes.next);
+        clearRuleError('foreign');
+      }
+      const totalAdded = dRes.added + mRes.added + fRes.added;
+      showTransientStatus(
+        totalAdded > 0
+          ? `已导入新增 ${totalAdded} 条（直连 +${dRes.added}、国内代理 +${mRes.added}、海外代理 +${fRes.added}）。`
+          : '导入的域名均已存在。',
+        false,
+      );
+    } catch (err) {
+      showTransientStatus(`读取文件失败：${err instanceof Error ? err.message : String(err)}`, true);
+    }
+  };
+
+  const handleExportAllRules = () => {
+    const directParsed = parseDomainLines(savedDirectText, '直连');
+    if (!directParsed.ok) {
+      showTransientStatus(`无法导出：${directParsed.error}`, true);
+      return;
+    }
+    const domesticParsed = parseDomainLines(savedDomesticDomainsText, '国内代理');
+    if (!domesticParsed.ok) {
+      showTransientStatus(`无法导出：${domesticParsed.error}`, true);
+      return;
+    }
+    const foreignParsed = parseDomainLines(savedForeignText, '海外代理');
+    if (!foreignParsed.ok) {
+      showTransientStatus(`无法导出：${foreignParsed.error}`, true);
+      return;
+    }
+    const content = serializeRuleBundle({
+      direct: directParsed.domains,
+      domestic: domesticParsed.domains,
+      foreign: foreignParsed.domains,
+    });
+    const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'kiri-rules.json';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const total = directParsed.domains.length + domesticParsed.domains.length + foreignParsed.domains.length;
+    showTransientStatus(`已导出全部规则（共 ${total} 条）。`, false);
+  };
+
   const handleCheckUpdates = () => {
     void window.kiri
       .checkForUpdates()
@@ -1028,8 +1120,6 @@ export function App() {
         setUpdateState(next);
         if (next.phase === 'error') {
           showTransientStatus(next.message, true);
-        } else if (next.phase === 'not-available') {
-          showTransientStatus(next.message, false);
         }
       })
       .catch((err) => {
@@ -1217,15 +1307,15 @@ export function App() {
                       ['Direct', '直连', '全部直连', false, undefined],
                       [
                         'Domestic',
-                        '国内中转',
-                        snap?.mode.domesticConfigured ? '全部走国内中转' : '请先在线路配置填写',
+                        '国内代理',
+                        snap?.mode.domesticConfigured ? '全部走国内代理' : '请先在线路配置填写',
                         !snap?.mode.domesticConfigured,
-                        !snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内中转' : undefined,
+                        !snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内代理' : undefined,
                       ],
                       [
                         'Foreign',
-                        '海外中转',
-                        (snap?.subscription.count ?? 0) > 0 ? '全部走海外中转' : '请先在线路配置导入',
+                        '海外代理',
+                        (snap?.subscription.count ?? 0) > 0 ? '全部走海外代理' : '请先在线路配置导入',
                         (snap?.subscription.count ?? 0) === 0,
                         (snap?.subscription.count ?? 0) === 0 ? '请先在「线路配置」中导入订阅' : undefined,
                       ],
@@ -1266,338 +1356,321 @@ export function App() {
                 </div>
               </section>
 
-              {/* Mid 2-Column Symmetric Controls */}
-              <div className="overview-grid">
-                <section className="card">
-                  <div className="card-head">
-                    <div className="card-title">流量与连接</div>
-                  </div>
+              {/* Row 2: Traffic & Connection Controls (2x2 horizontal rows, zero dead vertical space) */}
+              <section className="card">
+                <div className="card-head">
+                  <div className="card-title">流量与连接</div>
+                </div>
 
-                  <div className="overview-switch-grid">
-                    <div className="switch-tile">
-                      <div className="switch-tile-head">
-                        <div className="switch-title">
-                          <span>系统代理</span>
-                        </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={systemProxyOn}
-                          aria-label="系统代理"
-                          className={`toggle-switch ${systemProxyOn ? 'on' : ''}`}
-                          disabled={!canOperate}
-                          onClick={() => {
-                            const next = !systemProxyOn;
-                            const apply = () => {
-                              setOptimisticSystemProxy(next);
-                              void runActionFast(() => window.kiri.setSystemProxy(next)).then((res) => {
-                                if (!res.ok) setOptimisticSystemProxy(null);
-                              });
-                            };
-                            if (next && snap?.systemProxy.enabled && !snap.systemProxy.ownedByKiri) {
-                              askConfirm(
-                                `当前系统代理由其他软件设置为 ${snap.systemProxy.server || '未知地址'}，开启 Kiri 系统代理会覆盖它。继续？`,
-                                apply,
-                              );
-                            } else {
-                              apply();
-                            }
-                          }}
-                        >
-                          <span className="toggle-knob" />
-                        </button>
+                <div className="overview-switch-grid">
+                  <div className="switch-row-tile">
+                    <div className="switch-row-copy">
+                      <div className="switch-title">
+                        <span>系统代理</span>
+                        {systemProxyOn ? (
+                          <span className="pill ok">已接管</span>
+                        ) : snap?.systemProxy.enabled ? (
+                          <span className="pill warn">其他代理</span>
+                        ) : (
+                          <span className="pill">未开启</span>
+                        )}
                       </div>
-                      <div className="switch-tile-meta">
-                        <div className="switch-tile-status">
-                          {systemProxyOn ? (
-                            <span className="pill ok">已接管</span>
-                          ) : snap?.systemProxy.enabled ? (
-                            <span className="pill warn">其他代理</span>
-                          ) : (
-                            <span className="pill">未开启</span>
-                          )}
-                        </div>
-                        <div className="switch-desc">
-                          {systemProxyOn
-                            ? '浏览器走本地代理'
-                            : snap?.systemProxy.enabled
-                              ? `当前为 ${snap.systemProxy.server || '其他软件'}`
-                              : '免管理员接管浏览器'}
-                        </div>
+                      <div className="switch-desc">
+                        {systemProxyOn
+                          ? '浏览器走本地代理'
+                          : snap?.systemProxy.enabled
+                            ? `当前为 ${snap.systemProxy.server || '其他软件'}`
+                            : '免管理员接管浏览器'}
                       </div>
                     </div>
-
-                    <div className="switch-tile">
-                      <div className="switch-tile-head">
-                        <div className="switch-title">
-                          <span>TUN 模式</span>
-                        </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={tunEnabled}
-                          aria-label="TUN 模式"
-                          className={`toggle-switch ${tunEnabled ? 'on' : ''}`}
-                          disabled={!canOperate || tunSwitching}
-                          onClick={() => {
-                            const next = !tunEnabled;
-                            setOptimisticTun(next);
-                            tunSwitchTargetRef.current = next;
-                            setTunSwitching(true);
-                            if (tunSwitchTimerRef.current !== null) {
-                              window.clearTimeout(tunSwitchTimerRef.current);
-                            }
-                            tunSwitchTimerRef.current = window.setTimeout(() => {
-                              tunSwitchTimerRef.current = null;
-                              tunSwitchTargetRef.current = null;
-                              setTunSwitching(false);
-                              setOptimisticTun(null);
-                              showTransientStatus('TUN 切换超时，请稍后重试。', true);
-                              void refresh(true);
-                            }, 60000);
-                            void runActionFast(() => window.kiri.setTunEnabled(next)).then((res) => {
-                              if (res.ok) return;
-                              tunSwitchTargetRef.current = null;
-                              if (tunSwitchTimerRef.current !== null) {
-                                window.clearTimeout(tunSwitchTimerRef.current);
-                                tunSwitchTimerRef.current = null;
-                              }
-                              setOptimisticTun(null);
-                              setTunSwitching(false);
-                            });
-                          }}
-                        >
-                          <span className="toggle-knob" />
-                        </button>
-                      </div>
-                      <div className="switch-tile-meta">
-                        <div className="switch-tile-status">
-                          {tunEnabled && snap?.network.tunUp ? (
-                            <span className="pill ok">运行中</span>
-                          ) : tunEnabled && snap?.network.otherTun ? (
-                            <span className="pill warn">冲突：{snap.network.otherTun}</span>
-                          ) : tunSwitching ? (
-                            <span className="pill warn">切换中</span>
-                          ) : (
-                            <span className="pill">未开启</span>
-                          )}
-                        </div>
-                        <div className="switch-desc">全机虚拟网卡透明接管</div>
-                      </div>
-                    </div>
-
-                    <div className="switch-tile">
-                      <div className="switch-tile-head">
-                        <div className="switch-title">
-                          <span>虚拟局域网</span>
-                        </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={lanEnabled}
-                          aria-label="虚拟局域网"
-                          className={`toggle-switch ${lanEnabled ? 'on' : ''}`}
-                          disabled={!canOperate || !snap?.mode.domesticConfigured}
-                          title={!snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内中转' : undefined}
-                          onClick={() => void handleToggleLan()}
-                        >
-                          <span className="toggle-knob" />
-                        </button>
-                      </div>
-                      <div className="switch-tile-meta">
-                        <div className="switch-tile-status">
-                          {lanEnabled && snap?.virtualLan?.running ? (
-                            <span className="pill ok">{snap.virtualLan.ipv4 || '连接中'}</span>
-                          ) : lanEnabled && snap?.virtualLan?.error ? (
-                            <span className="pill warn">未就绪</span>
-                          ) : (
-                            <span className="pill">未开启</span>
-                          )}
-                        </div>
-                        <div className="switch-desc">
-                          {lanEnabled && snap?.virtualLan?.running
-                            ? `纯中转 · ${snap.virtualLan.peers.length} 台在线`
-                            : '复用国内 Reality 组网'}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="switch-tile">
-                      <div className="switch-tile-head">
-                        <div className="switch-title">
-                          <span>国外节点拨号</span>
-                        </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={sakuraViaDomestic}
-                          aria-label="节点经国内中转拨号"
-                          className={`toggle-switch ${sakuraViaDomestic ? 'on' : ''}`}
-                          disabled={!canOperate || !snap?.mode.domesticConfigured}
-                          title={!snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内中转' : undefined}
-                          onClick={handleToggleSakuraViaDomestic}
-                        >
-                          <span className="toggle-knob" />
-                        </button>
-                      </div>
-                      <div className="switch-tile-meta">
-                        <div className="switch-tile-status">
-                          <span className={`pill ${sakuraViaDomestic ? 'ok' : ''}`}>
-                            {sakuraViaDomestic ? '经国内中转' : '直连'}
-                          </span>
-                        </div>
-                        <div className="switch-desc">
-                          {sakuraViaDomestic ? '海外节点先走国内中转' : '海外节点直接连接'}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </section>
-
-                <section className="card">
-                  <div className="card-head">
-                    <div className="card-title">线路与规则</div>
-                  </div>
-
-                  <div className="stat-tiles">
                     <button
                       type="button"
-                      className="stat-tile"
-                      onClick={() => setTab('upstreams')}
-                      title="前往线路配置"
-                      aria-label="海外中转，前往线路配置"
+                      role="switch"
+                      aria-checked={systemProxyOn}
+                      aria-label="系统代理"
+                      className={`toggle-switch ${systemProxyOn ? 'on' : ''}`}
+                      disabled={!canOperate}
+                      onClick={() => {
+                        const next = !systemProxyOn;
+                        const apply = () => {
+                          setOptimisticSystemProxy(next);
+                          void runActionFast(() => window.kiri.setSystemProxy(next)).then((res) => {
+                            if (!res.ok) setOptimisticSystemProxy(null);
+                          });
+                        };
+                        if (next && snap?.systemProxy.enabled && !snap.systemProxy.ownedByKiri) {
+                          askConfirm(
+                            `当前系统代理由其他软件设置为 ${snap.systemProxy.server || '未知地址'}，开启 Kiri 系统代理会覆盖它。继续？`,
+                            apply,
+                          );
+                        } else {
+                          apply();
+                        }
+                      }}
                     >
-                      <div className="stat-tile-head">
-                        <span className="stat-tile-label">
-                          <svg className="stat-tile-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                            <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.7" />
-                            <path
-                              d="M3 12h18M12 3c2.4 2.6 3.6 5.6 3.6 9s-1.2 6.4-3.6 9c-2.4-2.6-3.6-5.6-3.6-9S9.6 5.6 12 3Z"
-                              stroke="currentColor"
-                              strokeWidth="1.5"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                            />
-                          </svg>
-                          海外中转
+                      <span className="toggle-knob" />
+                    </button>
+                  </div>
+
+                  <div className="switch-row-tile">
+                    <div className="switch-row-copy">
+                      <div className="switch-title">
+                        <span>TUN 模式</span>
+                        {tunEnabled && snap?.network.tunUp ? (
+                          <span className="pill ok">运行中</span>
+                        ) : tunEnabled && snap?.network.otherTun ? (
+                          <span className="pill warn">冲突：{snap.network.otherTun}</span>
+                        ) : tunSwitching ? (
+                          <span className="pill warn">切换中</span>
+                        ) : (
+                          <span className="pill">未开启</span>
+                        )}
+                      </div>
+                      <div className="switch-desc">全机虚拟网卡透明接管</div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={tunEnabled}
+                      aria-label="TUN 模式"
+                      className={`toggle-switch ${tunEnabled ? 'on' : ''}`}
+                      disabled={!canOperate || tunSwitching}
+                      onClick={() => {
+                        const next = !tunEnabled;
+                        setOptimisticTun(next);
+                        tunSwitchTargetRef.current = next;
+                        setTunSwitching(true);
+                        if (tunSwitchTimerRef.current !== null) {
+                          window.clearTimeout(tunSwitchTimerRef.current);
+                        }
+                        tunSwitchTimerRef.current = window.setTimeout(() => {
+                          tunSwitchTimerRef.current = null;
+                          tunSwitchTargetRef.current = null;
+                          setTunSwitching(false);
+                          setOptimisticTun(null);
+                          showTransientStatus('TUN 切换超时，请稍后重试。', true);
+                          void refresh(true);
+                        }, 60000);
+                        void runActionFast(() => window.kiri.setTunEnabled(next)).then((res) => {
+                          if (res.ok) return;
+                          tunSwitchTargetRef.current = null;
+                          if (tunSwitchTimerRef.current !== null) {
+                            window.clearTimeout(tunSwitchTimerRef.current);
+                            tunSwitchTimerRef.current = null;
+                          }
+                          setOptimisticTun(null);
+                          setTunSwitching(false);
+                        });
+                      }}
+                    >
+                      <span className="toggle-knob" />
+                    </button>
+                  </div>
+
+                  <div className="switch-row-tile">
+                    <div className="switch-row-copy">
+                      <div className="switch-title">
+                        <span>虚拟局域网</span>
+                        {lanEnabled && snap?.virtualLan?.running ? (
+                          <span className="pill ok">{snap.virtualLan.ipv4 || '连接中'}</span>
+                        ) : lanEnabled && snap?.virtualLan?.error ? (
+                          <span className="pill warn">未就绪</span>
+                        ) : (
+                          <span className="pill">未开启</span>
+                        )}
+                      </div>
+                      <div className="switch-desc">
+                        {lanEnabled && snap?.virtualLan?.running
+                          ? `纯中转 · ${snap.virtualLan.peers.length} 台在线`
+                          : '复用国内 Reality 组网'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={lanEnabled}
+                      aria-label="虚拟局域网"
+                      className={`toggle-switch ${lanEnabled ? 'on' : ''}`}
+                      disabled={!canOperate || !snap?.mode.domesticConfigured}
+                      title={!snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内代理' : undefined}
+                      onClick={() => void handleToggleLan()}
+                    >
+                      <span className="toggle-knob" />
+                    </button>
+                  </div>
+
+                  <div className="switch-row-tile">
+                    <div className="switch-row-copy">
+                      <div className="switch-title">
+                        <span>国外节点拨号</span>
+                        <span className={`pill ${sakuraViaDomestic ? 'ok' : ''}`}>
+                          {sakuraViaDomestic ? '经国内代理' : '直连'}
                         </span>
                       </div>
-                      <div className="stat-tile-body">
-                        <div
-                          className="stat-tile-value"
-                          style={snap?.subscription.count ? undefined : { color: 'var(--amber)' }}
-                        >
-                          {snap?.subscription.count ? `${snap.subscription.count} 个可用` : '未导入'}
-                        </div>
-                        <div className="stat-tile-hint">
+                      <div className="switch-desc">
+                        {sakuraViaDomestic ? '海外节点先走国内代理' : '海外节点直接连接'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={sakuraViaDomestic}
+                      aria-label="节点经国内代理拨号"
+                      className={`toggle-switch ${sakuraViaDomestic ? 'on' : ''}`}
+                      disabled={!canOperate || !snap?.mode.domesticConfigured}
+                      title={!snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内代理' : undefined}
+                      onClick={handleToggleSakuraViaDomestic}
+                    >
+                      <span className="toggle-knob" />
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              {/* Row 3: Routes & Rules Summary (4 compact horizontal tiles, zero empty middle space) */}
+              <section className="card">
+                <div className="card-head">
+                  <div className="card-title">线路与规则</div>
+                </div>
+
+                <div className="stat-tiles stat-tiles-4">
+                  <button
+                    type="button"
+                    className="stat-tile"
+                    onClick={() => setTab('upstreams')}
+                    title="前往线路配置"
+                    aria-label="海外代理，前往线路配置"
+                  >
+                    <div className="stat-tile-head">
+                      <span className="stat-tile-label">
+                        <svg className="stat-tile-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                          <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.7" />
+                          <path
+                            d="M3 12h18M12 3c2.4 2.6 3.6 5.6 3.6 9s-1.2 6.4-3.6 9c-2.4-2.6-3.6-5.6-3.6-9S9.6 5.6 12 3Z"
+                            stroke="currentColor"
+                            strokeWidth="1.5"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                        海外代理
+                      </span>
+                    </div>
+                    <div className="stat-tile-body">
+                      <div
+                        className="stat-tile-value"
+                        style={snap?.subscription.count ? undefined : { color: 'var(--amber)' }}
+                      >
+                        {snap?.subscription.count ? `${snap.subscription.count} 个可用` : '未导入'}
+                      </div>
+                      <div className="stat-tile-hint">
+                        <span className="stat-tile-kbps">
+                          {snap?.subscription.count ? '订阅节点' : '尚未导入订阅'}
+                        </span>
+                        {snap?.node.throughputKbps && snap.node.throughputKbps > 0 ? (
                           <span className="stat-tile-kbps">
-                            {snap?.subscription.count ? '订阅节点' : '尚未导入订阅'}
+                            {` · ${Math.round(snap.node.throughputKbps)} KB/s`}
                           </span>
-                          {snap?.node.throughputKbps && snap.node.throughputKbps > 0 ? (
-                            <span className="stat-tile-kbps">
-                              {` · 当前 ${Math.round(snap.node.throughputKbps)} KB/s`}
-                            </span>
-                          ) : null}
-                        </div>
+                        ) : null}
                       </div>
-                    </button>
-                    <button
-                      type="button"
-                      className="stat-tile"
-                      onClick={() => setTab('upstreams')}
-                      title="前往线路配置"
-                      aria-label="国内中转，前往线路配置"
-                    >
-                      <div className="stat-tile-head">
-                        <span className="stat-tile-label">
-                          <svg className="stat-tile-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                            <rect x="3" y="4.5" width="18" height="6" rx="2" stroke="currentColor" strokeWidth="1.7" />
-                            <rect x="3" y="13.5" width="18" height="6" rx="2" stroke="currentColor" strokeWidth="1.7" />
-                            <circle cx="7" cy="7.5" r="1" fill="currentColor" />
-                            <circle cx="7" cy="16.5" r="1" fill="currentColor" />
-                          </svg>
-                          国内中转
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className="stat-tile"
+                    onClick={() => setTab('upstreams')}
+                    title="前往线路配置"
+                    aria-label="国内代理，前往线路配置"
+                  >
+                    <div className="stat-tile-head">
+                      <span className="stat-tile-label">
+                        <svg className="stat-tile-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                          <rect x="3" y="4.5" width="18" height="6" rx="2" stroke="currentColor" strokeWidth="1.7" />
+                          <rect x="3" y="13.5" width="18" height="6" rx="2" stroke="currentColor" strokeWidth="1.7" />
+                          <circle cx="7" cy="7.5" r="1" fill="currentColor" />
+                          <circle cx="7" cy="16.5" r="1" fill="currentColor" />
+                        </svg>
+                        国内代理
+                      </span>
+                    </div>
+                    <div className="stat-tile-body">
+                      <div
+                        className="stat-tile-value"
+                        style={{ color: snap?.mode.domesticConfigured ? 'var(--emerald)' : 'var(--amber)' }}
+                      >
+                        {snap?.mode.domesticConfigured ? '已配置' : '未配置'}
+                      </div>
+                      <div className="stat-tile-hint">
+                        {snap?.mode.domesticConfigured ? '国内代理线路' : '前往线路配置填写'}
+                      </div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className="stat-tile"
+                    onClick={() => setTab('rules')}
+                    title="前往分流规则"
+                    aria-label="分流规则，前往分流规则"
+                  >
+                    <div className="stat-tile-head">
+                      <span className="stat-tile-label">
+                        <svg className="stat-tile-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                          <path
+                            d="M4 5h16l-6.5 7.5V19L10 20.5v-8L4 5Z"
+                            stroke="currentColor"
+                            strokeWidth="1.7"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                        分流规则
+                      </span>
+                    </div>
+                    <div className="stat-tile-body">
+                      <div className="stat-tile-split">
+                        <span>
+                          <b>{snap?.mode.directDomains ?? 0}</b>
+                          <small>直连</small>
+                        </span>
+                        <span>
+                          <b>{snap?.mode.domesticDomains ?? 0}</b>
+                          <small>国内</small>
+                        </span>
+                        <span>
+                          <b>{snap?.mode.foreignDomains ?? 0}</b>
+                          <small>海外</small>
                         </span>
                       </div>
-                      <div className="stat-tile-body">
-                        <div
-                          className="stat-tile-value"
-                          style={{ color: snap?.mode.domesticConfigured ? 'var(--emerald)' : 'var(--amber)' }}
-                        >
-                          {snap?.mode.domesticConfigured ? '已配置' : '未配置'}
-                        </div>
-                        <div className="stat-tile-hint">
-                          {snap?.mode.domesticConfigured ? '国内流量与中转' : '前往线路配置填写'}
-                        </div>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      className="stat-tile"
-                      onClick={() => setTab('rules')}
-                      title="前往分流规则"
-                      aria-label="分流白名单，前往分流规则"
-                    >
-                      <div className="stat-tile-head">
-                        <span className="stat-tile-label">
-                          <svg className="stat-tile-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                            <path
-                              d="M4 5h16l-6.5 7.5V19L10 20.5v-8L4 5Z"
-                              stroke="currentColor"
-                              strokeWidth="1.7"
-                              strokeLinejoin="round"
-                            />
-                          </svg>
-                          分流白名单
-                        </span>
-                      </div>
-                      <div className="stat-tile-body">
-                        <div className="stat-tile-split">
-                          <span>
-                            <b>{snap?.mode.directDomains ?? 0}</b>
-                            <small>直连</small>
-                          </span>
-                          <span>
-                            <b>{snap?.mode.domesticDomains ?? 0}</b>
-                            <small>国内</small>
-                          </span>
-                          <span>
-                            <b>{snap?.mode.foreignDomains ?? 0}</b>
-                            <small>海外</small>
-                          </span>
-                        </div>
-                        <div className="stat-tile-hint">域名白名单</div>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      className="stat-tile"
-                      onClick={() => setTab('rules')}
-                      title="前往分流规则"
-                      aria-label="默认兜底，前往分流规则"
-                    >
-                      <div className="stat-tile-head">
-                        <span className="stat-tile-label">
-                          <svg className="stat-tile-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                            <path
-                              d="M12 3v18M12 6h7l2 2-2 2h-7M12 13H5l-2 2 2 2h7"
-                              stroke="currentColor"
-                              strokeWidth="1.7"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                            />
-                          </svg>
-                          默认兜底
-                        </span>
-                      </div>
-                      <div className="stat-tile-body">
-                        <div className="stat-tile-value">{formatDefaultRoute(snap?.mode.defaultRoute)}</div>
-                        <div className="stat-tile-hint">未命中规则时</div>
-                      </div>
-                    </button>
-                  </div>
-                </section>
-              </div>
+                      <div className="stat-tile-hint">三路域名规则</div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className="stat-tile"
+                    onClick={() => setTab('rules')}
+                    title="前往分流规则"
+                    aria-label="默认兜底，前往分流规则"
+                  >
+                    <div className="stat-tile-head">
+                      <span className="stat-tile-label">
+                        <svg className="stat-tile-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                          <path
+                            d="M12 3v18M12 6h7l2 2-2 2h-7M12 13H5l-2 2 2 2h7"
+                            stroke="currentColor"
+                            strokeWidth="1.7"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                        默认兜底
+                      </span>
+                    </div>
+                    <div className="stat-tile-body">
+                      <div className="stat-tile-value">{formatDefaultRoute(snap?.mode.defaultRoute)}</div>
+                      <div className="stat-tile-hint">未命中规则时</div>
+                    </div>
+                  </button>
+                </div>
+              </section>
 
               <section className="card settings-card">
                 <div className="settings-grid-3">
@@ -1632,31 +1705,17 @@ export function App() {
                       <div className="settings-desc settings-desc-ellipsis" title={updateState?.message ?? undefined}>
                         {updateState?.message ?? `当前 v${appInfo?.version ?? '—'}`}
                       </div>
-                      {updateState?.phase === 'downloading' && (
-                        <div
-                          className="update-progress-track"
-                          role="progressbar"
-                          aria-valuenow={updateState.progressPercent ?? 0}
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                        >
-                          <div
-                            className="update-progress-fill"
-                            style={{ width: `${Math.max(4, updateState.progressPercent ?? 0)}%` }}
-                          />
-                        </div>
-                      )}
                     </div>
                     {updateState && (updateState.phase === 'available' || updateState.phase === 'downloaded') ? (
                       <button
                         type="button"
-                        className="btn btn-primary sm"
+                        className="btn btn-primary sm update-action-btn"
                         onClick={handleOneClickUpdate}
                       >
                         {updateState.canAutoUpdate ? '立即更新' : '前往下载'}
                       </button>
                     ) : updateState && (updateState.phase === 'downloading' || updateState.phase === 'installing') ? (
-                      <button type="button" className="btn btn-secondary sm" disabled>
+                      <button type="button" className="btn btn-secondary sm update-action-btn" disabled>
                         {updateState.phase === 'installing'
                           ? '安装中…'
                           : `${updateState.progressPercent ?? 0}%`}
@@ -1664,7 +1723,7 @@ export function App() {
                     ) : (
                       <button
                         type="button"
-                        className="btn btn-secondary sm"
+                        className="btn btn-secondary sm update-action-btn"
                         disabled={updateState?.phase === 'checking'}
                         onClick={handleCheckUpdates}
                       >
@@ -1683,6 +1742,20 @@ export function App() {
                     </button>
                   </div>
                 </div>
+                {updateState?.phase === 'downloading' && (
+                  <div
+                    className="update-progress-track"
+                    role="progressbar"
+                    aria-valuenow={updateState.progressPercent ?? 0}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
+                    <div
+                      className="update-progress-fill"
+                      style={{ width: `${Math.max(4, updateState.progressPercent ?? 0)}%` }}
+                    />
+                  </div>
+                )}
               </section>
             </div>
           )}
@@ -1698,13 +1771,18 @@ export function App() {
                     {nodeMode === 'manual' ? '手动固定' : '自动选线'}
                   </span>
                 </div>
+                {lastDelayTestAt && (
+                  <span className="last-test-line" title={formatTestTimestamp(lastDelayTestAt)}>
+                    上次测速 {formatTestTimestamp(lastDelayTestAt)}
+                  </span>
+                )}
               </div>
 
               <div className="toolbar-row">
-                <div className="row-gap" style={{ flex: 1, minWidth: 260 }}>
+                <div className="row-gap toolbar-filters">
                   <select
                     className="select"
-                    style={{ width: 180 }}
+                    style={{ width: 176, flexShrink: 0 }}
                     aria-label="地区筛选"
                     value={regionFilter}
                     onChange={(e) => setRegionFilter(e.target.value)}
@@ -1718,7 +1796,7 @@ export function App() {
                   </select>
                   <input
                     className="input"
-                    style={{ flex: 1 }}
+                    style={{ flex: 1, minWidth: 140 }}
                     aria-label="搜索节点"
                     placeholder="搜索节点名称、标签或地区…"
                     value={searchQuery}
@@ -1726,13 +1804,13 @@ export function App() {
                   />
                 </div>
 
-                <div className="row-gap">
+                <div className="row-gap toolbar-actions">
                   {testProgress && (
                     <span className="test-progress" role="status">
                       {testProgress.finished
                         ? `已测 ${testProgress.total}/${testProgress.total} · 完成`
                         : `已测 ${testProgress.done}/${testProgress.total}${
-                            testEtaSeconds !== null ? ` · 预计剩余 ${testEtaSeconds}s` : ' · 估算中…'
+                            testEtaSeconds !== null ? ` · 剩余 ${testEtaSeconds}s` : ''
                           }`}
                     </span>
                   )}
@@ -1756,15 +1834,9 @@ export function App() {
                 </div>
               </div>
 
-              {lastDelayTestAt && (
-                <div className="last-test-line" title={formatTestTimestamp(lastDelayTestAt)}>
-                  上次测试 {formatTestTimestamp(lastDelayTestAt)}
-                </div>
-              )}
-
               <div className="table-wrap">
                 <div className="node-list-head">
-                  <div style={{ textAlign: 'center' }}>状态</div>
+                  <div className="node-head-center">状态</div>
                   <div>节点名称</div>
                   <div>地区</div>
                   <div>标签</div>
@@ -1777,10 +1849,32 @@ export function App() {
                         setDelaySort((prev) => (prev === 'none' ? 'asc' : prev === 'asc' ? 'desc' : 'none'))
                       }
                     >
-                      延迟
-                      <span className="sort-mark" aria-hidden="true">
-                        {delaySort === 'asc' ? '↑' : delaySort === 'desc' ? '↓' : '↕'}
-                      </span>
+                      <span>延迟</span>
+                      <svg
+                        className="sort-icon"
+                        width="12"
+                        height="12"
+                        viewBox="0 0 12 12"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M3.5 4.8L6 2.3L8.5 4.8"
+                          stroke={delaySort === 'asc' ? 'var(--accent)' : 'currentColor'}
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          opacity={delaySort === 'desc' ? 0.35 : delaySort === 'asc' ? 1 : 0.75}
+                        />
+                        <path
+                          d="M3.5 7.2L6 9.7L8.5 7.2"
+                          stroke={delaySort === 'desc' ? 'var(--accent)' : 'currentColor'}
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          opacity={delaySort === 'asc' ? 0.35 : delaySort === 'desc' ? 1 : 0.75}
+                        />
+                      </svg>
                     </button>
                   </div>
                 </div>
@@ -1930,10 +2024,12 @@ export function App() {
               {/* Card 1: Foreign Subscription */}
               <section className="card">
                 <div className="card-head">
-                  <div className="card-title">海外中转</div>
-                  <span className={`pill ${(snap?.subscription.count ?? 0) > 0 ? 'ok' : 'warn'}`}>
-                    {(snap?.subscription.count ?? 0) > 0 ? `${snap!.subscription.count} 个节点` : '未导入'}
-                  </span>
+                  <div className="row-gap">
+                    <div className="card-title">海外代理</div>
+                    <span className={`pill ${(snap?.subscription.count ?? 0) > 0 ? 'ok' : 'warn'}`}>
+                      {(snap?.subscription.count ?? 0) > 0 ? `${snap!.subscription.count} 个节点` : '未导入'}
+                    </span>
+                  </div>
                 </div>
 
                 <div className="row-gap">
@@ -2007,14 +2103,16 @@ export function App() {
               {/* Card 2: Domestic VPS Upstream */}
               <section className="card domestic-card">
                 <div className="card-head">
-                  <div className="card-title">国内中转</div>
                   <div className="row-gap">
+                    <div className="card-title">国内代理</div>
                     {domesticSummary ? (
                       <span className="pill ok">{domesticSummary}</span>
                     ) : (
                       <span className="pill warn">未配置</span>
                     )}
-                    <div className="seg-group" role="tablist" aria-label="国内中转编辑模式">
+                  </div>
+                  <div className="row-gap">
+                    <div className="seg-group" role="tablist" aria-label="国内代理编辑模式">
                       <button
                         type="button"
                         role="tab"
@@ -2036,7 +2134,7 @@ export function App() {
                     </div>
                     <button
                       type="button"
-                      className="btn btn-secondary sm"
+                      className="btn btn-secondary sm test-action-btn"
                       disabled={!canOperate || domesticTest?.status === 'testing'}
                       onClick={() => void handleTestDomestic()}
                     >
@@ -2213,7 +2311,7 @@ export function App() {
                             type="button"
                             role="switch"
                             aria-checked={domesticForm.tlsEnabled}
-                            aria-label="国内中转启用 TLS"
+                            aria-label="国内代理启用 TLS"
                             className={`toggle-switch ${domesticForm.tlsEnabled ? 'on' : ''}`}
                             onClick={() => updateDomesticForm({ tlsEnabled: !domesticForm.tlsEnabled })}
                           >
@@ -2327,7 +2425,7 @@ export function App() {
                 ) : (
                   <div className="domestic-json">
                     <label className="sr-only" htmlFor="domestic-json">
-                      国内中转 JSON 配置
+                      国内代理 JSON 配置
                     </label>
                     <textarea
                       id="domestic-json"
@@ -2429,14 +2527,16 @@ export function App() {
                           已连接{snap.virtualLan.ipv4 ? ` · ${snap.virtualLan.ipv4}` : ''}
                         </span>
                       ) : lanConfig.enabled ? (
-                        <span className="pill warn">已启用（等待连接）</span>
-                      ) : (
+                        <span className="pill warn">等待连接</span>
+                      ) : lanConfig.networkSecret.trim().length >= 6 ? (
                         <span className="pill">未启用</span>
+                      ) : (
+                        <span className="pill warn">未配置</span>
                       )}
                     </div>
                     <button
                       type="button"
-                      className="btn btn-secondary sm"
+                      className="btn btn-secondary sm test-action-btn"
                       disabled={!canOperate || lanTest?.status === 'testing'}
                       onClick={() => void handleTestLan()}
                     >
@@ -2445,25 +2545,30 @@ export function App() {
                   </div>
 
                   <div className="card-hint" style={{ marginBottom: 12 }}>
-                    经上方「国内中转」通道中转，不暴露额外端口。
+                    经上方「国内代理」通道中转，不暴露额外端口。
                   </div>
 
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                    <div>
-                      <div className="card-hint" style={{ marginBottom: 4 }}>网络名称</div>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label className="field-label" htmlFor="lan-network-name">
+                        网络名称
+                      </label>
                       <input
+                        id="lan-network-name"
                         className="input"
-                        style={{ width: '100%' }}
                         value={lanConfig.networkName}
                         onChange={(e) => setLanConfig({ ...lanConfig, networkName: e.target.value })}
                         placeholder="kiri-lan"
                         spellCheck={false}
                       />
                     </div>
-                    <div>
-                      <div className="card-hint" style={{ marginBottom: 4 }}>网络密钥</div>
+                    <div className="field">
+                      <label className="field-label" htmlFor="lan-network-secret">
+                        网络密钥
+                      </label>
                       <div className="field-control">
                         <input
+                          id="lan-network-secret"
                           className="input"
                           type={showLanSecret ? 'text' : 'password'}
                           autoComplete="off"
@@ -2505,22 +2610,26 @@ export function App() {
                         </button>
                       </div>
                     </div>
-                    <div>
-                      <div className="card-hint" style={{ marginBottom: 4 }}>本机名称</div>
+                    <div className="field">
+                      <label className="field-label" htmlFor="lan-hostname">
+                        本机名称
+                      </label>
                       <input
+                        id="lan-hostname"
                         className="input"
-                        style={{ width: '100%' }}
                         value={lanConfig.hostname}
                         onChange={(e) => setLanConfig({ ...lanConfig, hostname: e.target.value })}
                         placeholder="home-pc"
                         spellCheck={false}
                       />
                     </div>
-                    <div>
-                      <div className="card-hint" style={{ marginBottom: 4 }}>本机虚拟 IP</div>
+                    <div className="field">
+                      <label className="field-label" htmlFor="lan-ipv4">
+                        本机虚拟 IP
+                      </label>
                       <input
+                        id="lan-ipv4"
                         className="input"
-                        style={{ width: '100%' }}
                         value={lanConfig.ipv4}
                         onChange={(e) => setLanConfig({ ...lanConfig, ipv4: e.target.value })}
                         placeholder="留空自动分配"
@@ -2611,7 +2720,7 @@ export function App() {
           {tab === 'rules' && (
             <div className="rules-page">
               <div className="flow-strip">
-                <div className="row-gap">
+                <div className="row-gap" style={{ flexShrink: 0 }}>
                   <strong style={{ color: 'var(--text-primary)' }}>未命中兜底</strong>
                   <div className="seg-group" role="tablist" aria-label="默认兜底路由">
                     {(
@@ -2619,18 +2728,18 @@ export function App() {
                         ['direct', '直连', false, undefined],
                         [
                           'domestic',
-                          '国内中转',
+                          '国内代理',
                           !snap?.mode.domesticConfigured,
-                          !snap?.mode.domesticConfigured ? '请先在「线路配置」填写国内中转' : undefined,
+                          !snap?.mode.domesticConfigured ? '请先在「线路配置」填写国内代理' : undefined,
                         ],
-                        ['foreign', '海外中转', false, undefined],
+                        ['foreign', '海外代理', false, undefined],
                         [
                           'geoip',
                           'GeoIP',
                           !snap?.mode.domesticConfigured,
                           !snap?.mode.domesticConfigured
-                            ? '请先在「线路配置」填写国内中转'
-                            : '内置离线 GeoIP 库：国内 IP 走国内中转，其余走海外中转',
+                            ? '请先在「线路配置」填写国内代理'
+                            : '内置离线 GeoIP 库：国内 IP 走国内代理，其余走海外代理',
                         ],
                       ] as Array<[DefaultRoute, string, boolean, string | undefined]>
                     ).map(([routeKey, label, disabled, tip]) => (
@@ -2649,19 +2758,62 @@ export function App() {
                     ))}
                   </div>
                 </div>
-                <span className="card-hint">修改后自动保存并应用；格式有误会就地提示。</span>
+                <div className="rules-tools">
+                  <div className="rule-search-wrap">
+                    <input
+                      className="input rule-search"
+                      aria-label="搜索分流规则域名"
+                      placeholder="搜索域名…"
+                      value={ruleSearchQuery}
+                      onChange={(e) => setRuleSearchQuery(e.target.value)}
+                    />
+                    {ruleSearchQuery.length > 0 && (
+                      <button
+                        type="button"
+                        className="rule-search-clear"
+                        aria-label="清空搜索"
+                        title="清空搜索"
+                        onClick={() => setRuleSearchQuery('')}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary sm rule-tool-btn"
+                    onClick={() => ruleFileInputRef.current?.click()}
+                  >
+                    导入
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary sm rule-tool-btn"
+                    onClick={handleExportAllRules}
+                  >
+                    导出
+                  </button>
+                  <input
+                    ref={ruleFileInputRef}
+                    type="file"
+                    accept=".json,.txt,.list,application/json,text/plain"
+                    className="sr-only"
+                    tabIndex={-1}
+                    onChange={(e) => void handleImportAllRules(e)}
+                  />
+                </div>
               </div>
 
               <div className="rules-columns">
                 <RulePane
                   textareaId="rule-direct"
-                  label="直连白名单"
+                  label="直连"
                   dotClass="ok"
                   value={directText}
-                  savedValue={savedDirectText}
+                  searchQuery={ruleSearchQuery}
+                  onClearSearch={() => setRuleSearchQuery('')}
                   placeholder={'每行一个域名，例如：\nqq.com\nbilibili.com\nbaidu.com'}
                   error={ruleErrors.direct ?? null}
-                  exportName="kiri-direct-domains.txt"
                   onChange={(next) => {
                     setDirectText(next);
                     clearRuleError('direct');
@@ -2670,18 +2822,13 @@ export function App() {
 
                 <RulePane
                   textareaId="rule-domestic"
-                  label="国内中转白名单"
+                  label="国内代理"
                   dotClass="warn"
                   value={domesticDomainsText}
-                  savedValue={savedDomesticDomainsText}
+                  searchQuery={ruleSearchQuery}
+                  onClearSearch={() => setRuleSearchQuery('')}
                   placeholder={'每行一个域名，例如：\nexample.cn\ninternal.corp'}
                   error={ruleErrors.domestic ?? null}
-                  exportName="kiri-domestic-domains.txt"
-                  badge={
-                    !snap?.mode.domesticConfigured ? (
-                      <span className="pill warn">未配置代理</span>
-                    ) : undefined
-                  }
                   onChange={(next) => {
                     setDomesticDomainsText(next);
                     clearRuleError('domestic');
@@ -2690,13 +2837,13 @@ export function App() {
 
                 <RulePane
                   textareaId="rule-foreign"
-                  label="海外中转白名单"
+                  label="海外代理"
                   dotClass="accent"
                   value={foreignText}
-                  savedValue={savedForeignText}
+                  searchQuery={ruleSearchQuery}
+                  onClearSearch={() => setRuleSearchQuery('')}
                   placeholder={'每行一个域名，例如：\ngoogle.com\ngithub.com\nchatgpt.com'}
                   error={ruleErrors.foreign ?? null}
-                  exportName="kiri-foreign-domains.txt"
                   onChange={(next) => {
                     setForeignText(next);
                     clearRuleError('foreign');
@@ -2826,126 +2973,41 @@ function RulePane({
   label,
   dotClass,
   value,
-  savedValue,
+  searchQuery,
+  onClearSearch,
   placeholder,
   error,
-  badge,
-  exportName,
   onChange,
 }: {
   textareaId: string;
   label: string;
   dotClass: string;
   value: string;
-  savedValue: string;
+  searchQuery: string;
+  onClearSearch: () => void;
   placeholder: string;
   error: RuleError | null;
-  badge?: React.ReactNode;
-  exportName: string;
   onChange: (next: string) => void;
 }) {
-  const [query, setQuery] = useState('');
-  const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null);
-  const [historyLength, setHistoryLength] = useState(0);
-  const historyRef = useRef<string[]>([]);
-  const lastEditAtRef = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const searching = query.trim().length > 0;
+  const searching = searchQuery.trim().length > 0;
 
   const displayValue = useMemo(() => {
     if (!searching) return value;
-    const needle = query.trim().toLowerCase();
+    const needle = searchQuery.trim().toLowerCase();
     return value
       .split(/\r?\n/)
       .filter((line) => line.trim().toLowerCase().includes(needle))
       .join('\n');
-  }, [value, query, searching]);
+  }, [value, searchQuery, searching]);
 
-  const commit = (next: string) => {
-    const now = Date.now();
-    if (now - lastEditAtRef.current > 700) {
-      historyRef.current.push(value);
-      if (historyRef.current.length > 20) historyRef.current.shift();
-      setHistoryLength(historyRef.current.length);
-    }
-    lastEditAtRef.current = now;
-    onChange(next);
-    setNotice(null);
-  };
-
-  const undo = () => {
-    const previous = historyRef.current.pop();
-    setHistoryLength(historyRef.current.length);
-    if (previous === undefined) return;
-    lastEditAtRef.current = 0;
-    onChange(previous);
-    setNotice(null);
-  };
-
-  const handleImportFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file) return;
-    try {
-      const parsed = parseDomainLines(await file.text(), label);
-      if (!parsed.ok) {
-        setNotice({ error: true, text: parsed.error || '导入文件包含非法域名。' });
-        return;
-      }
-      const existing = new Set(
-        value
-          .split(/\r?\n/)
-          .map((line) => normalizeSingleDomain(line))
-          .filter((domain): domain is string => Boolean(domain)),
-      );
-      const additions = parsed.domains.filter((domain) => !existing.has(domain));
-      if (additions.length > 0) {
-        const base = value.trimEnd();
-        commit(base ? `${base}\n${additions.join('\n')}` : additions.join('\n'));
-      }
-      setNotice({
-        error: false,
-        text:
-          additions.length > 0
-            ? `已导入 ${parsed.domains.length} 个域名，新增 ${additions.length} 个。`
-            : `导入的 ${parsed.domains.length} 个域名均已存在。`,
-      });
-    } catch (err) {
-      setNotice({
-        error: true,
-        text: `读取文件失败：${err instanceof Error ? err.message : String(err)}`,
-      });
-    }
-  };
-
-  const exportDomains = () => {
-    const parsed = parseDomainLines(savedValue, label);
-    if (!parsed.ok) {
-      setNotice({ error: true, text: `最近保存的内容无法导出：${parsed.error}` });
-      return;
-    }
-    const blob = new Blob([parsed.domains.length > 0 ? `${parsed.domains.join('\n')}\n` : ''], {
-      type: 'text/plain;charset=utf-8',
-    });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = exportName;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setNotice({
-      error: false,
-      text: `已导出 ${parsed.domains.length} 个域名（最近保存的内容）。`,
-    });
-  };
+  const totalCount = useMemo(() => countActiveLines(value), [value]);
+  const matchedCount = useMemo(() => (searching ? countActiveLines(displayValue) : totalCount), [searching, displayValue, totalCount]);
 
   const locateError = () => {
     if (!error?.line) return;
     const lineIndex = Math.max(0, error.line - 1);
-    if (searching) setQuery('');
+    if (searching) onClearSearch();
     window.setTimeout(() => {
       const textarea = textareaRef.current;
       if (!textarea) return;
@@ -2969,45 +3031,11 @@ function RulePane({
           <label className="rule-pane-label" htmlFor={textareaId}>
             {label}
           </label>
-          {badge}
         </div>
-        <div className="row-gap">
-          <span className="card-hint">{countActiveLines(value)} 条</span>
-          <button type="button" className="link-btn" disabled={historyLength === 0} onClick={undo}>
-            撤销
-          </button>
-        </div>
+        <span className="card-hint rule-pane-count">
+          {searching ? `${matchedCount}/${totalCount} 条` : `${totalCount} 条`}
+        </span>
       </div>
-
-      <div className="rule-toolbar">
-        <input
-          className="input rule-search"
-          aria-label={`搜索${label}`}
-          placeholder="搜索名单…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-        <button
-          type="button"
-          className="btn btn-secondary sm rule-tool-btn"
-          onClick={() => fileInputRef.current?.click()}
-        >
-          导入
-        </button>
-        <button type="button" className="btn btn-secondary sm rule-tool-btn" onClick={exportDomains}>
-          导出
-        </button>
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept=".txt,.list,text/plain"
-          className="sr-only"
-          tabIndex={-1}
-          onChange={(e) => void handleImportFile(e)}
-        />
-      </div>
-
-      {searching && <div className="rule-search-hint">仅显示匹配行，清空搜索后可编辑。</div>}
 
       <textarea
         id={textareaId}
@@ -3016,7 +3044,8 @@ function RulePane({
         spellCheck={false}
         value={displayValue}
         readOnly={searching}
-        onChange={(e) => commit(e.target.value)}
+        title={searching ? '搜索过滤中，清空搜索后可编辑' : undefined}
+        onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
       />
 
@@ -3028,12 +3057,6 @@ function RulePane({
               定位
             </button>
           )}
-        </div>
-      )}
-
-      {notice && (
-        <div className={`rule-notice ${notice.error ? 'error' : ''}`} role="status">
-          {notice.text}
         </div>
       )}
     </div>

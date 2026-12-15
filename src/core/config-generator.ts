@@ -109,7 +109,7 @@ export async function generateSingBoxConfig(
   const domesticRaw = settings.DomesticUpstream || {};
   const domesticType = String(domesticRaw.type || '').trim();
   if (domesticType === 'selector' || domesticType === 'urltest') {
-    throw new Error('国内中转只支持单条服务器配置。');
+    throw new Error('国内代理只支持单条服务器配置。');
   }
   const hasDomestic = Boolean(domesticType);
   const virtualLan = normalizeVirtualLanSettings(settings.VirtualLan);
@@ -289,7 +289,7 @@ export async function generateSingBoxConfig(
 
   if (hasDomestic) {
     if (outbounds.some((o) => String(o.tag || '') === 'domestic')) {
-      throw new Error('国内中转配置与现有节点冲突。');
+      throw new Error('国内代理配置与现有节点冲突。');
     }
     const domestic: Record<string, unknown> = {
       ...structuredClone(domesticRaw),
