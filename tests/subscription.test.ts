@@ -141,6 +141,8 @@ describe('subscription parser and updater', () => {
         total: 3,
         matched: 2,
         portChanged: 2,
+        serverChanged: 0,
+        added: 0,
         updatedAt: expect.any(String),
       });
 
@@ -175,7 +177,7 @@ describe('subscription parser and updater', () => {
       const status = JSON.parse(
         fs.readFileSync(path.join(tempRoot, 'state', 'sakura-subscription.json'), 'utf-8'),
       );
-      expect(status.runtime_sync).toEqual({ matched: 2, port_changed: 2 });
+      expect(status.runtime_sync).toEqual({ matched: 2, port_changed: 2, server_changed: 0, added: 0 });
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }

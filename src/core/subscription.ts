@@ -618,7 +618,12 @@ export async function updateSubscription(
       name,
       output: outboundsPath,
       runtime_sync: runtimeSync
-        ? { matched: runtimeSync.matched, port_changed: runtimeSync.portChanged }
+        ? {
+            matched: runtimeSync.matched,
+            port_changed: runtimeSync.portChanged,
+            server_changed: runtimeSync.serverChanged,
+            added: runtimeSync.added,
+          }
         : null,
       error: null,
     });

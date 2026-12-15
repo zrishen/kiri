@@ -85,15 +85,15 @@ export function compareSemver(a: string, b: string): number {
 
 export function detectAutoUpdateSupport(input: AutoUpdateSupportInput): AutoUpdateSupport {
   if (input.platform !== 'win32') {
-    return { supported: false, reason: '仅 Windows 安装版支持应用内一键更新。' };
+    return { supported: false, reason: '仅 Windows 安装版支持更新' };
   }
   if (!input.isPackaged) {
-    return { supported: false, reason: '当前为开发模式，可检测版本并前往 GitHub 发布页。' };
+    return { supported: false, reason: '开发模式不支持应用内更新' };
   }
   if (String(input.portableExecutableFile || '').trim()) {
     return {
       supported: false,
-      reason: '当前为便携版，不支持原地覆盖更新；请改用安装版或前往发布页下载。',
+      reason: '便携版不支持应用内更新',
     };
   }
   const hasConfig =
@@ -103,7 +103,7 @@ export function detectAutoUpdateSupport(input: AutoUpdateSupportInput): AutoUpda
   if (!hasConfig) {
     return {
       supported: false,
-      reason: '当前为未安装解压目录，请通过安装包（Kiri-Setup）安装后使用一键更新。',
+      reason: '目录版不支持应用内更新',
     };
   }
   return { supported: true, reason: null };
@@ -140,10 +140,10 @@ export function formatUpdateError(err: unknown): string {
     lower.includes('cannot find latest.yml') ||
     lower.includes('not found')
   ) {
-    return '暂未找到已发布的线上版本。';
+    return '暂未找到可用版本';
   }
   if (lower.includes('sha512') || lower.includes('checksum') || lower.includes('hash')) {
-    return '更新包完整性校验失败，请稍后重试。';
+    return '更新包完整性校验失败';
   }
   if (
     lower.includes('err_connection') ||
@@ -157,14 +157,12 @@ export function formatUpdateError(err: unknown): string {
     lower.includes('network') ||
     lower.includes('eof')
   ) {
-    return '连接 GitHub Releases 失败，请检查网络或代理状态后重试。';
+    return '网络或代理异常，请重试';
   }
   if (lower.includes('403') || lower.includes('rate limit')) {
-    return 'GitHub 接口请求频率受限，请稍后再试。';
+    return '请求频率受限，请稍后重试';
   }
-  const singleLine = raw.replace(/\s+/g, ' ').trim();
-  if (!singleLine) return '更新过程发生未知错误。';
-  return singleLine.length > 120 ? `${singleLine.slice(0, 120)}…` : singleLine;
+  return '更新失败，请稍后重试';
 }
 
 export function createInitialUpdateState(

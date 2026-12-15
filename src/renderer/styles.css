@@ -1328,12 +1328,6 @@ button,
   padding-right: 0;
 }
 
-.settings-desc-ellipsis {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .settings-list {
   display: flex;
   flex-direction: column;

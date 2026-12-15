@@ -15,6 +15,22 @@ import geoIpCnCidrs from './data/geoip-cn.json';
 
 const GEOIP_CN_TAG = 'geoip-cn';
 
+// Private, link-local and CGNAT ranges must never enter the Kiri TUN. The
+// direct outbound is bound to the physical adapter, so capturing traffic that
+// belongs to LAN, ZeroTier/Tailscale or other virtual adapters would force it
+// out the wrong interface and break local/VPN connectivity.
+export const DEFAULT_TUN_EXCLUDE_ADDRESSES = [
+  '127.0.0.0/8',
+  '::1/128',
+  '10.0.0.0/8',
+  '172.16.0.0/12',
+  '192.168.0.0/16',
+  '169.254.0.0/16',
+  '100.64.0.0/10',
+  'fc00::/7',
+  'fe80::/10',
+];
+
 function ensureGeoIpRuleSet(filePath: string): void {
   const content = JSON.stringify({ version: 1, rules: [{ ip_cidr: geoIpCnCidrs }] });
   let existing = '';
@@ -334,8 +350,7 @@ export async function generateSingBoxConfig(
     : [];
   const tunExcludeAddress = Array.from(
     new Set([
-      '127.0.0.0/8',
-      '::1/128',
+      ...DEFAULT_TUN_EXCLUDE_ADDRESSES,
       ...extraTunExcludeAddress,
       ...(virtualLan.enabled && virtualLan.subnetCidr ? [virtualLan.subnetCidr] : []),
     ]),

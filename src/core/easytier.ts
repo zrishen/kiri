@@ -166,6 +166,10 @@ export function getEasyTierSpawnArgs(configPath: string, rpcPort: number): strin
   ];
 }
 
+export function redactEasyTierLogLine(line: string): string {
+  return String(line).replace(/(network_secret\s*=\s*")[^"]*(")/gi, '$1***$2');
+}
+
 interface RawEasyTierPeer {
   cidr?: string;
   ipv4?: string;

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonAtomic } from './atomic-fs';
+import { resolveRuntimeEntryServer } from './runtime-entry-rules';
 
 export interface RuntimeNodeOutbound {
   type: 'trojan';
@@ -156,20 +157,29 @@ export interface RuntimeSubscriptionSyncResult {
   total: number;
   matched: number;
   portChanged: number;
+  serverChanged: number;
+  added: number;
   updatedAt: string;
 }
 
 interface SubscriptionEntryCandidate {
+  server: string;
   server_port: number;
   password: string;
   server_name: string;
+  insecure?: boolean;
 }
 
 /**
- * Refreshes runtime entry ports/credentials from a freshly fetched subscription.
- * The runtime entry host (e.g. iepl/relay hostname) is preserved; only the port,
- * password and TLS server_name follow the subscription. Metadata is stored at
- * the top level (`entry_meta`) so sing-box outbounds stay clean.
+ * Refreshes runtime entries from a freshly fetched subscription.
+ *
+ * - Existing entries follow the subscription's port, password and TLS SNI.
+ * - Known provider nodes also get their `server` refreshed from the stable
+ *   runtime entry rules (`iepl*` / `z1` / `z2` / `dd`), so IP literals and
+ *   provider-side entry changes are healed automatically.
+ * - New provider nodes are appended with fresh runtime tags, and a missing
+ *   runtime file is created from scratch on new installations.
+ * - Unrecognized entries from custom providers are preserved unchanged.
  */
 export function syncRuntimeOutboundsFromSubscription(
   root: string,
@@ -177,21 +187,27 @@ export function syncRuntimeOutboundsFromSubscription(
   nowIso: string = new Date().toISOString(),
 ): RuntimeSubscriptionSyncResult | null {
   const file = runtimeOutboundsPath(root);
-  let raw: unknown;
-  try {
-    raw = JSON.parse(fs.readFileSync(file, 'utf-8').replace(/^\uFEFF/, ''));
-  } catch {
-    return null;
-  }
-  if (!raw || typeof raw !== 'object') return null;
-  const existing = raw as {
+  let existing: {
     region?: unknown;
     group?: unknown;
     names?: unknown;
     entry_meta?: unknown;
     nodes?: unknown;
-  };
-  if (!Array.isArray(existing.nodes)) return null;
+  } | null = null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf-8').replace(/^\uFEFF/, ''));
+    if (!raw || typeof raw !== 'object') return null;
+    existing = raw as {
+      region?: unknown;
+      group?: unknown;
+      names?: unknown;
+      entry_meta?: unknown;
+      nodes?: unknown;
+    };
+    if (!Array.isArray(existing.nodes)) return null;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return null;
+  }
 
   const outboundByTag = new Map<string, Record<string, unknown>>();
   for (const rawItem of snapshot.outbounds ?? []) {
@@ -214,16 +230,19 @@ export function syncRuntimeOutboundsFromSubscription(
       candidates.set(name, null);
       continue;
     }
-    candidates.set(name, {
+    const candidate: SubscriptionEntryCandidate = {
+      server: typeof item.server === 'string' ? item.server.trim() : '',
       server_port: port,
       password: item.password,
       server_name: tls.server_name,
-    });
+    };
+    if (typeof tls.insecure === 'boolean') candidate.insecure = tls.insecure;
+    candidates.set(name, candidate);
   }
   if (candidates.size === 0) return null;
 
   const rawNames =
-    existing.names && typeof existing.names === 'object' && !Array.isArray(existing.names)
+    existing?.names && typeof existing.names === 'object' && !Array.isArray(existing.names)
       ? (existing.names as Record<string, unknown>)
       : {};
   const names: Record<string, string> = {};
@@ -231,7 +250,7 @@ export function syncRuntimeOutboundsFromSubscription(
     if (typeof value === 'string') names[tag] = value;
   }
   const rawMeta =
-    existing.entry_meta && typeof existing.entry_meta === 'object' && !Array.isArray(existing.entry_meta)
+    existing?.entry_meta && typeof existing.entry_meta === 'object' && !Array.isArray(existing.entry_meta)
       ? (existing.entry_meta as Record<string, unknown>)
       : {};
   const entryMeta: Record<string, RuntimeEntryMeta> = {};
@@ -245,9 +264,15 @@ export function syncRuntimeOutboundsFromSubscription(
   }
 
   const nodes: RuntimeNodeOutbound[] = [];
+  const existingNames = new Set<string>();
+  let maxTagNumber = -1;
   let matched = 0;
   let portChanged = 0;
-  for (const item of existing.nodes) {
+  let serverChanged = 0;
+  let added = 0;
+
+  const existingNodeList = Array.isArray(existing?.nodes) ? existing.nodes : [];
+  for (const item of existingNodeList) {
     if (!item || typeof item !== 'object') continue;
     const node = item as Record<string, unknown>;
     const tls = node.tls && typeof node.tls === 'object' ? (node.tls as Record<string, unknown>) : null;
@@ -266,6 +291,8 @@ export function syncRuntimeOutboundsFromSubscription(
     ) {
       continue;
     }
+    const tagMatch = /^runtime-(\d+)$/.exec(node.tag);
+    if (tagMatch) maxTagNumber = Math.max(maxTagNumber, Number.parseInt(tagMatch[1], 10));
     const cleanTls: RuntimeNodeOutbound['tls'] = {
       enabled: Boolean(tls.enabled),
       server_name: tls.server_name,
@@ -281,9 +308,16 @@ export function syncRuntimeOutboundsFromSubscription(
     };
     const rawName = names[node.tag];
     const nodeName = typeof rawName === 'string' ? rawName : '';
-    const candidate = nodeName ? candidates.get(nodeName) : null;
+    if (nodeName) existingNames.add(nodeName);
+    const candidate = nodeName ? candidates.get(nodeName) : undefined;
     if (candidate) {
       matched += 1;
+      const ruleServer = resolveRuntimeEntryServer(nodeName, candidate.server);
+      const nextServer = ruleServer ?? clean.server;
+      if (nextServer !== clean.server) {
+        serverChanged += 1;
+        clean.server = nextServer;
+      }
       if (clean.server_port !== candidate.server_port) {
         portChanged += 1;
       }
@@ -297,18 +331,75 @@ export function syncRuntimeOutboundsFromSubscription(
     }
     nodes.push(clean);
   }
-  if (nodes.length === 0 || matched === 0) return null;
+
+  for (const [name, candidate] of candidates) {
+    if (!candidate || existingNames.has(name)) continue;
+    const ruleServer = resolveRuntimeEntryServer(name, candidate.server);
+    if (!ruleServer) continue;
+    maxTagNumber += 1;
+    const tag = `runtime-${String(maxTagNumber).padStart(3, '0')}`;
+    names[tag] = name;
+    const tls: RuntimeNodeOutbound['tls'] = {
+      enabled: true,
+      server_name: candidate.server_name,
+      insecure: candidate.insecure ?? true,
+    };
+    nodes.push({
+      type: 'trojan',
+      tag,
+      server: ruleServer,
+      server_port: candidate.server_port,
+      password: candidate.password,
+      tls,
+    });
+    entryMeta[tag] = {
+      source: 'subscription-refresh',
+      verified_at: nowIso,
+    };
+    added += 1;
+  }
+
+  if (nodes.length === 0 || (matched === 0 && added === 0)) return null;
 
   const payload: RuntimeOutboundsPayload = {
     updated_at: nowIso,
-    region: String(existing.region || RUNTIME_REGION_NAME),
-    group: String(existing.group || RUNTIME_GROUP_TAG),
+    region: String(existing?.region || RUNTIME_REGION_NAME),
+    group: String(existing?.group || RUNTIME_GROUP_TAG),
     names,
     entry_meta: Object.keys(entryMeta).length > 0 ? entryMeta : undefined,
     nodes,
   };
   writeJsonAtomic(file, payload);
-  return { total: nodes.length, matched, portChanged, updatedAt: nowIso };
+  return { total: nodes.length, matched, portChanged, serverChanged, added, updatedAt: nowIso };
+}
+
+/**
+ * Creates the runtime entry file from the cached subscription snapshot when it
+ * is missing (for example immediately after upgrading an existing install).
+ */
+export function bootstrapRuntimeOutboundsFromCache(
+  root: string,
+  nowIso: string = new Date().toISOString(),
+): RuntimeSubscriptionSyncResult | null {
+  if (fs.existsSync(runtimeOutboundsPath(root))) return null;
+  try {
+    const raw = JSON.parse(
+      fs.readFileSync(path.join(root, 'state', 'sakura-outbounds.json'), 'utf-8').replace(/^\uFEFF/, ''),
+    ) as { outbounds?: unknown; names?: unknown } | null;
+    if (!raw || !Array.isArray(raw.outbounds) || !raw.names || typeof raw.names !== 'object') {
+      return null;
+    }
+    return syncRuntimeOutboundsFromSubscription(
+      root,
+      {
+        outbounds: raw.outbounds as Array<object>,
+        names: raw.names as Record<string, string>,
+      },
+      nowIso,
+    );
+  } catch {
+    return null;
+  }
 }
 
 /**

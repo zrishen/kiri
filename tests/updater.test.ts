@@ -17,6 +17,7 @@ import {
   formatUpdateError,
   normalizeReleaseNotes,
 } from '../src/core/updater-utils';
+import { formatUpdateSettingsSummary } from '../src/shared/update-view';
 
 const tempDirs: string[] = [];
 
@@ -112,6 +113,58 @@ describe('updater-utils', () => {
     });
     expect(portable.canAutoUpdate).toBe(false);
     expect(portable.message).toContain('便携版');
+  });
+
+  it('keeps update settings copy free of repeated version and progress text', () => {
+    const base = createInitialUpdateState('1.0.4', { supported: true, reason: null });
+    const available = formatUpdateSettingsSummary(
+      { ...base, phase: 'available', availableVersion: '1.0.5' },
+      '1.0.4',
+    );
+    expect(available.badge).toBe('新版本 v1.0.5');
+    expect(available.description).not.toContain('1.0.5');
+    expect(available.description).not.toContain('更新');
+    expect(available.description).toContain('自动重启');
+
+    const downloading = formatUpdateSettingsSummary(
+      { ...base, phase: 'downloading', availableVersion: '1.0.5', progressPercent: 42 },
+      '1.0.4',
+    );
+    expect(downloading.badge).toBe('新版本 v1.0.5');
+    expect(downloading.description).not.toContain('1.0.5');
+    expect(downloading.description).not.toContain('%');
+    expect(downloading.description).not.toContain('…');
+    expect(downloading.description).not.toContain('GitHub');
+
+    const downloaded = formatUpdateSettingsSummary(
+      { ...base, phase: 'downloaded', availableVersion: '1.0.5' },
+      '1.0.4',
+    );
+    expect(downloaded.badge).toBe('新版本 v1.0.5');
+    expect(downloaded.description).not.toContain('1.0.5');
+
+    const manual = formatUpdateSettingsSummary(
+      { ...base, phase: 'available', availableVersion: '1.0.5', canAutoUpdate: false },
+      '1.0.4',
+    );
+    expect(manual.description).toContain('发布页');
+    expect(manual.description).not.toContain('1.0.5');
+
+    const latest = formatUpdateSettingsSummary(
+      { ...base, phase: 'not-available', message: '当前已是最新版本' },
+      '1.0.4',
+    );
+    expect(latest.badge).toBe('最新');
+    expect(latest.description).toBe('已是最新版本');
+
+    const failed = formatUpdateSettingsSummary(
+      { ...base, phase: 'error', message: '网络或代理异常，请重试' },
+      '1.0.4',
+    );
+    expect(failed.badge).toBe('失败');
+    expect(failed.description).toBe('网络或代理异常，请重试');
+
+    expect(formatUpdateSettingsSummary(null, '1.0.4').description).toBe('当前 v1.0.4');
   });
 });
 

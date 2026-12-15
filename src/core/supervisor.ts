@@ -14,6 +14,7 @@ import {
   getEasyTierSpawnArgs,
   normalizeVirtualLanSettings,
   queryEasyTierPeers,
+  redactEasyTierLogLine,
   resolveEasyTierCoreBinary,
   validateVirtualLanSettings,
   writeEasyTierConfig,
@@ -30,6 +31,7 @@ import {
 import { ensureRootInitialized, loadSettings, resolveDataRoot, resolveSingBoxBinary, updateLocalSettings } from './settings';
 import { restoreManualNodeSelection } from './selection-restore';
 import { updateSubscription } from './subscription';
+import { bootstrapRuntimeOutboundsFromCache } from './runtime-outbounds';
 import { disableWindowsSystemProxy } from './system-proxy';
 
 function isPidAlive(pid: number): boolean {
@@ -141,6 +143,15 @@ export async function runSupervisor(root: string): Promise<void> {
     return null;
   };
 
+  const stopEasyTierBeforeCoreReload = async (label: string) => {
+    if (!lanProc) return;
+    log(`Stopping EasyTier (PID ${lanProc.pid}) before ${label}.`);
+    const lp = lanProc;
+    lanProc = stopChild(lanProc);
+    await waitForExit(lp, 3000);
+    lanRetryAt = 0;
+  };
+
   const onSignal = () => {
     stopRequested = true;
   };
@@ -194,13 +205,7 @@ export async function runSupervisor(root: string): Promise<void> {
       // Reload core on request (rules changed) without restarting supervisor/gateway
       if (coreReloadRequested && coreProc) {
         log(`Reloading sing-box core (PID ${coreProc.pid}) on request.`);
-        if (lanProc) {
-          log(`Stopping EasyTier (PID ${lanProc.pid}) before core reload.`);
-          const lp = lanProc;
-          lanProc = stopChild(lanProc);
-          await waitForExit(lp, 3000);
-          lanRetryAt = 0;
-        }
+        await stopEasyTierBeforeCoreReload('core reload');
         const proc = coreProc;
         coreProc = stopChild(coreProc);
         await waitForExit(proc, 4000);
@@ -239,6 +244,12 @@ export async function runSupervisor(root: string): Promise<void> {
           const outboundsPath = path.join(stateDir, 'sakura-outbounds.json');
           if (!fs.existsSync(outboundsPath)) {
             await updateSubscription(root, { maxAgeHours: 12 });
+          }
+          const bootstrapped = bootstrapRuntimeOutboundsFromCache(root);
+          if (bootstrapped) {
+            log(
+              `Bootstrapped runtime entries from cached subscription: ${bootstrapped.total} total, ${bootstrapped.added} added.`,
+            );
           }
           const generated = await generateSingBoxConfig(root, {
             proxyOnly: !tunEnabled,
@@ -368,7 +379,7 @@ export async function runSupervisor(root: string): Promise<void> {
             const etLogPath = path.join(root, 'logs', 'easytier.log');
             const pipeEtLog = (chunk: Buffer) => {
               for (const line of String(chunk).split(/\r?\n/)) {
-                if (line.trim()) appendRotatingLog(etLogPath, line);
+                if (line.trim()) appendRotatingLog(etLogPath, redactEasyTierLogLine(line));
               }
             };
             lanProc.stdout?.on('data', pipeEtLog);
@@ -496,6 +507,7 @@ export async function runSupervisor(root: string): Promise<void> {
         const decision = reloadDecision(health);
         if (decision.reload) {
           log(`Applying staged config reload (reason: ${decision.reason}).`);
+          await stopEasyTierBeforeCoreReload('staged core reload');
           coreProc = stopChild(coreProc);
           coreRetryAt = 0;
           pendingCoreRefresh = false;

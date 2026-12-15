@@ -2,12 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { formatVirtualLanRoute, virtualLanConfigEquals } from '../src/shared/virtual-lan-view';
 import { generateSingBoxConfig } from '../src/core/config-generator';
 import {
   buildEasyTierConfigToml,
   getEasyTierSpawnArgs,
   normalizeVirtualLanSettings,
   parseEasyTierPeersJson,
+  redactEasyTierLogLine,
   validateVirtualLanSettings,
 } from '../src/core/easytier';
 import { DEFAULT_SETTINGS, loadSettings, updateLocalSettings } from '../src/core/settings';
@@ -151,6 +153,13 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
     );
   });
 
+  it('redacts the network secret from EasyTier logs', () => {
+    expect(redactEasyTierLogLine('network_secret = "super-secret-key-123"')).toBe(
+      'network_secret = "***"',
+    );
+    expect(redactEasyTierLogLine('instance_name = "kiri-lan"')).toBe('instance_name = "kiri-lan"');
+  });
+
   it('rejects weak secrets when enabled and parses peers JSON', () => {
     expect(() =>
       validateVirtualLanSettings({
@@ -171,6 +180,34 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
     expect(parsed.peers[1].latencyMs).toBe(32.5);
   });
 
+  it('formats EasyTier route costs into readable labels', () => {
+    expect(formatVirtualLanRoute('Local')).toEqual({ label: '本机', hint: null });
+    expect(formatVirtualLanRoute('p2p')).toEqual({ label: '直连', hint: 'P2P 直连' });
+    expect(formatVirtualLanRoute('relay(2)')).toEqual({
+      label: '中转 · 2 跳',
+      hint: '经 1 个节点转发',
+    });
+    expect(formatVirtualLanRoute('relay(3)')).toEqual({
+      label: '中转 · 3 跳',
+      hint: '经 2 个节点转发',
+    });
+    expect(formatVirtualLanRoute('relay').label).toBe('中转');
+  });
+
+  it('compares virtual LAN configs field by field', () => {
+    const base = normalizeVirtualLanSettings({
+      enabled: true,
+      networkSecret: 'secret-123',
+      hostname: 'my-pc',
+      ipv4: '10.144.144.2',
+    });
+    expect(virtualLanConfigEquals(base, { ...base })).toBe(true);
+    expect(virtualLanConfigEquals(base, { ...base, ipv4: '10.144.144.3' })).toBe(false);
+    expect(virtualLanConfigEquals(base, { ...base, enabled: false })).toBe(false);
+    expect(virtualLanConfigEquals(base, null)).toBe(false);
+    expect(virtualLanConfigEquals(null, null)).toBe(true);
+  });
+
   it('adds lan-relay-in, priority domestic route, and TUN exclusion when enabled', async () => {
     const root = createTestRoot(true);
     const { configPath } = await generateSingBoxConfig(root, {
@@ -188,6 +225,16 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
 
     const tunIn = cfg.inbounds.find((i: { tag?: string }) => i.tag === 'tun-in');
     expect(tunIn.route_exclude_address).toContain('10.144.144.0/24');
+    expect(tunIn.route_exclude_address).toEqual(
+      expect.arrayContaining([
+        '127.0.0.0/8',
+        '10.0.0.0/8',
+        '172.16.0.0/12',
+        '192.168.0.0/16',
+        '169.254.0.0/16',
+        '100.64.0.0/10',
+      ]),
+    );
 
     const rules = cfg.route.rules as Array<Record<string, unknown>>;
     const relayRuleIdx = rules.findIndex(

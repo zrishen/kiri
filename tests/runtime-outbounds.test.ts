@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  bootstrapRuntimeOutboundsFromCache,
   loadRuntimeOutbounds,
   mergeRuntimeOutbounds,
   RUNTIME_GROUP_TAG,
@@ -9,6 +10,7 @@ import {
   runtimeOutboundsPath,
   syncRuntimeOutboundsFromSubscription,
 } from '../src/core/runtime-outbounds';
+import { resolveRuntimeEntryServer } from '../src/core/runtime-entry-rules';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -224,7 +226,7 @@ describe('runtime outbounds', () => {
         },
         nowIso,
       );
-      expect(result).toEqual({ total: 3, matched: 2, portChanged: 2, updatedAt: nowIso });
+      expect(result).toEqual({ total: 3, matched: 2, portChanged: 2, serverChanged: 0, added: 0, updatedAt: nowIso });
 
       const raw = JSON.parse(fs.readFileSync(runtimeOutboundsPath(root), 'utf-8'));
       expect(raw.updated_at).toBe(nowIso);
@@ -314,6 +316,199 @@ describe('runtime outbounds', () => {
       const raw = JSON.parse(fs.readFileSync(runtimeOutboundsPath(root), 'utf-8'));
       expect(raw.nodes[0].server_port).toBe(1000);
       expect(raw.updated_at).toBe('2026-12-14T08:00:00Z');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('maps provider subscription hosts onto stable runtime entry servers', () => {
+    expect(resolveRuntimeEntryServer('🇭🇰|香港-IEPL 02', 'Sclass-01.catcat321.com')).toBe(
+      'iepl02.ioioioioioio.com',
+    );
+    expect(resolveRuntimeEntryServer('🇹🇼|台湾-进阶IEPL 01', 'Sclass-C2.catcat321.com')).toBe(
+      'iepl003.ioioioioioio.com',
+    );
+    expect(resolveRuntimeEntryServer('🇦🇪|阿联酋-IEPL 01', 'Sclass-C2.catcat321.com')).toBe(
+      'iepl1.ioioioioioio.com',
+    );
+    expect(resolveRuntimeEntryServer('🇭🇰|香港-中转 01', 'ddrr1.tube-cat.com')).toBe(
+      'z1.ioioioioioio.com',
+    );
+    expect(resolveRuntimeEntryServer('🇯🇵|日本-中转 02', 'ddrr2.tube-cat.com')).toBe(
+      'z2.ioioioioioio.com',
+    );
+    expect(resolveRuntimeEntryServer('🇭🇰|香港-直连', '36d.catcat321.com')).toBe(
+      'dd.ioioioioioio.com',
+    );
+    expect(resolveRuntimeEntryServer('Custom', 'sub.example.net')).toBeNull();
+  });
+
+  it('creates runtime entries from subscription on a fresh installation and updates server fields', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-runtime-bootstrap-'));
+    try {
+      const nowIso = '2026-12-15T10:00:00Z';
+      const result = syncRuntimeOutboundsFromSubscription(
+        root,
+        {
+          outbounds: [
+            {
+              type: 'trojan',
+              tag: 'sakura-000',
+              server: 'Sclass-C2.catcat321.com',
+              server_port: 20201,
+              password: 'pw-1',
+              tls: { enabled: true, server_name: 'hk.catxstar.com', insecure: true },
+            },
+            {
+              type: 'trojan',
+              tag: 'sakura-001',
+              server: 'ddrr1.tube-cat.com',
+              server_port: 26291,
+              password: 'pw-2',
+              tls: { enabled: true, server_name: 'r.hk11.cat.bilibili.com', insecure: true },
+            },
+            {
+              type: 'trojan',
+              tag: 'sakura-002',
+              server: 'custom.example.net',
+              server_port: 443,
+              password: 'pw-3',
+              tls: { enabled: true, server_name: 'custom.example.net', insecure: true },
+            },
+          ],
+          names: {
+            'sakura-000': '🇹🇼|台湾-进阶IEPL 01',
+            'sakura-001': '🇭🇰|香港-中转 01',
+            'sakura-002': 'Custom Node',
+          },
+        },
+        nowIso,
+      );
+      expect(result).toEqual({
+        total: 2,
+        matched: 0,
+        portChanged: 0,
+        serverChanged: 0,
+        added: 2,
+        updatedAt: nowIso,
+      });
+      const created = loadRuntimeOutbounds(root);
+      expect(created?.nodes.map((node) => node.server)).toEqual([
+        'iepl003.ioioioioioio.com',
+        'z1.ioioioioioio.com',
+      ]);
+      expect(created?.names['runtime-000']).toBe('🇹🇼|台湾-进阶IEPL 01');
+      expect(created?.nodes[0].tls).toEqual({
+        enabled: true,
+        server_name: 'hk.catxstar.com',
+        insecure: true,
+      });
+      expect(created?.entry_meta?.['runtime-000']?.source).toBe('subscription-refresh');
+
+      // Existing entries get their server field healed and new nodes appended.
+      fs.writeFileSync(
+        runtimeOutboundsPath(root),
+        JSON.stringify({
+          updated_at: '2026-12-14T08:00:00Z',
+          region: RUNTIME_REGION_NAME,
+          group: RUNTIME_GROUP_TAG,
+          names: {
+            'runtime-000': '🇭🇰|香港-中转 01',
+            'runtime-002': 'Custom Node',
+          },
+          nodes: [
+            {
+              type: 'trojan',
+              tag: 'runtime-000',
+              server: '114.37.213.69',
+              server_port: 1000,
+              password: 'old',
+              tls: { enabled: true, server_name: 'old.sni', insecure: true },
+            },
+            {
+              type: 'trojan',
+              tag: 'runtime-002',
+              server: 'rt-custom.example.net',
+              server_port: 443,
+              password: 'old-custom',
+              tls: { enabled: true, server_name: 'custom.sni', insecure: true },
+            },
+          ],
+        }),
+        'utf-8',
+      );
+      const refreshed = syncRuntimeOutboundsFromSubscription(
+        root,
+        {
+          outbounds: [
+            {
+              type: 'trojan',
+              tag: 'sakura-000',
+              server: 'ddrr1.tube-cat.com',
+              server_port: 26291,
+              password: 'new-pw',
+              tls: { enabled: true, server_name: 'new.sni', insecure: true },
+            },
+            {
+              type: 'trojan',
+              tag: 'sakura-001',
+              server: 'Sclass-01.catcat321.com',
+              server_port: 20140,
+              password: 'pw-uae',
+              tls: { enabled: true, server_name: 'hk.catxstar.com', insecure: true },
+            },
+          ],
+          names: {
+            'sakura-000': '🇭🇰|香港-中转 01',
+            'sakura-001': '🇦🇪|阿联酋-IEPL 02',
+          },
+        },
+        nowIso,
+      );
+      expect(refreshed).toEqual({
+        total: 3,
+        matched: 1,
+        portChanged: 1,
+        serverChanged: 1,
+        added: 1,
+        updatedAt: nowIso,
+      });
+      const updated = loadRuntimeOutbounds(root);
+      expect(updated?.nodes[0].server).toBe('z1.ioioioioioio.com');
+      expect(updated?.nodes[0].server_port).toBe(26291);
+      expect(updated?.nodes[2].server).toBe('iepl02.ioioioioioio.com');
+      expect(updated?.names['runtime-003']).toBe('🇦🇪|阿联酋-IEPL 02');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('bootstraps runtime entries from the cached subscription file', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-runtime-cache-'));
+    try {
+      fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+      fs.writeFileSync(
+        path.join(root, 'state', 'sakura-outbounds.json'),
+        JSON.stringify({
+          outbounds: [
+            {
+              type: 'trojan',
+              tag: 'sakura-000',
+              server: 'Sclass-01.catcat321.com',
+              server_port: 20140,
+              password: 'pw',
+              tls: { enabled: true, server_name: 'hk.catxstar.com', insecure: true },
+            },
+          ],
+          names: { 'sakura-000': '🇭🇰|香港-IEPL 02' },
+        }),
+        'utf-8',
+      );
+      const boot = bootstrapRuntimeOutboundsFromCache(root, '2026-12-15T11:00:00Z');
+      expect(boot?.added).toBe(1);
+      const created = loadRuntimeOutbounds(root);
+      expect(created?.nodes[0].server).toBe('iepl02.ioioioioioio.com');
+      expect(bootstrapRuntimeOutboundsFromCache(root, '2026-12-15T11:05:00Z')).toBeNull();
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

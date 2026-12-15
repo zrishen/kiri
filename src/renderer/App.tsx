@@ -28,6 +28,8 @@ import {
   ProxyMode,
   VirtualLanSettings,
 } from '../shared/types';
+import { formatUpdateSettingsSummary } from '../shared/update-view';
+import { formatVirtualLanRoute, virtualLanConfigEquals } from '../shared/virtual-lan-view';
 
 declare global {
   interface Window {
@@ -242,6 +244,16 @@ export function App() {
   const [ruleSearchQuery, setRuleSearchQuery] = useState('');
   const ruleFileInputRef = useRef<HTMLInputElement | null>(null);
   const editorsInitializedRef = useRef(false);
+  const lanConfigRef = useRef<VirtualLanSettings | null>(null);
+  const savedLanConfigRef = useRef<VirtualLanSettings | null>(null);
+
+  useEffect(() => {
+    lanConfigRef.current = lanConfig;
+  }, [lanConfig]);
+
+  useEffect(() => {
+    savedLanConfigRef.current = savedLanConfig;
+  }, [savedLanConfig]);
 
   // 关于信息与软件更新
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -261,6 +273,7 @@ export function App() {
   const serviceInTransition = serviceStarting || serviceRecovering;
   const startupLabel = serviceRecovering ? '恢复中' : '启动中';
   const currentProxyMode = optimisticProxyMode ?? normalizeUiProxyMode(snap?.mode.proxy);
+  const updateSummary = formatUpdateSettingsSummary(updateState, appInfo?.version ?? '');
 
   const isRuleTextsDirty =
     directText !== savedDirectText ||
@@ -269,7 +282,7 @@ export function App() {
   const isRulesDirty = isRuleTextsDirty || defaultRoute !== savedDefaultRoute;
   const isDomesticDirty = domesticText !== savedDomesticText;
   const isLanDirty =
-    Boolean(lanConfig && savedLanConfig && JSON.stringify(lanConfig) !== JSON.stringify(savedLanConfig));
+    Boolean(lanConfig && savedLanConfig && !virtualLanConfigEquals(lanConfig, savedLanConfig));
   const lanEnabled = Boolean(snap?.virtualLan?.enabled);
   const sakuraViaDomestic = Boolean(snap?.rules.sakuraViaDomestic);
 
@@ -365,10 +378,35 @@ export function App() {
           setDomesticJsonError(domFormRes.error);
         }
         if (next.virtualLan?.config) {
+          lanConfigRef.current = next.virtualLan.config;
+          savedLanConfigRef.current = next.virtualLan.config;
           setLanConfig(next.virtualLan.config);
           setSavedLanConfig(next.virtualLan.config);
         }
         editorsInitializedRef.current = true;
+      } else if (next.virtualLan?.config) {
+        // Keep the form in sync with backend updates such as auto-pinned IPv4,
+        // unless the user is in the middle of editing.
+        const incoming = next.virtualLan.config;
+        const current = lanConfigRef.current;
+        const saved = savedLanConfigRef.current;
+        const hasUnsavedEdits = Boolean(
+          current && saved && !virtualLanConfigEquals(current, saved),
+        );
+        if (!hasUnsavedEdits) {
+          lanConfigRef.current = incoming;
+          savedLanConfigRef.current = incoming;
+          setLanConfig(incoming);
+          setSavedLanConfig(incoming);
+        } else {
+          if (current && saved && incoming.ipv4 !== saved.ipv4 && current.ipv4 === saved.ipv4) {
+            const merged = { ...current, ipv4: incoming.ipv4 };
+            lanConfigRef.current = merged;
+            setLanConfig(merged);
+          }
+          savedLanConfigRef.current = incoming;
+          setSavedLanConfig(incoming);
+        }
       }
       return true;
     } catch (err) {
@@ -1161,6 +1199,8 @@ export function App() {
       window.kiri.saveAndApplyVirtualLan(nextCfg),
     );
     if (res.ok) {
+      lanConfigRef.current = nextCfg;
+      savedLanConfigRef.current = nextCfg;
       setLanConfig(nextCfg);
       setSavedLanConfig(nextCfg);
       showTransientStatus(res.message, false);
@@ -1173,6 +1213,7 @@ export function App() {
       window.kiri.saveAndApplyVirtualLan(lanConfig),
     );
     if (res.ok) {
+      savedLanConfigRef.current = lanConfig;
       setSavedLanConfig(lanConfig);
       showTransientStatus(res.message, false);
     }
@@ -1250,12 +1291,18 @@ export function App() {
                   title={updateState.message}
                 >
                   {updateState.phase === 'downloading'
-                    ? `下载更新 ${updateState.progressPercent ?? 0}%`
-                    : updateState.phase === 'installing' || updateState.phase === 'downloaded'
-                      ? '正在安装更新…'
-                      : updateState.canAutoUpdate
-                        ? `发现 v${updateState.availableVersion ?? '新版本'} · 立即更新`
-                        : `发现 v${updateState.availableVersion ?? '新版本'} · 前往下载`}
+                    ? `下载 ${updateState.progressPercent ?? 0}%`
+                    : updateState.phase === 'installing'
+                      ? '安装中'
+                      : updateState.phase === 'downloaded'
+                        ? '立即安装'
+                        : updateState.canAutoUpdate
+                          ? updateState.availableVersion
+                            ? `更新至 v${updateState.availableVersion}`
+                            : '立即更新'
+                          : updateState.availableVersion
+                            ? `下载 v${updateState.availableVersion}`
+                            : '前往下载'}
                 </button>
               )}
             <span className="updated-text">{isBusy ? `${busyAction}…` : lastUpdated}</span>
@@ -1709,14 +1756,14 @@ export function App() {
                     <div className="settings-copy">
                       <div className="settings-title-row">
                         <span className="settings-title">软件更新</span>
-                        {updateState?.phase === 'available' && updateState.availableVersion && (
-                          <span className="pill accent">v{updateState.availableVersion}</span>
+                        {updateSummary.badge && (
+                          <span className={`pill ${updateSummary.badgeTone ?? ''}`.trim()}>
+                            {updateSummary.badge}
+                          </span>
                         )}
-                        {updateState?.phase === 'not-available' && <span className="pill ok">最新</span>}
-                        {updateState?.phase === 'error' && <span className="pill danger">失败</span>}
                       </div>
-                      <div className="settings-desc settings-desc-ellipsis" title={updateState?.message ?? undefined}>
-                        {updateState?.message ?? `当前 v${appInfo?.version ?? '—'}`}
+                      <div className="settings-desc" title={updateSummary.description}>
+                        {updateSummary.description}
                       </div>
                     </div>
                     {updateState && (updateState.phase === 'available' || updateState.phase === 'downloaded') ? (
@@ -1725,12 +1772,16 @@ export function App() {
                         className="btn btn-primary sm update-action-btn"
                         onClick={handleOneClickUpdate}
                       >
-                        {updateState.canAutoUpdate ? '立即更新' : '前往下载'}
+                        {updateState.phase === 'downloaded'
+                          ? '立即安装'
+                          : updateState.canAutoUpdate
+                            ? '立即更新'
+                            : '前往下载'}
                       </button>
                     ) : updateState && (updateState.phase === 'downloading' || updateState.phase === 'installing') ? (
                       <button type="button" className="btn btn-secondary sm update-action-btn" disabled>
                         {updateState.phase === 'installing'
-                          ? '安装中…'
+                          ? '安装中'
                           : `${updateState.progressPercent ?? 0}%`}
                       </button>
                     ) : (
@@ -1740,7 +1791,7 @@ export function App() {
                         disabled={updateState?.phase === 'checking'}
                         onClick={handleCheckUpdates}
                       >
-                        {updateState?.phase === 'checking' ? '检查中…' : '检查更新'}
+                        {updateState?.phase === 'checking' ? '检查中' : '检查更新'}
                       </button>
                     )}
                   </div>
@@ -2050,7 +2101,7 @@ export function App() {
                     className="input"
                     style={{ flex: 1 }}
                     aria-label="订阅地址"
-                    placeholder="粘贴订阅地址（https://…）"
+                    placeholder="粘贴订阅地址"
                     value={importUrl}
                     onChange={(e) => {
                       setImportUrl(e.target.value);
@@ -2682,22 +2733,26 @@ export function App() {
                         在线设备（{snap.virtualLan.peers.length}）
                       </div>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                        {snap.virtualLan.peers.map((p, i) => (
-                          <div
-                            key={`${p.ipv4}-${p.hostname}-${i}`}
-                            className="row-gap"
-                            style={{ justifyContent: 'space-between' }}
-                          >
-                            <span>
-                              <strong style={{ fontFamily: 'Consolas, monospace' }}>{p.ipv4}</strong> · {p.hostname}
-                            </span>
-                            <span style={{ color: 'var(--text-secondary)' }}>
-                              {p.cost === 'Local'
-                                ? '本机'
-                                : `${p.cost}${p.latencyMs !== null ? ` · ${p.latencyMs} ms` : ''}`}
-                            </span>
-                          </div>
-                        ))}
+                        {snap.virtualLan.peers.map((p, i) => {
+                          const route = formatVirtualLanRoute(p.cost);
+                          const isLocal = p.cost.toLowerCase() === 'local';
+                          return (
+                            <div
+                              key={`${p.ipv4}-${p.hostname}-${i}`}
+                              className="row-gap"
+                              style={{ justifyContent: 'space-between' }}
+                            >
+                              <span>
+                                <strong style={{ fontFamily: 'Consolas, monospace' }}>{p.ipv4}</strong> · {p.hostname}
+                              </span>
+                              <span style={{ color: 'var(--text-secondary)' }} title={route.hint ?? undefined}>
+                                {isLocal
+                                  ? route.label
+                                  : `${route.label}${p.latencyMs !== null ? ` · ${p.latencyMs} ms` : ''}`}
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -2710,7 +2765,11 @@ export function App() {
                       <button
                         className="btn btn-secondary"
                         disabled={!canOperate || !isLanDirty || !savedLanConfig}
-                        onClick={() => savedLanConfig && setLanConfig(savedLanConfig)}
+                        onClick={() => {
+                          if (!savedLanConfig) return;
+                          lanConfigRef.current = savedLanConfig;
+                          setLanConfig(savedLanConfig);
+                        }}
                       >
                         撤销
                       </button>

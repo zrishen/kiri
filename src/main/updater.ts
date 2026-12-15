@@ -99,7 +99,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
     emit({
       phase: 'installing',
       progressPercent: 100,
-      message: '正在停止网关并安装新版本，完成后将自动重启…',
+      message: '正在安装更新',
     });
     log(`Preparing to quit and install v${state.availableVersion || 'unknown'}`);
     try {
@@ -136,7 +136,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
       if (!silentCheckActive) {
         emit({
           phase: 'checking',
-          message: '正在检查 GitHub Releases 新版本…',
+          message: '正在检查更新',
           progressPercent: null,
           transferredBytes: null,
           totalBytes: null,
@@ -190,7 +190,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
         transferredBytes: Number.isFinite(progress.transferred) ? progress.transferred : null,
         totalBytes: Number.isFinite(progress.total) ? progress.total : null,
         bytesPerSecond: Number.isFinite(progress.bytesPerSecond) ? progress.bytesPerSecond : null,
-        message: pct !== null ? `正在下载更新（${pct}%），完成后将自动安装重启…` : '正在下载更新…',
+        message: '正在下载更新',
       });
     });
 
@@ -201,7 +201,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
         phase: 'downloaded',
         availableVersion: ver || state.availableVersion,
         progressPercent: 100,
-        message: ver ? `v${ver} 已下载完成，准备安装…` : '更新已下载完成，准备安装…',
+        message: '已下载完成，准备安装',
       });
       if (installWhenDownloaded) {
         void runInstall();
@@ -231,7 +231,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
     if (!silent) {
       emit({
         phase: 'checking',
-        message: '正在检查 GitHub Releases 新版本…',
+        message: '正在检查更新',
       });
     }
     const checkSession = session.fromPartition('kiri-updater-check');
@@ -271,7 +271,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
           availableVersion: tag,
           releaseUrl: htmlUrl,
           releaseNotes: normalizeReleaseNotes(data.body),
-          message: `发现新版本 v${tag}（当前模式请前往发布页下载安装版）`,
+          message: `发现新版本 v${tag}`,
           checkedAt: new Date().toISOString(),
         });
       } else {
@@ -340,18 +340,18 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
   const startUpdateAndInstall = async (): Promise<ActionResponse> => {
     if (!support.supported) {
       await shell.openExternal(state.releaseUrl || GITHUB_RELEASES_URL);
-      return { ok: true, message: '已在浏览器打开 GitHub 发布页。' };
+      return { ok: true, message: '已打开下载页面' };
     }
     if (state.phase === 'installing') {
-      return { ok: true, message: '正在安装更新，请稍候…' };
+      return { ok: true, message: '正在安装' };
     }
     if (state.phase === 'downloading') {
       installWhenDownloaded = true;
-      return { ok: true, message: '正在下载更新，完成后将自动安装重启。' };
+      return { ok: true, message: '正在下载更新' };
     }
     if (state.phase === 'downloaded') {
       void runInstall();
-      return { ok: true, message: '正在停止服务并安装新版本…' };
+      return { ok: true, message: '正在安装' };
     }
 
     try {
@@ -372,7 +372,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
         transferredBytes: 0,
         totalBytes: null,
         bytesPerSecond: null,
-        message: '正在下载更新，完成后将自动安装重启…',
+        message: '正在下载更新',
       });
       log(`Starting one-click download and install for v${state.availableVersion || 'unknown'}`);
       // 异步触发下载，进度与完成由事件驱动；下载完成后自动进入 runInstall()
@@ -389,7 +389,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
           message: formatted,
         });
       });
-      return { ok: true, message: '已开始下载更新，完成后将自动重启安装。' };
+      return { ok: true, message: '开始下载更新' };
     } catch (err) {
       installWhenDownloaded = false;
       const formatted = formatUpdateError(err);
@@ -401,7 +401,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
   const openReleasePage = async (): Promise<ActionResponse> => {
     try {
       await shell.openExternal(state.releaseUrl || GITHUB_RELEASES_URL);
-      return { ok: true, message: '已打开发布页。' };
+      return { ok: true, message: '已打开下载页面' };
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) };
     }
