@@ -7,7 +7,11 @@ import { writeJsonAtomic } from '../src/core/atomic-fs';
 import { LatencySelector } from '../src/core/latency-selector';
 import { probeSingleNodeDelay } from '../src/core/service-control';
 import { loadSettings } from '../src/core/settings';
-import { AUTO_SELECT_PROBE_URL, NODE_DELAY_PROBE_URL } from '../src/shared/probes';
+import {
+  AUTO_SELECT_PROBE_URL,
+  NODE_DELAY_PROBE_TIMEOUT_MS,
+  NODE_DELAY_PROBE_URL,
+} from '../src/shared/probes';
 import { NodeDelayResult } from '../src/shared/types';
 
 const servers: http.Server[] = [];
@@ -39,10 +43,12 @@ afterEach(async () => {
 describe('SakuraCat-aligned probe targets', () => {
   it('uses gstatic for the manual node delay test', async () => {
     const urls: string[] = [];
+    const timeouts: string[] = [];
     const controller = http.createServer((req, res) => {
       const parsed = new URL(req.url || '/', 'http://127.0.0.1');
       if (parsed.pathname === '/proxies/sakura-000/delay') {
         urls.push(parsed.searchParams.get('url') || '');
+        timeouts.push(parsed.searchParams.get('timeout') || '');
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify({ delay: 123 }));
         return;
@@ -59,7 +65,9 @@ describe('SakuraCat-aligned probe targets', () => {
     const result = await probeSingleNodeDelay(root, 'sakura-000');
 
     expect(urls).toEqual([NODE_DELAY_PROBE_URL]);
+    expect(timeouts).toEqual([String(NODE_DELAY_PROBE_TIMEOUT_MS)]);
     expect(NODE_DELAY_PROBE_URL).toBe('http://www.gstatic.com/generate_204');
+    expect(NODE_DELAY_PROBE_TIMEOUT_MS).toBe(12_000);
     expect(result.status).toBe('ok');
     expect(result.delayMs).toBe(123);
   });

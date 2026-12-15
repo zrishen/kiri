@@ -47,7 +47,7 @@ import {
   getWindowsSystemProxyAsync,
 } from './system-proxy';
 import { validateDomainList } from '../shared/domains';
-import { NODE_DELAY_PROBE_URL } from '../shared/probes';
+import { NODE_DELAY_PROBE_TIMEOUT_MS, NODE_DELAY_PROBE_URL } from '../shared/probes';
 import {
   ActionResponse,
   DashboardSnapshot,
@@ -1428,7 +1428,7 @@ export async function probeSingleNodeDelay(root: string, tag: string): Promise<N
     return { tag, status: 'error', delayMs: null, hint: '无法读取 controller secret（服务可能未启动）' };
   }
   const ctrl = new ControllerClient(settings.ControllerPort, secret);
-  const result = await ctrl.probeDelay(tag, NODE_DELAY_PROBE_URL, 5000);
+  const result = await ctrl.probeDelay(tag, NODE_DELAY_PROBE_URL, NODE_DELAY_PROBE_TIMEOUT_MS);
   const cached = recordNodeDelayResult(root, result);
   return cached ? { ...result, timestamp: cached.timestamp } : result;
 }
@@ -1501,6 +1501,28 @@ export function saveKiriRules(
   }
 }
 
+async function waitForCoreReload(
+  root: string,
+  controllerPort: number,
+  previousCorePid: number | null,
+  timeoutMs: number,
+): Promise<boolean> {
+  const statusPath = path.join(root, 'state', 'status.json');
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const status = readJsonSafe<{ Phase?: string; CorePid?: number }>(statusPath, {});
+    const phase = typeof status.Phase === 'string' ? status.Phase : '';
+    const corePid = typeof status.CorePid === 'number' ? status.CorePid : null;
+    if (phase === 'running' && corePid !== null && corePid !== previousCorePid) {
+      if (await probeTcpPort('127.0.0.1', controllerPort, 300)) {
+        return true;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  return false;
+}
+
 export async function saveAndApplyKiriRules(
   root: string,
   directDomains: string[],
@@ -1544,8 +1566,11 @@ export async function saveAndApplyKiriRules(
   if (!serviceActive) {
     return { ok: true, message: '规则已保存，服务启动后生效。' };
   }
+  const before = readJsonSafe<{ CorePid?: number }>(path.join(root, 'state', 'status.json'), {});
+  const previousCorePid = typeof before.CorePid === 'number' ? before.CorePid : null;
   writeTextAtomic(path.join(root, 'state', 'core-reload.request'), 'reload\n');
-  return { ok: true, message: '规则已应用。' };
+  const reloaded = await waitForCoreReload(root, settings.ControllerPort, previousCorePid, 15_000);
+  return { ok: true, message: reloaded ? '规则已应用。' : '规则已应用，核心正在重新加载。' };
 }
 
 export async function saveAndApplyVirtualLan(

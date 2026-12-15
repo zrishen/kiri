@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { writeJsonAtomic } from '../src/core/atomic-fs';
@@ -167,6 +168,84 @@ describe('health check routing', () => {
     expect(record).not.toBeNull();
     expect(record?.tag).toBe('sakura-000');
     expect(connects).toContain(`${HEALTH_CHECK_DOWNLOAD_DOMAIN}:443`);
+  });
+
+  it('records a full scan attempt even when every probe fails', async () => {
+    const controller = http.createServer((req, res) => {
+      const url = String(req.url || '');
+      res.setHeader('Content-Type', 'application/json');
+      if (url === '/configs') {
+        res.end(JSON.stringify({ mode: 'Rule' }));
+        return;
+      }
+      if (url === '/proxies/sakura') {
+        res.end(JSON.stringify({ type: 'Selector', now: 'sakura-region-us', all: ['sakura-region-us'] }));
+        return;
+      }
+      if (url === '/proxies/sakura-region-us') {
+        res.end(JSON.stringify({ type: 'Selector', now: 'sakura-000', all: ['sakura-000'] }));
+        return;
+      }
+      if (url === '/proxies/sakura-000') {
+        res.end(JSON.stringify({ type: 'Trojan', name: 'sakura-000', all: [] }));
+        return;
+      }
+      if (url.startsWith('/proxies/sakura-000/delay')) {
+        res.statusCode = 504;
+        res.end(JSON.stringify({ message: 'Timeout' }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+    const controllerPort = await listen(controller);
+
+    const root = makeRoot();
+    writeJsonAtomic(path.join(root, 'config', 'settings.json'), {
+      PublicPort: 58803,
+      MixedPort: 52567,
+      DnsPort: 52568,
+      ControllerPort: controllerPort,
+      TunEnabled: false,
+      SakuraSelectionRegions: ['美国'],
+      SakuraProbeTimeoutSeconds: 1,
+    });
+    fs.writeFileSync(path.join(root, 'state', 'controller-secret.txt'), 'test-secret\n', 'utf-8');
+    writeOutbounds(root);
+
+    const selector = new LatencySelector(root, loadSettings(root, false));
+    const result = await selector.selectOnce({ apply: true });
+
+    expect(result).toBeNull();
+    expect((selector as unknown as { lastFullScanAt: number }).lastFullScanAt).toBeGreaterThan(0);
+  });
+
+  it('does not advance the scan schedule when the controller is unreachable', async () => {
+    const probePort = await new Promise<number>((resolve) => {
+      const srv = net.createServer();
+      srv.listen(0, '127.0.0.1', () => {
+        const port = (srv.address() as { port: number }).port;
+        srv.close(() => resolve(port));
+      });
+    });
+    const root = makeRoot();
+    writeJsonAtomic(path.join(root, 'config', 'settings.json'), {
+      PublicPort: 58804,
+      MixedPort: 52569,
+      DnsPort: 52570,
+      ControllerPort: probePort,
+      TunEnabled: false,
+      SakuraSelectionRegions: ['美国'],
+      SakuraProbeTimeoutSeconds: 1,
+    });
+    fs.writeFileSync(path.join(root, 'state', 'controller-secret.txt'), 'test-secret\n', 'utf-8');
+    writeOutbounds(root);
+
+    const selector = new LatencySelector(root, loadSettings(root, false));
+    const result = await selector.selectOnce({ apply: true });
+
+    expect(result).toBeNull();
+    expect((selector as unknown as { lastFullScanAt: number }).lastFullScanAt).toBe(0);
   });
 
   it('runs a full scan at startup and on its own interval regardless of the removed failover-only setting', async () => {

@@ -545,7 +545,7 @@ export function App() {
     let cursor = 0;
     let done = 0;
     const failed: string[] = [];
-    const concurrency = Math.min(4, targets.length);
+    const concurrency = Math.min(sakuraViaDomestic ? 2 : 4, targets.length);
     const workers = Array.from({ length: concurrency }, async () => {
       while (cursor < targets.length && !cancelTestRef.current) {
         const item = targets[cursor];
@@ -592,7 +592,7 @@ export function App() {
     }
     setTestingNodes(false);
     return failed;
-  }, []);
+  }, [sakuraViaDomestic]);
 
   // 进入节点页时读取主进程保存的上次成功测速结果，仅填充本次尚未测过的节点。
   useEffect(() => {

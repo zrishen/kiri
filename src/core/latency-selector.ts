@@ -634,6 +634,20 @@ export class LatencySelector {
     const ctrl = this.getController();
     if (!data || !ctrl) return null;
 
+    // Only advance the scan schedule once the controller is actually reachable;
+    // otherwise keep retrying on the next tick while the core is starting up.
+    let controllerReady = false;
+    try {
+      controllerReady = (await ctrl.getConfigs(1500)) !== null;
+    } catch {
+      controllerReady = false;
+    }
+    if (!controllerReady) return null;
+
+    // Mark the scan attempt before probing so a failed scan (e.g. under relay
+    // congestion) still advances the schedule instead of retrying every 30s.
+    this.lastFullScanAt = Date.now();
+
     const current = await this.currentActiveMember(data);
     const nowSec = Date.now() / 1000;
     const rejSeconds = Math.max(1, Number(this.settings.SakuraRejectionSeconds ?? 300));
@@ -668,7 +682,10 @@ export class LatencySelector {
     const delayResults: Array<{ member: CandidateMember; delay: number }> = [];
 
     let idx = 0;
-    const workers = Array.from({ length: Math.min(9, poolMembers.length) }, async () => {
+    // Chained serial dialing through one domestic relay saturates quickly;
+    // keep probe concurrency lower to avoid self-induced timeouts.
+    const probeConcurrency = this.settings.SakuraViaDomestic ? 4 : 9;
+    const workers = Array.from({ length: Math.min(probeConcurrency, poolMembers.length) }, async () => {
       while (idx < poolMembers.length) {
         const m = poolMembers[idx];
         idx += 1;
