@@ -637,6 +637,63 @@ export async function installKiriHelperService(root: string): Promise<ActionResp
   return { ok: false, message: '后台服务已注册但未能及时就绪，请重新安装后台服务。' };
 }
 
+export function buildHelperRespawnScript(
+  taskName: string = HELPER_TASK_NAME,
+  processName = 'Kiri',
+  waitExitSeconds = 30,
+  waitNewSeconds = 90,
+): string {
+  const safeTask = taskName.replace(/'/g, "''");
+  const safeProc = processName.replace(/'/g, "''");
+  const exitSec = Math.max(5, Math.min(120, Math.floor(waitExitSeconds)));
+  const newSec = Math.max(10, Math.min(300, Math.floor(waitNewSeconds)));
+  return [
+    "$ProgressPreference = 'SilentlyContinue'",
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    `$waitExit = (Get-Date).AddSeconds(${exitSec})`,
+    'while ((Get-Date) -lt $waitExit) {',
+    `  if (-not (Get-Process -Name '${safeProc}' -ErrorAction SilentlyContinue)) { break }`,
+    '  Start-Sleep -Milliseconds 250',
+    '}',
+    `$waitNew = (Get-Date).AddSeconds(${newSec})`,
+    'while ((Get-Date) -lt $waitNew) {',
+    `  if (Get-Process -Name '${safeProc}' -ErrorAction SilentlyContinue) {`,
+    '    Start-Sleep -Milliseconds 300',
+    `    Start-ScheduledTask -TaskName '${safeTask}' -ErrorAction SilentlyContinue | Out-Null`,
+    '    break',
+    '  }',
+    '  Start-Sleep -Milliseconds 300',
+    '}',
+  ].join('\n');
+}
+
+function spawnElevatedHelperRespawnWatcher(): void {
+  if (process.platform !== 'win32' || !isProcessElevated()) return;
+  try {
+    const script = buildHelperRespawnScript(HELPER_TASK_NAME, 'Kiri');
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      { detached: true, stdio: 'ignore', windowsHide: true },
+    );
+    child.unref();
+  } catch {
+    // Non-fatal: new version can still fall back to standard helper startup
+  }
+}
+
+async function waitForHelperPing(root: string, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if ((await pingHelper(root, 400)).running) {
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  return false;
+}
+
 async function ensurePrivilegedOrHelper(
   root: string,
 ): Promise<{ ok: true; viaHelper: boolean } | { ok: false; message: string }> {
@@ -645,6 +702,15 @@ async function ensurePrivilegedOrHelper(
   }
   if ((await pingHelper(root, 400)).running) {
     return { ok: true, viaHelper: true };
+  }
+  // If KiriHelper task is already installed (e.g. right after silent auto-update or Windows login),
+  // wait briefly for it to finish starting instead of immediately prompting UAC.
+  const taskInfo = await getHelperTaskInfoAsync();
+  if (taskInfo.installed) {
+    cachedHelperInstalled = true;
+    if (await waitForHelperPing(root, 10_000)) {
+      return { ok: true, viaHelper: true };
+    }
   }
   // Automatically register & start KiriHelper once on demand (single UAC, zero manual setup)
   const installed = await installKiriHelperService(root);
@@ -741,7 +807,10 @@ export async function runKiriHelperDaemon(
     onUninstallComplete: () => {
       options.onExit?.(0);
     },
-    onShutdownComplete: () => {
+    onShutdownComplete: (info) => {
+      if (info.restartAfterUpdate) {
+        spawnElevatedHelperRespawnWatcher();
+      }
       options.onExit?.(0);
     },
     handlers: {
@@ -776,14 +845,25 @@ export async function runKiriHelperDaemon(
   return handle;
 }
 
-export async function shutdownHelperForUpdate(root: string): Promise<ActionResponse> {
+export async function shutdownHelperForUpdate(
+  root: string,
+  options: { restartAfterUpdate?: boolean; watchPid?: number } = {},
+): Promise<ActionResponse> {
   const helper = await pingHelper(root, 400);
   if (!helper.running) {
     return { ok: true, message: '后台服务未在运行。' };
   }
   appendRotatingLog(path.join(root, 'logs', 'gui.log'), 'Action: shutdownHelperForUpdate');
   try {
-    const res = await callHelperAction(root, '/action/shutdown', {}, 35_000);
+    const res = await callHelperAction(
+      root,
+      '/action/shutdown',
+      {
+        restartAfterUpdate: Boolean(options.restartAfterUpdate),
+        watchPid: options.watchPid ?? process.pid,
+      },
+      35_000,
+    );
     const deadline = Date.now() + 5_000;
     while (Date.now() < deadline) {
       if (helper.pid && !isPidAlive(helper.pid)) {

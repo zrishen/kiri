@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { buildHelperRespawnScript } from '../src/core/service-control';
 import {
   callHelperAction,
   getHelperStatePath,
+  HelperShutdownInfo,
   pingHelper,
   startHelperServer,
 } from '../src/core/service-helper';
@@ -120,13 +122,13 @@ describe('helper shutdown for update', () => {
 
     const stopMock = vi.fn(async () => ({ ok: true, message: '服务已停止。' }));
     const uninstallMock = vi.fn(async () => ({ ok: true, message: '已卸载' }));
-    let shutdownDone = false;
+    let shutdownInfo: HelperShutdownInfo | null = null;
 
     const handle = await startHelperServer({
       root,
       allowUnprivileged: true,
-      onShutdownComplete: () => {
-        shutdownDone = true;
+      onShutdownComplete: (info) => {
+        shutdownInfo = info;
       },
       handlers: {
         start: async () => ({ ok: true, message: 'ok' }),
@@ -142,20 +144,32 @@ describe('helper shutdown for update', () => {
 
     try {
       expect((await pingHelper(root, 500)).running).toBe(true);
-      const res = await callHelperAction(root, '/action/shutdown', {}, 5_000);
+      const res = await callHelperAction(
+        root,
+        '/action/shutdown',
+        { restartAfterUpdate: true, watchPid: 12345 },
+        5_000,
+      );
       expect(res.ok).toBe(true);
       expect(stopMock).toHaveBeenCalledTimes(1);
       expect(uninstallMock).not.toHaveBeenCalled();
 
       const deadline = Date.now() + 3_000;
-      while (!shutdownDone && Date.now() < deadline) {
+      while (!shutdownInfo && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 50));
       }
-      expect(shutdownDone).toBe(true);
+      expect(shutdownInfo).toEqual({ restartAfterUpdate: true, watchPid: 12345 });
       expect(fs.existsSync(getHelperStatePath(root))).toBe(false);
       expect((await pingHelper(root, 300)).running).toBe(false);
     } finally {
       await handle.close();
     }
+  });
+
+  it('builds a hidden two-phase helper respawn script for zero-UAC updates', () => {
+    const script = buildHelperRespawnScript('KiriHelper', 'Kiri', 30, 90);
+    expect(script).toContain("Get-Process -Name 'Kiri'");
+    expect(script).toContain("Start-ScheduledTask -TaskName 'KiriHelper'");
+    expect(script.indexOf('-not (Get-Process')).toBeLessThan(script.indexOf("Start-ScheduledTask -TaskName 'KiriHelper'"));
   });
 });

@@ -322,7 +322,7 @@ if (cli.helper) {
       ? nativeImage.createFromPath(iconPath)
       : nativeImage.createFromPath(resolveAssetPath('kiri.png'));
     tray = new Tray(icon);
-    tray.setToolTip('Kiri（可狸）');
+    tray.setToolTip('Kiri');
     tray.setContextMenu(
       Menu.buildFromTemplate([
         { label: '打开主界面', click: () => restoreMainWindow() },
@@ -475,10 +475,14 @@ if (cli.helper) {
           path.join(dataRoot, 'logs', 'gui.log'),
           stopRes.ok ? 'Action: stopService (for update)' : `Action: stopService (for update) failed: ${stopRes.message}`,
         );
-        const helperRes = await settleSoon(shutdownHelperForUpdate(dataRoot), 8_000, {
-          ok: false,
-          message: '等待后台服务释放超时',
-        });
+        const helperRes = await settleSoon(
+          shutdownHelperForUpdate(dataRoot, { restartAfterUpdate: true, watchPid: process.pid }),
+          8_000,
+          {
+            ok: false,
+            message: '等待后台服务释放超时',
+          },
+        );
         appendRotatingLog(
           path.join(dataRoot, 'logs', 'gui.log'),
           helperRes.ok

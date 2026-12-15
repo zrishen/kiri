@@ -136,12 +136,17 @@ function writeJson(res: http.ServerResponse, status: number, payload: unknown): 
   res.end(body);
 }
 
+export interface HelperShutdownInfo {
+  restartAfterUpdate: boolean;
+  watchPid: number;
+}
+
 export async function startHelperServer(options: {
   root: string;
   handlers: HelperActionHandlers;
   allowUnprivileged?: boolean;
   onUninstallComplete?: () => void;
-  onShutdownComplete?: () => void;
+  onShutdownComplete?: (info: HelperShutdownInfo) => void;
 }): Promise<HelperServerHandle> {
   const root = path.resolve(options.root);
   if (!options.allowUnprivileged && !isProcessElevated()) {
@@ -275,7 +280,15 @@ export async function startHelperServer(options: {
         return;
       }
       if (urlPath === '/action/shutdown') {
-        appendRotatingLog(logPath, 'Helper IPC: shutdown (for update)');
+        const restartAfterUpdate = Boolean(body.restartAfterUpdate);
+        const watchPid =
+          typeof body.watchPid === 'number' && Number.isInteger(body.watchPid) && body.watchPid > 0
+            ? body.watchPid
+            : 0;
+        appendRotatingLog(
+          logPath,
+          `Helper IPC: shutdown (for update, restartAfterUpdate=${restartAfterUpdate}, watchPid=${watchPid})`,
+        );
         const result = await serialize(() => options.handlers.stop());
         writeJson(res, 200, {
           ok: true,
@@ -283,7 +296,7 @@ export async function startHelperServer(options: {
         });
         setTimeout(() => {
           void handle.close().finally(() => {
-            options.onShutdownComplete?.();
+            options.onShutdownComplete?.({ restartAfterUpdate, watchPid });
           });
         }, 150);
         return;
