@@ -158,7 +158,22 @@ if (cli.helper) {
   let quitRequested = false;
   let quitReady = false;
   let skipStopOnQuit = false;
+  let launchStarting = false;
   const runSerialized = createSerialQueue();
+
+  const readStatusFile = (): { phase: string; updatedAt: string } => {
+    try {
+      const parsed = JSON.parse(
+        fs.readFileSync(path.join(dataRoot, 'state', 'status.json'), 'utf-8'),
+      ) as { Phase?: unknown; UpdatedAt?: unknown };
+      return {
+        phase: typeof parsed.Phase === 'string' ? parsed.Phase : '',
+        updatedAt: typeof parsed.UpdatedAt === 'string' ? parsed.UpdatedAt : '',
+      };
+    } catch {
+      return { phase: '', updatedAt: '' };
+    }
+  };
 
   const settleSoon = <T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> =>
     new Promise((resolve) => {
@@ -335,7 +350,7 @@ if (cli.helper) {
 
   const registerIpcHandlers = () => {
     ipcMain.handle('kiri:get-dashboard', (_e, forceFull: boolean) =>
-      collectDashboardSnapshot(dataRoot, Boolean(forceFull)),
+      collectDashboardSnapshot(dataRoot, Boolean(forceFull), { launchStarting }),
     );
     ipcMain.handle('kiri:start-service', () => runSerialized(() => startKiriService(dataRoot)));
     ipcMain.handle('kiri:stop-service', () => runSerialized(() => stopKiriService(dataRoot)));
@@ -506,20 +521,39 @@ if (cli.helper) {
       }, 15_000);
       startupUpdateTimer.unref?.();
     }
-    void runSerialized(() => ensureKiriServiceRunning(dataRoot)).then((res) => {
-      if (!res.ok) {
-        appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), `Action: startService (on launch) skipped: ${res.message}`);
-        if (mainWindow) {
-          void dialog.showMessageBox(mainWindow, {
-            type: 'warning',
-            title: 'Kiri 服务未能启动',
-            message: res.message,
-          });
+    launchStarting = true;
+    const statusBeforeLaunch = readStatusFile();
+    void runSerialized(() => ensureKiriServiceRunning(dataRoot))
+      .then(async (res) => {
+        if (!res.ok) {
+          appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), `Action: startService (on launch) skipped: ${res.message}`);
+          if (mainWindow) {
+            void dialog.showMessageBox(mainWindow, {
+              type: 'warning',
+              title: 'Kiri 服务未能启动',
+              message: res.message,
+            });
+          }
+          return;
         }
-      } else {
         appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Action: startService (on launch)');
-      }
-    });
+        if (res.message === '服务已在运行。') return;
+        const deadline = Date.now() + 30_000;
+        while (Date.now() < deadline && !quitRequested) {
+          const status = readStatusFile();
+          if (status.updatedAt && status.updatedAt !== statusBeforeLaunch.updatedAt) break;
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      })
+      .catch((err) => {
+        appendRotatingLog(
+          path.join(dataRoot, 'logs', 'gui.log'),
+          `Action: startService (on launch) failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      })
+      .finally(() => {
+        launchStarting = false;
+      });
   });
 
   app.on('before-quit', (event) => {

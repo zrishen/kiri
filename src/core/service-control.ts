@@ -198,7 +198,7 @@ export async function getHelperTaskInfoAsync(): Promise<{
 export async function collectDashboardSnapshot(
   root: string,
   forceFull = true,
-  options: { deepAdapterProbe?: boolean } = {},
+  options: { deepAdapterProbe?: boolean; launchStarting?: boolean } = {},
 ): Promise<DashboardSnapshot> {
   const settings = loadSettings(root, false);
   const stateDir = path.join(root, 'state');
@@ -311,6 +311,9 @@ export async function collectDashboardSnapshot(
     collectedAt: new Date().toISOString(),
     service: {
       phase: typeof statusJson.Phase === 'string' ? statusJson.Phase : '',
+      starting:
+        options.launchStarting === true ||
+        (typeof statusJson.Phase === 'string' && statusJson.Phase.toLowerCase() === 'starting'),
       supervisorPid: typeof statusJson.SupervisorPid === 'number' ? statusJson.SupervisorPid : null,
       corePid: typeof statusJson.CorePid === 'number' ? statusJson.CorePid : null,
       gatewayPid: typeof statusJson.GatewayPid === 'number' ? statusJson.GatewayPid : null,
@@ -642,35 +645,85 @@ export function buildHelperRespawnScript(
   processName = 'Kiri',
   waitExitSeconds = 30,
   waitNewSeconds = 90,
+  options: { watchPid?: number; statePath?: string; logPath?: string; sinceMs?: number } = {},
 ): string {
   const safeTask = taskName.replace(/'/g, "''");
   const safeProc = processName.replace(/'/g, "''");
   const exitSec = Math.max(5, Math.min(120, Math.floor(waitExitSeconds)));
   const newSec = Math.max(10, Math.min(300, Math.floor(waitNewSeconds)));
+  const watchPid =
+    typeof options.watchPid === 'number' && options.watchPid > 0 ? Math.floor(options.watchPid) : 0;
+  const sinceMs =
+    typeof options.sinceMs === 'number' && options.sinceMs > 0 ? Math.floor(options.sinceMs) : Date.now();
+  const statePath = (options.statePath || '').replace(/'/g, "''");
+  const logPath = (options.logPath || '').replace(/'/g, "''");
+
   return [
     "$ProgressPreference = 'SilentlyContinue'",
     "$ErrorActionPreference = 'SilentlyContinue'",
-    `$waitExit = (Get-Date).AddSeconds(${exitSec})`,
-    'while ((Get-Date) -lt $waitExit) {',
-    `  if (-not (Get-Process -Name '${safeProc}' -ErrorAction SilentlyContinue)) { break }`,
-    '  Start-Sleep -Milliseconds 250',
+    `$watchPid = ${watchPid}`,
+    `$since = [DateTimeOffset]::FromUnixTimeMilliseconds(${sinceMs}).LocalDateTime`,
+    `$statePath = '${statePath}'`,
+    `$logPath = '${logPath}'`,
+    'function Write-RespawnLog([string]$message) {',
+    '  if (-not $logPath) { return }',
+    '  try {',
+    "    $ts = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss.fff')",
+    '    Add-Content -LiteralPath $logPath -Value "$ts Helper respawn watcher: $message" -ErrorAction SilentlyContinue',
+    '  } catch {}',
     '}',
-    `$waitNew = (Get-Date).AddSeconds(${newSec})`,
-    'while ((Get-Date) -lt $waitNew) {',
-    `  if (Get-Process -Name '${safeProc}' -ErrorAction SilentlyContinue) {`,
-    '    Start-Sleep -Milliseconds 300',
-    `    Start-ScheduledTask -TaskName '${safeTask}' -ErrorAction SilentlyContinue | Out-Null`,
-    '    break',
+    `Write-RespawnLog "started (watchPid=$watchPid, task='${safeTask}')"`,
+    `$waitExit = (Get-Date).AddSeconds(${exitSec})`,
+    'if ($watchPid -gt 0) {',
+    '  while ((Get-Date) -lt $waitExit) {',
+    '    if (-not (Get-Process -Id $watchPid -ErrorAction SilentlyContinue)) { break }',
+    '    Start-Sleep -Milliseconds 250',
     '  }',
+    '} else {',
+    '  while ((Get-Date) -lt $waitExit) {',
+    `    if (-not (Get-Process -Name '${safeProc}' -ErrorAction SilentlyContinue)) { break }`,
+    '    Start-Sleep -Milliseconds 250',
+    '  }',
+    '}',
+    `$newDeadline = (Get-Date).AddSeconds(${newSec})`,
+    '$sawNew = $false',
+    'while ((Get-Date) -lt $newDeadline) {',
+    `  $candidates = @(Get-Process -Name '${safeProc}' -ErrorAction SilentlyContinue | ForEach-Object { if ($_.Id -ne $watchPid) { try { if ($_.StartTime -ge $since) { $_ } } catch {} } })`,
+    '  if ($candidates.Count -gt 0) { $sawNew = $true; break }',
     '  Start-Sleep -Milliseconds 300',
     '}',
+    'Write-RespawnLog "new GUI detected=$sawNew; requesting scheduled task"',
+    `$startDeadline = (Get-Date).AddSeconds(${newSec})`,
+    '$attempts = 0',
+    '$ready = $false',
+    'while ((Get-Date) -lt $startDeadline) {',
+    '  if ($statePath -and (Test-Path -LiteralPath $statePath)) {',
+    '    try {',
+    '      $state = Get-Content -LiteralPath $statePath -Raw -ErrorAction Stop | ConvertFrom-Json',
+    '      $helperPid = [int]$state.Pid',
+    '      if ($helperPid -gt 0) {',
+    '        $helperProc = Get-Process -Id $helperPid -ErrorAction SilentlyContinue',
+    '        if ($helperProc -and $helperProc.StartTime -ge $since) { $ready = $true; break }',
+    '      }',
+    '    } catch {}',
+    '  }',
+    '  $attempts++',
+    `  Start-ScheduledTask -TaskName '${safeTask}' -ErrorAction SilentlyContinue | Out-Null`,
+    '  Start-Sleep -Milliseconds 900',
+    '}',
+    'if ($ready) { Write-RespawnLog "helper ready after $attempts attempt(s)" } else { Write-RespawnLog "helper not confirmed after $attempts attempt(s)" }',
   ].join('\n');
 }
 
-function spawnElevatedHelperRespawnWatcher(): void {
+function spawnElevatedHelperRespawnWatcher(root: string, watchPid: number): void {
   if (process.platform !== 'win32' || !isProcessElevated()) return;
   try {
-    const script = buildHelperRespawnScript(HELPER_TASK_NAME, 'Kiri');
+    const script = buildHelperRespawnScript(HELPER_TASK_NAME, 'Kiri', 30, 90, {
+      watchPid,
+      statePath: getHelperStatePath(root),
+      logPath: path.join(root, 'logs', 'helper.log'),
+      sinceMs: Date.now(),
+    });
     const encoded = Buffer.from(script, 'utf16le').toString('base64');
     const child = spawn(
       'powershell.exe',
@@ -694,6 +747,14 @@ async function waitForHelperPing(root: string, timeoutMs: number): Promise<boole
   return false;
 }
 
+function startHelperTaskSilently(): Promise<{ ok: boolean; error?: string }> {
+  if (process.platform !== 'win32') {
+    return Promise.resolve({ ok: false, error: 'unsupported platform' });
+  }
+  const script = `$ProgressPreference = 'SilentlyContinue'; Start-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -ErrorAction SilentlyContinue`;
+  return runPowerShellScript(script, 8000);
+}
+
 async function ensurePrivilegedOrHelper(
   root: string,
 ): Promise<{ ok: true; viaHelper: boolean } | { ok: false; message: string }> {
@@ -704,13 +765,19 @@ async function ensurePrivilegedOrHelper(
     return { ok: true, viaHelper: true };
   }
   // If KiriHelper task is already installed (e.g. right after silent auto-update or Windows login),
-  // wait briefly for it to finish starting instead of immediately prompting UAC.
+  // wake it through Task Scheduler without UAC and wait for it instead of prompting.
   const taskInfo = await getHelperTaskInfoAsync();
   if (taskInfo.installed) {
     cachedHelperInstalled = true;
-    if (await waitForHelperPing(root, 10_000)) {
-      return { ok: true, viaHelper: true };
+    appendRotatingLog(path.join(root, 'logs', 'gui.log'), 'Action: startHelperTask (existing)');
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      await startHelperTaskSilently();
+      if (await waitForHelperPing(root, 2_500)) {
+        return { ok: true, viaHelper: true };
+      }
     }
+    appendRotatingLog(path.join(root, 'logs', 'gui.log'), 'Action: startHelperTask timed out');
   }
   // Automatically register & start KiriHelper once on demand (single UAC, zero manual setup)
   const installed = await installKiriHelperService(root);
@@ -809,7 +876,7 @@ export async function runKiriHelperDaemon(
     },
     onShutdownComplete: (info) => {
       if (info.restartAfterUpdate) {
-        spawnElevatedHelperRespawnWatcher();
+        spawnElevatedHelperRespawnWatcher(path.resolve(root), info.watchPid);
       }
       options.onExit?.(0);
     },

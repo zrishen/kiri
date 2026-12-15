@@ -256,6 +256,10 @@ export function App() {
   const autostartOn =
     optimisticAutostart ?? Boolean(snap?.autostart.installed && snap.autostart.enabled);
   const isServiceRunning = Boolean(snap?.service.phase === 'running' && snap?.ports.publicOpen);
+  const serviceStarting = Boolean(snap?.service.starting) || snap?.service.phase === 'starting';
+  const serviceRecovering = snap?.service.phase === 'recovering';
+  const serviceInTransition = serviceStarting || serviceRecovering;
+  const startupLabel = serviceRecovering ? '恢复中' : '启动中';
   const currentProxyMode = optimisticProxyMode ?? normalizeUiProxyMode(snap?.mode.proxy);
 
   const isRuleTextsDirty =
@@ -1216,8 +1220,8 @@ export function App() {
         <div className="sidebar-footer">
           <div className="sidebar-status-row">
             <div className="service-pill">
-              <span className={`dot ${tunSwitching ? 'warn' : isServiceRunning ? 'ok' : snap?.service.phase === 'blocked' ? 'warn' : 'danger'}`} />
-              <span>{tunSwitching ? '切换中' : isServiceRunning ? '运行中' : formatPhase(snap?.service.phase || '')}</span>
+              <span className={`dot ${tunSwitching ? 'warn' : isServiceRunning ? 'ok' : snap?.service.phase === 'blocked' || serviceInTransition ? 'warn' : 'danger'}`} />
+              <span>{tunSwitching ? '切换中' : isServiceRunning ? '运行中' : serviceInTransition ? startupLabel : formatPhase(snap?.service.phase || '')}</span>
             </div>
             <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>{formatProxyMode(currentProxyMode)}</span>
           </div>
@@ -1422,6 +1426,10 @@ export function App() {
                           <span className="pill warn">冲突：{snap.network.otherTun}</span>
                         ) : tunSwitching ? (
                           <span className="pill warn">切换中</span>
+                        ) : tunEnabled && (serviceInTransition || isServiceRunning) ? (
+                          <span className="pill warn">{isServiceRunning ? '启动中' : startupLabel}</span>
+                        ) : tunEnabled ? (
+                          <span className="pill">待启动</span>
                         ) : (
                           <span className="pill">未开启</span>
                         )}
@@ -1473,8 +1481,14 @@ export function App() {
                         <span>虚拟局域网</span>
                         {lanEnabled && snap?.virtualLan?.running ? (
                           <span className="pill ok">{snap.virtualLan.ipv4 || '连接中'}</span>
+                        ) : lanEnabled && serviceInTransition ? (
+                          <span className="pill warn">{startupLabel}</span>
                         ) : lanEnabled && snap?.virtualLan?.error ? (
                           <span className="pill warn">未就绪</span>
+                        ) : lanEnabled && isServiceRunning ? (
+                          <span className="pill warn">启动中</span>
+                        ) : lanEnabled ? (
+                          <span className="pill">待启动</span>
                         ) : (
                           <span className="pill">未开启</span>
                         )}

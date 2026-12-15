@@ -167,9 +167,34 @@ describe('helper shutdown for update', () => {
   });
 
   it('builds a hidden two-phase helper respawn script for zero-UAC updates', () => {
-    const script = buildHelperRespawnScript('KiriHelper', 'Kiri', 30, 90);
+    const script = buildHelperRespawnScript('KiriHelper', 'Kiri', 30, 90, {
+      watchPid: 12345,
+      statePath: 'C:\\root\\state\\helper.json',
+      logPath: 'C:\\root\\logs\\helper.log',
+      sinceMs: 1_700_000_000_000,
+    });
+    expect(script).toContain('$watchPid = 12345');
+    expect(script).toContain('$since = [DateTimeOffset]::FromUnixTimeMilliseconds(1700000000000).LocalDateTime');
+    expect(script).toContain("$statePath = 'C:\\root\\state\\helper.json'");
+    expect(script).toContain("$logPath = 'C:\\root\\logs\\helper.log'");
+    expect(script).toContain("Get-Process -Id $watchPid");
     expect(script).toContain("Get-Process -Name 'Kiri'");
     expect(script).toContain("Start-ScheduledTask -TaskName 'KiriHelper'");
-    expect(script.indexOf('-not (Get-Process')).toBeLessThan(script.indexOf("Start-ScheduledTask -TaskName 'KiriHelper'"));
+    expect(script).toContain('while ((Get-Date) -lt $startDeadline)');
+    // Retry the existing scheduled task only after confirming the new GUI exists,
+    // and stop once a freshly started helper writes its state file.
+    expect(script.indexOf('new GUI detected=')).toBeLessThan(
+      script.indexOf("Start-ScheduledTask -TaskName 'KiriHelper'"),
+    );
+    expect(script.indexOf('Test-Path -LiteralPath $statePath')).toBeLessThan(
+      script.indexOf("Start-ScheduledTask -TaskName 'KiriHelper'"),
+    );
+  });
+
+  it('keeps the process-name fallback when no watch pid is supplied', () => {
+    const script = buildHelperRespawnScript('KiriHelper', 'Kiri', 30, 90);
+    expect(script).toContain('$watchPid = 0');
+    expect(script).toContain("if (-not (Get-Process -Name 'Kiri'");
+    expect(script).toContain("Start-ScheduledTask -TaskName 'KiriHelper'");
   });
 });

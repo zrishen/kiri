@@ -212,6 +212,25 @@ describe('service-control', () => {
     }
   });
 
+  it('reports launch-starting state in the dashboard snapshot', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-starting-test-'));
+    try {
+      writeJsonAtomic(path.join(tempRoot, 'config', 'settings.json'), {
+        PublicPort: 58799,
+        MixedPort: 52550,
+        DnsPort: 52553,
+        ControllerPort: 52540,
+        TunName: 'kiri-shadow-tun',
+      });
+      const idle = await collectDashboardSnapshot(tempRoot, false);
+      expect(idle.service.starting).toBe(false);
+      const starting = await collectDashboardSnapshot(tempRoot, false, { launchStarting: true });
+      expect(starting.service.starting).toBe(true);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it('treats EPERM from process.kill(pid, 0) as alive for elevated child processes on Windows', () => {
     const spy = vi.spyOn(process, 'kill').mockImplementation((pid: number) => {
       if (pid === 42424) {

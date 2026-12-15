@@ -131,6 +131,7 @@ export interface DashboardSnapshot {
   collectedAt: string;
   service: {
     phase: string;
+    starting: boolean;
     supervisorPid: number | null;
     corePid: number | null;
     gatewayPid: number | null;
