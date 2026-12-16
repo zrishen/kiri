@@ -142,6 +142,11 @@ describe('health check routing', () => {
         res.end(JSON.stringify({ type: 'Selector', now: 'sakura-000', all: ['sakura-000'] }));
         return;
       }
+      if (url.startsWith('/proxies/sakura-000/delay')) {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ delay: 37 }));
+        return;
+      }
       res.statusCode = 404;
       res.end('{}');
     });
@@ -167,7 +172,12 @@ describe('health check routing', () => {
 
     expect(record).not.toBeNull();
     expect(record?.tag).toBe('sakura-000');
+    expect(record?.latency_ms).toBeNull();
     expect(connects).toContain(`${HEALTH_CHECK_DOWNLOAD_DOMAIN}:443`);
+    const savedHealth = JSON.parse(
+      fs.readFileSync(path.join(root, 'state', 'sakura-health.json'), 'utf-8'),
+    );
+    expect(savedHealth.last_health.latency_ms).toBeNull();
   });
 
   it('records a full scan attempt even when every probe fails', async () => {

@@ -575,45 +575,56 @@ export function App() {
     setTestingNodes(true);
     const startedAt = Date.now();
     setTestProgress({ done: 0, total: targets.length, startedAt, lastAt: startedAt, finished: false });
-    setDelays((prev) => {
-      const copy = { ...prev };
-      for (const item of targets) {
-        copy[item.tag] = { tag: item.tag, status: 'testing', delayMs: null, hint: '测试中…' };
-      }
-      return copy;
-    });
 
-    let cursor = 0;
+    let index = 0;
     let done = 0;
     const failed: string[] = [];
-    const concurrency = Math.min(sakuraViaDomestic ? 2 : 4, targets.length);
-    const workers = Array.from({ length: concurrency }, async () => {
-      while (cursor < targets.length && !cancelTestRef.current) {
-        const item = targets[cursor];
-        cursor += 1;
-        const result = await window.kiri.probeNodeDelay(item.tag);
-        if (!cancelTestRef.current) {
-          if (result.status !== 'ok') {
-            failed.push(item.tag);
-          } else if (result.timestamp) {
-            const testedAt = result.timestamp;
-            setLastDelayTestAt((prev) => (prev && prev > testedAt ? prev : testedAt));
-          }
+    const chunkSize = 8;
+
+    while (index < targets.length && !cancelTestRef.current) {
+      const chunk = targets.slice(index, index + chunkSize);
+      index += chunk.length;
+      setDelays((prev) => {
+        const copy = { ...prev };
+        for (const item of chunk) {
+          copy[item.tag] = { tag: item.tag, status: 'testing', delayMs: null, hint: '测试中…' };
         }
-        done += 1;
-        setTestProgress((prev) =>
-          prev ? { ...prev, done: Math.min(prev.total, done), lastAt: Date.now() } : prev,
-        );
-        setDelays((prev) => ({
-          ...prev,
-          [item.tag]: cancelTestRef.current
-            ? { tag: item.tag, status: 'untested', delayMs: null, hint: '已取消' }
-            : result,
+        return copy;
+      });
+
+      let results: NodeDelayResult[];
+      try {
+        results = await window.kiri.probeNodeDelays(chunk.map((item) => item.tag));
+      } catch {
+        results = chunk.map((item) => ({
+          tag: item.tag,
+          status: 'error',
+          delayMs: null,
+          hint: '测试失败',
         }));
       }
-    });
+      if (cancelTestRef.current) break;
 
-    await Promise.all(workers);
+      for (const result of results) {
+        if (result.status !== 'ok') {
+          failed.push(result.tag);
+        } else if (result.timestamp) {
+          const testedAt = result.timestamp;
+          setLastDelayTestAt((prev) => (prev && prev > testedAt ? prev : testedAt));
+        }
+      }
+      done += chunk.length;
+      setTestProgress((prev) =>
+        prev ? { ...prev, done: Math.min(prev.total, done), lastAt: Date.now() } : prev,
+      );
+      setDelays((prev) => {
+        const copy = { ...prev };
+        for (const result of results) {
+          copy[result.tag] = result;
+        }
+        return copy;
+      });
+    }
 
     if (cancelTestRef.current) {
       setDelays((prev) => {
@@ -633,7 +644,7 @@ export function App() {
     }
     setTestingNodes(false);
     return failed;
-  }, [sakuraViaDomestic]);
+  }, []);
 
   // 进入节点页时读取主进程保存的上次成功测速结果，仅填充本次尚未测过的节点。
   useEffect(() => {
@@ -1629,7 +1640,11 @@ export function App() {
                         </span>
                         {snap?.node.throughputKbps && snap.node.throughputKbps > 0 ? (
                           <span className="stat-tile-kbps">
-                            {` · ${Math.round(snap.node.throughputKbps)} KB/s`}
+                            {` · ${Math.round(snap.node.throughputKbps)} KB/s${
+                              snap.node.delayMs && snap.node.delayMs > 0
+                                ? ` · ${Math.round(snap.node.delayMs)} ms`
+                                : ''
+                            }`}
                           </span>
                         ) : null}
                       </div>

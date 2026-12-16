@@ -5,6 +5,8 @@ import path from 'node:path';
 import tls from 'node:tls';
 import { formatLocalIsoTimestamp, readJsonSafe, readTextSafe, writeJsonAtomic } from './atomic-fs';
 import { ControllerClient } from './controller-client';
+import { recordNodeDelayResult } from './node-delays';
+import { probeWarmNodeDelays } from './node-latency-probe';
 import { flushSystemDnsCache } from './network';
 import { getConfiguredOutboundTags, openIsolatedProbePool } from './isolated-probes';
 import {
@@ -19,7 +21,7 @@ import { loadSettings } from './settings';
 import { loadRuntimeOutbounds } from './runtime-outbounds';
 import { OutboundsPayload } from './subscription';
 import { HEALTH_CHECK_DOWNLOAD_DOMAIN } from '../shared/domains';
-import { AUTO_SELECT_PROBE_URL } from '../shared/probes';
+import { AUTO_SELECT_PROBE_URL, NODE_DELAY_PROBE_URL } from '../shared/probes';
 import { GatewaySettings } from '../shared/types';
 
 // Aligned with SakuraCat's URLTest health check. Plain HTTP avoids an extra
@@ -947,6 +949,48 @@ export class LatencySelector {
       timeoutMs,
     });
 
+    // Measure latency with the same warm-connection semantics as the node page
+    // (and SakuraCat unified-delay). Run it after the download probe so it does
+    // not add contention to the throughput measurement.
+    let latencyMs: number | null = null;
+    if (dl.ok) {
+      let warmAvailable = false;
+      try {
+        const warm = await probeWarmNodeDelays(this.root, [current.tag], { timeoutMs, concurrency: 1 });
+        warmAvailable = true;
+        const measured = warm[current.tag];
+        if (
+          measured?.status === 'ok' &&
+          typeof measured.delayMs === 'number' &&
+          Number.isFinite(measured.delayMs) &&
+          measured.delayMs > 0
+        ) {
+          latencyMs = Math.round(measured.delayMs);
+        }
+      } catch {
+        warmAvailable = false;
+      }
+      if (!warmAvailable) {
+        const fallback = await ctrl.probeDelay(current.tag, NODE_DELAY_PROBE_URL, timeoutMs);
+        if (
+          fallback.status === 'ok' &&
+          typeof fallback.delayMs === 'number' &&
+          Number.isFinite(fallback.delayMs) &&
+          fallback.delayMs > 0
+        ) {
+          latencyMs = Math.round(fallback.delayMs);
+        }
+      }
+      if (latencyMs !== null) {
+        recordNodeDelayResult(this.root, {
+          tag: current.tag,
+          status: 'ok',
+          delayMs: latencyMs,
+          hint: `${latencyMs} ms`,
+        });
+      }
+    }
+
     let chatgptOk = false;
     let chatgptStatus = 0;
     let chatgptMs = 0;
@@ -985,6 +1029,7 @@ export class LatencySelector {
       bytes: dl.bytes,
       connect_ms: dl.connectMs,
       first_byte_ms: dl.firstByteMs,
+      latency_ms: latencyMs,
       total_ms: dl.totalMs,
       effective_throughput_kbps: dl.effectiveKbps,
       throughput_kbps: dl.bodyKbps,

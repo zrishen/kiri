@@ -21,6 +21,7 @@ import {
 } from './easytier';
 import { LatencySelector, loadSelectionState, saveSelectionState } from './latency-selector';
 import { recordNodeDelayResult } from './node-delays';
+import { probeWarmNodeDelays } from './node-latency-probe';
 import {
   detectConflictingTunsAsync,
   detectConflictingTunsFast,
@@ -266,6 +267,13 @@ export async function collectDashboardSnapshot(
     (typeof modeJson.node === 'string' ? modeJson.node : null);
   const lastHealthTag = typeof lastHealth.tag === 'string' ? lastHealth.tag : null;
   const healthMatchesNode = Boolean(activeNodeTag && lastHealthTag && lastHealthTag === activeNodeTag);
+  const lastHealthLatencyMs =
+    healthMatchesNode &&
+    typeof lastHealth.latency_ms === 'number' &&
+    Number.isFinite(lastHealth.latency_ms) &&
+    lastHealth.latency_ms > 0
+      ? Math.round(lastHealth.latency_ms)
+      : null;
   const reasonsRaw = healthMatchesNode ? lastHealth.health_reasons : [];
   const reasons = Array.isArray(reasonsRaw) ? reasonsRaw.map(String).join('、') : '';
 
@@ -363,8 +371,9 @@ export async function collectDashboardSnapshot(
         (typeof modeJson.region === 'string' ? modeJson.region : null),
       health:
         healthMatchesNode && typeof lastHealth.health === 'string' ? lastHealth.health : null,
-      delayMs:
-        typeof selectionJson.delay === 'number'
+      delayMs: healthMatchesNode
+        ? lastHealthLatencyMs
+        : typeof selectionJson.delay === 'number'
           ? selectionJson.delay
           : typeof modeJson.delay === 'number'
             ? modeJson.delay
@@ -1564,6 +1573,37 @@ export async function probeSingleNodeDelay(root: string, tag: string): Promise<N
   const result = await ctrl.probeDelay(tag, NODE_DELAY_PROBE_URL, NODE_DELAY_PROBE_TIMEOUT_MS);
   const cached = recordNodeDelayResult(root, result);
   return cached ? { ...result, timestamp: cached.timestamp } : result;
+}
+
+export async function probeNodeDelays(root: string, tags: string[]): Promise<NodeDelayResult[]> {
+  const unique = Array.from(new Set(tags.map((tag) => String(tag || '').trim()).filter(Boolean)));
+  if (unique.length === 0) return [];
+
+  let warmResults: Record<string, NodeDelayResult> | null = null;
+  try {
+    warmResults = await probeWarmNodeDelays(root, unique, {
+      timeoutMs: NODE_DELAY_PROBE_TIMEOUT_MS,
+      concurrency: 4,
+    });
+  } catch {
+    warmResults = null;
+  }
+
+  const results: NodeDelayResult[] = [];
+  for (const tag of unique) {
+    const warm = warmResults?.[tag];
+    if (warm) {
+      if (warm.status === 'ok' && warm.delayMs !== null) {
+        const cached = recordNodeDelayResult(root, warm);
+        results.push(cached ? { ...warm, timestamp: cached.timestamp } : warm);
+      } else {
+        results.push(warm);
+      }
+      continue;
+    }
+    results.push(await probeSingleNodeDelay(root, tag));
+  }
+  return results;
 }
 
 export function saveKiriRules(

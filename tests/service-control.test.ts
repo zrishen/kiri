@@ -229,6 +229,49 @@ describe('service-control', () => {
     }
   });
 
+  it('exposes health-check throughput and latency together on the active node', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-node-health-test-'));
+    try {
+      writeJsonAtomic(path.join(tempRoot, 'config', 'settings.json'), {
+        PublicPort: 58799,
+        MixedPort: 52550,
+        DnsPort: 52553,
+        ControllerPort: 52540,
+        TunEnabled: false,
+        PhysicalInterface: '',
+      });
+      writeJsonAtomic(path.join(tempRoot, 'state', 'sakura-selection.json'), {
+        tag: 'sakura-000',
+        name: 'Test Node',
+      });
+      writeJsonAtomic(path.join(tempRoot, 'state', 'sakura-health.json'), {
+        last_health: {
+          tag: 'sakura-000',
+          health: 'healthy',
+          effective_throughput_kbps: 388,
+          latency_ms: 42,
+        },
+      });
+
+      const snap = await collectDashboardSnapshot(tempRoot, false);
+      expect(snap.node.tag).toBe('sakura-000');
+      expect(snap.node.throughputKbps).toBe(388);
+      expect(snap.node.delayMs).toBe(42);
+
+      writeJsonAtomic(path.join(tempRoot, 'state', 'sakura-health.json'), {
+        last_health: {
+          tag: 'sakura-000',
+          health: 'healthy',
+          effective_throughput_kbps: 388,
+        },
+      });
+      const stale = await collectDashboardSnapshot(tempRoot, false);
+      expect(stale.node.delayMs).toBeNull();
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it('writes diagnostic snapshot in an isolated shadow directory without mutating production', async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-snap-test-'));
     try {

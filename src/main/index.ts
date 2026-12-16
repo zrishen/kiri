@@ -11,6 +11,7 @@ import {
   ensureKiriServiceRunning,
   importKiriSubscription,
   installKiriHelperService,
+  probeNodeDelays,
   probeSingleNodeDelay,
   refreshKiriSubscription,
   restartGatewayWorkerOnly,
@@ -43,6 +44,8 @@ interface CliOptions {
   supervisor: boolean;
   helper: boolean;
   allowUnprivilegedTest: boolean;
+  show: boolean;
+  noUpdateCheck: boolean;
   instance: string | null;
   waitForPid: number;
 }
@@ -66,6 +69,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     supervisor: argv.includes('--supervisor'),
     helper: argv.includes('--helper'),
     allowUnprivilegedTest: argv.includes('--allow-unprivileged-test'),
+    show: argv.includes('--show'),
+    noUpdateCheck: argv.includes('--no-update-check'),
     instance,
     waitForPid,
   };
@@ -217,12 +222,16 @@ if (cli.helper) {
     })();
   };
 
-  const restoreMainWindow = () => {
+  const restoreMainWindow = (reason = 'restore') => {
     if (!mainWindow) return;
+    const wasVisible = mainWindow.isVisible();
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.setSkipTaskbar(false);
     mainWindow.show();
     mainWindow.focus();
+    if (!wasVisible) {
+      appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), `Window shown (${reason})`);
+    }
   };
 
   const launchElevatedSelf = (): Promise<ActionResponse> => {
@@ -232,7 +241,7 @@ if (cli.helper) {
       if (!app.isPackaged && !process.env.PORTABLE_EXECUTABLE_FILE) {
         args.push(path.resolve(__dirname, '..', '..'));
       }
-      args.push('--root', dataRoot, '--wait-for-pid', String(process.pid));
+      args.push('--root', dataRoot, '--wait-for-pid', String(process.pid), '--show');
       if (cli.instance) {
         args.push('--instance', cli.instance);
       }
@@ -287,26 +296,30 @@ if (cli.helper) {
     });
 
     mainWindow.setMenuBarVisibility(false);
-    let windowShown = false;
-    const showWindow = (reason: string) => {
-      if (windowShown || !mainWindow) return;
-      windowShown = true;
-      appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), `Window shown (${reason})`);
-      mainWindow.show();
+    mainWindow.setSkipTaskbar(true);
+    let startupShown = false;
+    const revealOnStartup = (reason: string) => {
+      if (!cli.show || startupShown || !mainWindow) return;
+      startupShown = true;
+      restoreMainWindow(`startup-${reason}`);
     };
-    // ready-to-show 在部分环境可能迟迟不触发；兜底确保控制台窗口一定能出现。
-    const showFallback = setTimeout(() => showWindow('fallback'), 5000);
-    showFallback.unref?.();
+    // 默认启动驻留托盘，不自动显示主窗口；仅 --show 调试参数在启动时显示。
+    const showFallback = cli.show ? setTimeout(() => revealOnStartup('fallback'), 5000) : null;
+    showFallback?.unref?.();
     mainWindow.once('ready-to-show', () => {
-      clearTimeout(showFallback);
-      showWindow('ready-to-show');
+      if (showFallback) clearTimeout(showFallback);
+      if (cli.show) {
+        revealOnStartup('ready-to-show');
+      } else if (mainWindow && !mainWindow.isVisible()) {
+        appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Window ready (hidden to tray)');
+      }
     });
     mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedUrl) => {
       appendRotatingLog(
         path.join(dataRoot, 'logs', 'gui.log'),
         `Window load failed: ${errorCode} ${errorDescription} ${validatedUrl}`,
       );
-      showWindow('load-failed');
+      revealOnStartup('load-failed');
     });
 
     const devServerUrl = process.env.KIRI_DEV_URL;
@@ -314,6 +327,9 @@ if (cli.helper) {
       void mainWindow.loadURL(devServerUrl);
     } else {
       void mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+    }
+    if (!cli.show) {
+      appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Window created (hidden to tray)');
     }
 
     mainWindow.on('close', (event) => {
@@ -340,12 +356,13 @@ if (cli.helper) {
     tray.setToolTip('Kiri');
     tray.setContextMenu(
       Menu.buildFromTemplate([
-        { label: '打开主界面', click: () => restoreMainWindow() },
+        { label: '打开主界面', click: () => restoreMainWindow('tray-menu') },
         { type: 'separator' },
         { label: '退出 Kiri', click: () => requestQuit() },
       ]),
     );
-    tray.on('click', () => restoreMainWindow());
+    tray.on('click', () => restoreMainWindow('tray-click'));
+    appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Tray created');
   };
 
   const registerIpcHandlers = () => {
@@ -380,6 +397,7 @@ if (cli.helper) {
       runSerialized(() => applyKiriAutoSelection(dataRoot, scope, Boolean(scanNow))),
     );
     ipcMain.handle('kiri:probe-node-delay', (_e, tag: string) => probeSingleNodeDelay(dataRoot, tag));
+    ipcMain.handle('kiri:probe-node-delays', (_e, tags: string[]) => probeNodeDelays(dataRoot, tags));
     ipcMain.handle('kiri:get-node-delays', () => loadNodeDelays(dataRoot));
     ipcMain.handle(
       'kiri:save-rules',
@@ -450,6 +468,7 @@ if (cli.helper) {
     );
     ipcMain.on('kiri:hide-window', () => {
       mainWindow?.hide();
+      mainWindow?.setSkipTaskbar(true);
       appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Window hidden to tray');
     });
   };
@@ -468,7 +487,7 @@ if (cli.helper) {
     }
 
     app.on('second-instance', () => {
-      restoreMainWindow();
+      restoreMainWindow('second-instance');
     });
 
     appUpdater = createAppUpdater({
@@ -519,8 +538,9 @@ if (cli.helper) {
     registerIpcHandlers();
     createMainWindow();
     createTray();
-    if (!cli.root) {
+    if (!cli.noUpdateCheck) {
       const startupUpdateTimer = setTimeout(() => {
+        appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Updater: startup check requested');
         void appUpdater?.checkForUpdates(true);
       }, 15_000);
       startupUpdateTimer.unref?.();
@@ -531,12 +551,22 @@ if (cli.helper) {
       .then(async (res) => {
         if (!res.ok) {
           appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), `Action: startService (on launch) skipped: ${res.message}`);
-          if (mainWindow) {
+          if (mainWindow && mainWindow.isVisible()) {
             void dialog.showMessageBox(mainWindow, {
               type: 'warning',
               title: 'Kiri 服务未能启动',
               message: res.message,
             });
+          } else if (tray) {
+            try {
+              tray.displayBalloon({
+                iconType: 'warning',
+                title: 'Kiri 服务未能启动',
+                content: res.message,
+              });
+            } catch {
+              // 托盘气泡不可用时仅记录日志。
+            }
           }
           return;
         }
