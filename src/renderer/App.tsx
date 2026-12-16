@@ -30,6 +30,14 @@ import {
 } from '../shared/types';
 import { formatUpdateSettingsSummary } from '../shared/update-view';
 import { formatVirtualLanRoute, virtualLanConfigEquals } from '../shared/virtual-lan-view';
+import {
+  applyDelayResults,
+  cancelPendingDelayTargets,
+  isQueuedDelayResult,
+  markDelayTargetsTesting,
+  mergeCachedNodeDelays,
+  queueDelayTargets,
+} from './node-delay-test-state';
 
 declare global {
   interface Window {
@@ -206,6 +214,7 @@ export function App() {
   const [nodeUndo, setNodeUndo] = useState<{ message: string; onUndo: () => void } | null>(null);
   const nodeUndoTimerRef = useRef<number | null>(null);
   const cancelTestRef = useRef(false);
+  const testingNodesRef = useRef(false);
   const actionEpochRef = useRef(0);
   const activeActionRef = useRef(false);
 
@@ -570,11 +579,16 @@ export function App() {
   }, [testProgress]);
 
   const runDelayTests = useCallback(async (targets: Array<{ tag: string }>) => {
-    if (targets.length === 0) return [] as string[];
+    if (targets.length === 0 || testingNodesRef.current) return [] as string[];
+    testingNodesRef.current = true;
     cancelTestRef.current = false;
     setTestingNodes(true);
     const startedAt = Date.now();
+    const targetTags = targets.map((item) => item.tag);
     setTestProgress({ done: 0, total: targets.length, startedAt, lastAt: startedAt, finished: false });
+    // Clear stale cached values for this run up front so rows never show an
+    // old result and then flip to "testing" when their chunk starts.
+    setDelays((prev) => queueDelayTargets(prev, targetTags));
 
     let index = 0;
     let done = 0;
@@ -584,13 +598,7 @@ export function App() {
     while (index < targets.length && !cancelTestRef.current) {
       const chunk = targets.slice(index, index + chunkSize);
       index += chunk.length;
-      setDelays((prev) => {
-        const copy = { ...prev };
-        for (const item of chunk) {
-          copy[item.tag] = { tag: item.tag, status: 'testing', delayMs: null, hint: '测试中…' };
-        }
-        return copy;
-      });
+      setDelays((prev) => markDelayTargetsTesting(prev, chunk.map((item) => item.tag)));
 
       let results: NodeDelayResult[];
       try {
@@ -617,31 +625,18 @@ export function App() {
       setTestProgress((prev) =>
         prev ? { ...prev, done: Math.min(prev.total, done), lastAt: Date.now() } : prev,
       );
-      setDelays((prev) => {
-        const copy = { ...prev };
-        for (const result of results) {
-          copy[result.tag] = result;
-        }
-        return copy;
-      });
+      setDelays((prev) => applyDelayResults(prev, results));
     }
 
     if (cancelTestRef.current) {
-      setDelays((prev) => {
-        const copy = { ...prev };
-        for (const item of targets) {
-          if (copy[item.tag]?.status === 'testing') {
-            copy[item.tag] = { tag: item.tag, status: 'untested', delayMs: null, hint: '已取消' };
-          }
-        }
-        return copy;
-      });
+      setDelays((prev) => cancelPendingDelayTargets(prev, targetTags));
       setTestProgress(null);
     } else {
       setTestProgress((prev) =>
         prev ? { ...prev, done: prev.total, lastAt: Date.now(), finished: true } : prev,
       );
     }
+    testingNodesRef.current = false;
     setTestingNodes(false);
     return failed;
   }, []);
@@ -664,21 +659,13 @@ export function App() {
         if (latestTimestamp !== null) {
           setLastDelayTestAt((prev) => (prev && prev > latestTimestamp ? prev : latestTimestamp));
         }
-        setDelays((prev) => {
-          const next = { ...prev };
-          for (const [tag, entry] of entries) {
-            const current = next[tag];
-            if (current && current.status !== 'untested') continue;
-            next[tag] = {
-              tag,
-              status: 'ok',
-              delayMs: entry.delayMs,
-              hint: `上次测试 ${formatTestTimestamp(entry.timestamp)}`,
-              timestamp: entry.timestamp,
-            };
-          }
-          return next;
-        });
+        setDelays((prev) =>
+          mergeCachedNodeDelays(
+            prev,
+            cache,
+            (timestamp) => `上次测试 ${formatTestTimestamp(timestamp)}`,
+          ),
+        );
       })
       .catch(() => undefined);
     return () => {
@@ -1980,6 +1967,9 @@ export function App() {
                       if (d?.status === 'testing') {
                         delayText = '测试中…';
                         delayClass = 'delay-testing';
+                      } else if (isQueuedDelayResult(d)) {
+                        delayText = '等待测试…';
+                        delayClass = 'delay-muted';
                       } else if (d?.status === 'ok' && d.delayMs !== null) {
                         delayText = `${d.delayMs} ms`;
                         delayClass = d.delayMs <= 160 ? 'delay-fast' : d.delayMs <= 360 ? 'delay-mid' : 'delay-err';
