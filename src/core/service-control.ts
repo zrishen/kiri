@@ -507,23 +507,25 @@ export interface GuiLaunchSpec {
 }
 
 /**
- * 控制台自身的启动参数。开机自启现在拉起的是控制台窗口，
- * 由窗口生命周期负责启动与停止网关服务。
+ * 控制台自身的启动参数。开机自启拉起控制台窗口并由窗口生命周期负责启动与停止网关服务；
+ * 默认传入 --hidden 静默驻留托盘，手动启动和更新后重启不传该参数则显示主窗口。
  */
 export function getGuiLaunchSpec(
   root: string,
   env: NodeJS.ProcessEnv = process.env,
   execPath: string = process.execPath,
   appDir: string = path.resolve(__dirname, '..', '..'),
+  hidden = true,
 ): GuiLaunchSpec {
+  const hiddenArgs = hidden ? ['--hidden'] : [];
   const portableExe = String(env.PORTABLE_EXECUTABLE_FILE || '').trim();
   if (portableExe) {
-    return { executable: portableExe, args: ['--root', root] };
+    return { executable: portableExe, args: ['--root', root, ...hiddenArgs] };
   }
   const isDevElectron = path.basename(execPath).toLowerCase() === 'electron.exe';
   return {
     executable: execPath,
-    args: isDevElectron ? [appDir, '--root', root] : ['--root', root],
+    args: isDevElectron ? [appDir, '--root', root, ...hiddenArgs] : ['--root', root, ...hiddenArgs],
   };
 }
 
@@ -1329,7 +1331,7 @@ export function buildAutostartTaskScript(
   spec: GuiLaunchSpec = getGuiLaunchSpec(root),
   taskName: string = AUTOSTART_TASK_NAME,
 ): string {
-  // 开机自启拉起控制台窗口；网关服务随窗口启动、随窗口关闭而停止。
+  // 开机自启拉起控制台窗口（--hidden 静默驻留托盘）；网关服务随窗口启动、随窗口关闭而停止。
   const escapedRoot = root.replace(/'/g, "''");
   const escapedExe = spec.executable.replace(/'/g, "''");
   const argString = spec.args.map((arg) => `"${arg.replace(/"/g, '""')}"`).join(' ').replace(/'/g, "''");
@@ -1412,7 +1414,7 @@ export async function enableKiriAutostart(root: string): Promise<ActionResponse>
   if (!res.ok) {
     return { ok: false, message: `注册开机自启失败：${res.error ?? '未知错误'}` };
   }
-  return { ok: true, message: '开机自启已启用（后台服务随系统启动，登录后打开控制台）。' };
+  return { ok: true, message: '开机自启已启用（后台服务随系统启动，登录后静默驻留托盘）。' };
 }
 
 export async function disableKiriAutostart(root: string): Promise<ActionResponse> {

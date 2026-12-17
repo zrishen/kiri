@@ -50,7 +50,7 @@ describe('service-control', () => {
       'C:\\Temp\\random\\resources\\app.asar',
     );
     expect(portable.executable).toBe('D:\\Portable\\Kiri.exe');
-    expect(portable.args).toEqual(['--root', 'D:\\code\\kiri']);
+    expect(portable.args).toEqual(['--root', 'D:\\code\\kiri', '--hidden']);
 
     const unpacked = getGuiLaunchSpec(
       'D:\\code\\kiri',
@@ -59,21 +59,30 @@ describe('service-control', () => {
       'D:\\Apps\\Kiri\\resources\\app.asar',
     );
     expect(unpacked.executable).toBe('D:\\Apps\\Kiri\\Kiri.exe');
-    expect(unpacked.args).toEqual(['--root', 'D:\\code\\kiri']);
+    expect(unpacked.args).toEqual(['--root', 'D:\\code\\kiri', '--hidden']);
 
     const dev = getGuiLaunchSpec('D:\\code\\kiri', {}, 'D:\\electron\\electron.exe', 'D:\\code\\kiri');
     expect(dev.executable).toBe('D:\\electron\\electron.exe');
-    expect(dev.args).toEqual(['D:\\code\\kiri', '--root', 'D:\\code\\kiri']);
+    expect(dev.args).toEqual(['D:\\code\\kiri', '--root', 'D:\\code\\kiri', '--hidden']);
+
+    const manual = getGuiLaunchSpec(
+      'D:\\code\\kiri',
+      {},
+      'D:\\Apps\\Kiri\\Kiri.exe',
+      'D:\\Apps\\Kiri\\resources\\app.asar',
+      false,
+    );
+    expect(manual.args).toEqual(['--root', 'D:\\code\\kiri']);
   });
 
   it('registers autostart against the console window instead of the headless supervisor', () => {
     const script = buildAutostartTaskScript('D:\\code\\kiri', {
       executable: 'D:\\Portable\\Kiri.exe',
-      args: ['--root', 'D:\\code\\kiri'],
+      args: ['--root', 'D:\\code\\kiri', '--hidden'],
     });
     expect(script).toContain("Register-ScheduledTask -TaskName 'KiriService'");
     expect(script).toContain(
-      "-Execute 'D:\\Portable\\Kiri.exe' -Argument '\"--root\" \"D:\\code\\kiri\"' -WorkingDirectory 'D:\\code\\kiri'",
+      "-Execute 'D:\\Portable\\Kiri.exe' -Argument '\"--root\" \"D:\\code\\kiri\" \"--hidden\"' -WorkingDirectory 'D:\\code\\kiri'",
     );
     expect(script).not.toContain('--supervisor');
     expect(script).not.toContain('ELECTRON_RUN_AS_NODE');

@@ -60,7 +60,7 @@ npm run pack:exe
 `src/core/service-control.ts` 区分两类启动方式：
 
 - **网关守护进程（`getSupervisorLaunchSpec()`）**：解压目录版与开发态直接以 `ELECTRON_RUN_AS_NODE=1` 拉起 `supervisor.js`，仅占轻量 Node 内存；单文件便携版通过永久的便携 `Kiri.exe --supervisor --root <root>` 启动，避免便携版退出后清理 `%TEMP%` 导致后台进程路径失效。
-- **开机自启（`getGuiLaunchSpec()`）**：计划任务 `KiriService` 在登录时直接打开控制台窗口（便携版为 `Kiri.exe --root <root>`），网关随后由窗口自动启动；关闭窗口后隐藏到托盘，网关保持运行。
+- **开机自启（`getGuiLaunchSpec()`）**：计划任务 `KiriService` 在登录时以 `--hidden` 静默拉起控制台（便携版为 `Kiri.exe --root <root> --hidden`），驻留托盘不弹窗，网关随后由窗口自动启动；手动启动或更新后重启不传 `--hidden`，会显示主窗口。关闭窗口后隐藏到托盘，网关保持运行。
 
 ## 影子验证与诊断
 

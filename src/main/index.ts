@@ -32,6 +32,7 @@ import {
   writeDiagnosticSnapshot,
 } from '../core/service-control';
 import { loadNodeDelays } from '../core/node-delays';
+import { shouldShowMainWindowOnStartup } from '../core/gui-startup';
 import { createSerialQueue } from '../core/serial-queue';
 import { resolveDataRoot, saveRememberedRoot } from '../core/settings';
 import { runSupervisor } from '../core/supervisor';
@@ -44,7 +45,6 @@ interface CliOptions {
   supervisor: boolean;
   helper: boolean;
   allowUnprivilegedTest: boolean;
-  show: boolean;
   noUpdateCheck: boolean;
   instance: string | null;
   waitForPid: number;
@@ -69,7 +69,6 @@ function parseCliOptions(argv: string[]): CliOptions {
     supervisor: argv.includes('--supervisor'),
     helper: argv.includes('--helper'),
     allowUnprivilegedTest: argv.includes('--allow-unprivileged-test'),
-    show: argv.includes('--show'),
     noUpdateCheck: argv.includes('--no-update-check'),
     instance,
     waitForPid,
@@ -297,18 +296,19 @@ if (cli.helper) {
 
     mainWindow.setMenuBarVisibility(false);
     mainWindow.setSkipTaskbar(true);
+    const showOnStartup = shouldShowMainWindowOnStartup(process.argv);
     let startupShown = false;
     const revealOnStartup = (reason: string) => {
-      if (!cli.show || startupShown || !mainWindow) return;
+      if (!showOnStartup || startupShown || !mainWindow) return;
       startupShown = true;
       restoreMainWindow(`startup-${reason}`);
     };
-    // 默认启动驻留托盘，不自动显示主窗口；仅 --show 调试参数在启动时显示。
-    const showFallback = cli.show ? setTimeout(() => revealOnStartup('fallback'), 5000) : null;
+    // 默认显示主窗口；开机自启/后台启动通过 --hidden 驻留托盘，--show 可强制显示。
+    const showFallback = showOnStartup ? setTimeout(() => revealOnStartup('fallback'), 5000) : null;
     showFallback?.unref?.();
     mainWindow.once('ready-to-show', () => {
       if (showFallback) clearTimeout(showFallback);
-      if (cli.show) {
+      if (showOnStartup) {
         revealOnStartup('ready-to-show');
       } else if (mainWindow && !mainWindow.isVisible()) {
         appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Window ready (hidden to tray)');
@@ -328,7 +328,7 @@ if (cli.helper) {
     } else {
       void mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
     }
-    if (!cli.show) {
+    if (!showOnStartup) {
       appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Window created (hidden to tray)');
     }
 

@@ -1739,7 +1739,7 @@ export function App() {
                   <div className="settings-cell">
                     <div className="settings-copy">
                       <div className="settings-title">开机自启</div>
-                      <div className="settings-desc">开机后台运行，登录后打开控制台</div>
+                      <div className="settings-desc">登录后静默启动到托盘，不弹出主窗口</div>
                     </div>
                     <button
                       type="button"
