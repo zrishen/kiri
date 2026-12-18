@@ -33,16 +33,7 @@ import { restoreManualNodeSelection } from './selection-restore';
 import { updateSubscription } from './subscription';
 import { bootstrapRuntimeOutboundsFromCache } from './runtime-outbounds';
 import { disableWindowsSystemProxy } from './system-proxy';
-
-function isPidAlive(pid: number): boolean {
-  if (!pid || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
-  }
-}
+import { isSupervisorLockActive, SupervisorLockRecord } from './supervisor-lock';
 
 function sha256File(filePath: string): string {
   try {
@@ -85,15 +76,25 @@ export async function runSupervisor(root: string): Promise<void> {
 
   const log = (msg: string) => appendRotatingLog(logPath, msg);
 
-  // Single supervisor instance guard
-  if (fs.existsSync(lockPath)) {
-    const existing = readJsonSafe<{ pid?: number }>(lockPath, {});
-    if (existing.pid && existing.pid !== process.pid && isPidAlive(existing.pid)) {
-      log(`Supervisor already active (PID ${existing.pid}); exiting duplicate instance.`);
-      return;
-    }
+  // Single supervisor instance guard. A lock left by a previous boot/crash may
+  // hold a PID that Windows later reuses for an unrelated process; ignore it
+  // unless both the boot timestamp and process identity match a live supervisor.
+  const existingLock = fs.existsSync(lockPath)
+    ? readJsonSafe<SupervisorLockRecord>(lockPath, {})
+    : null;
+  if (existingLock && isSupervisorLockActive(root, existingLock, { selfPid: process.pid })) {
+    log(`Supervisor already active (PID ${existingLock.pid}); exiting duplicate instance.`);
+    return;
   }
-  writeJsonAtomic(lockPath, { pid: process.pid, startedAt: new Date().toISOString() });
+  if (existingLock) {
+    log(`Ignoring stale supervisor lock (PID ${String(existingLock.pid ?? 'unknown')}).`);
+  }
+  const supervisorStartId = crypto.randomUUID();
+  writeJsonAtomic(lockPath, {
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    instanceId: supervisorStartId,
+  });
 
   for (const stale of [stopPath, gatewayRestartPath, coreReloadPath, lanReloadPath]) {
     try {
@@ -525,6 +526,7 @@ export async function runSupervisor(root: string): Promise<void> {
         Phase: phase,
         ServiceVersion: 4,
         SupervisorPid: process.pid,
+        SupervisorStartId: supervisorStartId,
         CorePid: coreProc?.pid ?? null,
         GatewayPid: gatewayProc?.pid ?? null,
         LanPid: lanProc?.pid ?? null,
@@ -552,12 +554,25 @@ export async function runSupervisor(root: string): Promise<void> {
       flushSystemDnsCache();
     }
 
-    for (const f of [runtimePath, lockPath, stopPath]) {
+    for (const f of [runtimePath, stopPath]) {
       try {
         if (fs.existsSync(f)) fs.unlinkSync(f);
       } catch {
         // Ignore
       }
+    }
+    try {
+      if (fs.existsSync(lockPath)) {
+        const currentLock = readJsonSafe<SupervisorLockRecord>(lockPath, {});
+        if (
+          currentLock.pid === process.pid &&
+          (!currentLock.instanceId || currentLock.instanceId === supervisorStartId)
+        ) {
+          fs.unlinkSync(lockPath);
+        }
+      }
+    } catch {
+      // Ignore
     }
 
     writeJsonAtomic(statusPath, {

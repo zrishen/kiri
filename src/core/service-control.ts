@@ -42,6 +42,8 @@ import {
 import { loadSettings, resolveSingBoxBinary, updateLocalSettings } from './settings';
 import { importSubscriptionUrl, OutboundsPayload, updateSubscription } from './subscription';
 import { loadRuntimeOutbounds } from './runtime-outbounds';
+import { isPidAlive } from './process-identity';
+import { isTimestampBeforeBoot } from './supervisor-lock';
 import {
   disableWindowsSystemProxy,
   enableWindowsSystemProxy,
@@ -62,17 +64,7 @@ import {
 export const AUTOSTART_TASK_NAME = 'KiriService';
 export const BACKGROUND_TASK_NAME = 'KiriBackground';
 
-export function isPidAlive(pid: number | undefined): boolean {
-  if (!pid || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    // On Windows, signaling an elevated process from a non-elevated GUI throws EPERM,
-    // which confirms the process is alive (ESRCH means it no longer exists).
-    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
-  }
-}
+export { isPidAlive } from './process-identity';
 
 function queryScheduledTask(taskName: string): { exists: boolean; enabled: boolean; state: string | null } {
   if (process.platform !== 'win32') {
@@ -205,7 +197,11 @@ export async function collectDashboardSnapshot(
   const settings = loadSettings(root, false);
   const stateDir = path.join(root, 'state');
 
-  const statusJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'status.json'), {});
+  const rawStatusJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'status.json'), {});
+  const statusJson =
+    typeof rawStatusJson.UpdatedAt === 'string' && isTimestampBeforeBoot(rawStatusJson.UpdatedAt)
+      ? {}
+      : rawStatusJson;
   const modeJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'mode.json'), {});
   const selectionJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'sakura-selection.json'), {});
   const healthJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'sakura-health.json'), {});
@@ -601,7 +597,10 @@ export async function installKiriHelperService(root: string): Promise<ActionResp
   }
   ensureHelperSecret(root);
   const statePath = getHelperStatePath(root);
-  const prevHelper = readJsonSafe<{ Pid?: number }>(statePath, {});
+  // Verify any previously recorded helper via its authenticated loopback /ping
+  // before reading/killing its PID; a stale helper.json from a previous boot may
+  // contain a PID reused by an unrelated process.
+  const prevHelperPing = await pingHelper(root, 400);
   try {
     if (fs.existsSync(statePath)) fs.unlinkSync(statePath);
   } catch {
@@ -613,8 +612,8 @@ export async function installKiriHelperService(root: string): Promise<ActionResp
   const escapedRoot = root.replace(/'/g, "''");
   const argString = spec.args.map(formatPsQuotedArg).join(' ').replace(/'/g, "''");
   const killPrevLine =
-    typeof prevHelper.Pid === 'number' && prevHelper.Pid > 0
-      ? `Stop-Process -Id ${prevHelper.Pid} -Force -ErrorAction SilentlyContinue`
+    prevHelperPing.running && prevHelperPing.pid && prevHelperPing.pid > 0
+      ? `Stop-Process -Id ${prevHelperPing.pid} -Force -ErrorAction SilentlyContinue`
       : '';
 
   const script = `
@@ -1051,10 +1050,14 @@ export async function stopKiriService(root: string): Promise<ActionResponse> {
 
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
-    const status = readJsonSafe<{ Phase?: string; SupervisorPid?: number }>(statusPath, {});
+    const status = readJsonSafe<{ Phase?: string; SupervisorPid?: number; UpdatedAt?: string }>(
+      statusPath,
+      {},
+    );
     const portOpen = await probeTcpPort('127.0.0.1', settings.PublicPort, 200);
-    const supervisorAlive = isPidAlive(status.SupervisorPid);
-    if (!portOpen && (!supervisorAlive || status.Phase === 'stopped')) {
+    const staleStatus = isTimestampBeforeBoot(status.UpdatedAt);
+    const supervisorAlive = !staleStatus && isPidAlive(status.SupervisorPid);
+    if (!portOpen && (!supervisorAlive || status.Phase === 'stopped' || staleStatus)) {
       await disableWindowsSystemProxy(settings.PublicPort, true).catch(() => undefined);
       return { ok: true, message: '服务已停止。' };
     }
