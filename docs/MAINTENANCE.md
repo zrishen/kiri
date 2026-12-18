@@ -10,8 +10,15 @@ npm run install:core    # 按 bin/source.json 下载并校验 sing-box.exe
 npm run build           # 生成图标、编译主进程/核心与 React 渲染层
 npm test                # 运行全套 Vitest 单元测试
 npm run pack:dir        # 打包解压目录版：work/release/win-unpacked/Kiri.exe
-npm run pack:exe        # 打包便携单文件版：work/release/Kiri.exe
+npm run pack:exe        # 打包便携单文件版：work/release/Kiri-Portable-<version>.exe
 ```
+
+## 发布新版本
+
+1. 更新 `package.json` 版本号并提交 `chore: 发布 vX.Y.Z`，随后创建并推送 tag `vX.Y.Z`。
+2. GitHub Actions 会运行构建、类型检查与单元测试，打包 NSIS 安装包和单文件便携版并上传到 Release。
+3. 发布完成后，workflow 调用 `tools/release-notes.mjs`，按上一个版本 tag 到当前 tag 的提交自动生成 Release 正文并更新标题；提交信息使用 conventional 前缀（`feat`、`fix`、`perf` 等）即可自动归类，`chore: 发布 vX.Y.Z` 等版本提交会被过滤。
+4. Release 页面上的 `Source code (zip/tar.gz)` 由 GitHub 为每个 tag 自动生成，无法通过 Release 或 API 单独删除；项目只上传安装包、便携版、`latest.yml` 与 `.blockmap`。
 
 ## 服务生命周期与重启边界
 

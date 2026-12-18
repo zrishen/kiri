@@ -39,7 +39,7 @@
 
 ## 进程分离模型
 
-Kiri 复用自身的 `Kiri.exe`（通过 `ELECTRON_RUN_AS_NODE=1` 运行纯 Node，或在便携单文件形态下通过 `--supervisor` 入口运行），将控制面与数据面拆分为三个进程：
+Kiri 复用自身的 `Kiri.exe`（便携版为 `Kiri-Portable-<version>.exe`；通过 `ELECTRON_RUN_AS_NODE=1` 运行纯 Node，或在便携单文件形态下通过 `--supervisor` 入口运行），将控制面与数据面拆分为三个进程：
 
 1. **桌面控制台（Electron UI）**：打开控制台即拉起守护进程；关闭窗口隐藏到托盘，网关继续运行，从托盘退出才停止网关。开机自启在登录后静默驻留托盘，不弹出主窗口；手动启动或更新重启后显示主窗口。
 2. **守护进程（`supervisor.js`）**：管理员权限常驻，监督 `sing-box.exe`（持有 `tun` 网卡）与 `gateway-worker.js`。

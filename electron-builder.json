@@ -76,6 +76,6 @@
     "artifactName": "Kiri-Setup-${version}.exe"
   },
   "portable": {
-    "artifactName": "Kiri.exe"
+    "artifactName": "Kiri-Portable-${version}.exe"
   }
 }
