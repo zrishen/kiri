@@ -371,6 +371,19 @@ export class LatencySelector {
     return new ControllerClient(this.settings.ControllerPort, secret);
   }
 
+  private async applySelectorGroup(
+    ctrl: ControllerClient,
+    groupTag: string,
+    tag: string,
+  ): Promise<boolean> {
+    try {
+      if (!(await ctrl.setSelector(groupTag, tag))) return false;
+      return await ctrl.setSelector('sakura', groupTag);
+    } catch {
+      return false;
+    }
+  }
+
   private loadHealthState(): void {
     const saved = readJsonSafe<Record<string, unknown> | null>(
       path.join(this.root, 'state', 'sakura-health.json'),
@@ -720,6 +733,15 @@ export class LatencySelector {
       const currDelay = delayResults.find((x) => x.member.tag === current.tag)?.delay ?? 999;
       shortlisted.push({ member: current, delay: currDelay });
     }
+    // Always evaluate the active node first so a scan budget exhaustion cannot
+    // make the baseline look missing and trigger an unnecessary switch.
+    if (current) {
+      const currentShortIdx = shortlisted.findIndex((x) => x.member.tag === current.tag);
+      if (currentShortIdx > 0) {
+        const [currentItem] = shortlisted.splice(currentShortIdx, 1);
+        shortlisted.unshift(currentItem);
+      }
+    }
 
     const budgetDeadline = Date.now() + Math.max(10, Number(this.settings.SakuraScanBudgetSeconds ?? 180)) * 1000;
     const evaluated: EvaluatedCandidate[] = [];
@@ -834,6 +856,15 @@ export class LatencySelector {
     }
 
     const currentEval = current ? evaluated.find((e) => e.tag === current.tag) : undefined;
+    const currentExpected = Boolean(
+      current && shortlisted.some((x) => x.member.tag === current.tag),
+    );
+    if (currentExpected && !currentEval) {
+      // The active node could not be evaluated (e.g. budget exhausted); do not
+      // switch away from an unmeasured baseline.
+      this.saveHealthState();
+      return null;
+    }
     if (currentEval && chosen.tag !== currentEval.tag) {
       const googleUpgrade = chosen.google_ok && !currentEval.google_ok;
       if (!googleUpgrade && !isMeaningfullyBetter(chosen, currentEval, this.policy)) {
@@ -848,8 +879,7 @@ export class LatencySelector {
       const finalists = Array.from(new Set([chosen, ...ranked.slice(0, 3), ...(currentEval ? [currentEval] : [])]));
       let winner: EvaluatedCandidate | null = null;
       for (const fin of finalists) {
-        await ctrl.setSelector(fin.group, fin.tag);
-        await ctrl.setSelector('sakura', fin.group);
+        if (!(await this.applySelectorGroup(ctrl, fin.group, fin.tag))) continue;
         flushSystemDnsCache();
         const dlTun = await directHttpsCheck(HEALTH_CHECK_DOWNLOAD_DOMAIN, `/__down?bytes=131072&t=${Date.now()}`, 131072, 12_000);
         if (!dlTun.ok) continue;
@@ -864,15 +894,17 @@ export class LatencySelector {
       }
       if (!winner) {
         if (current) {
-          await ctrl.setSelector(current.group, current.tag);
-          await ctrl.setSelector('sakura', current.group);
+          await this.applySelectorGroup(ctrl, current.group, current.tag);
         }
         return null;
       }
       chosen = winner;
-    } else {
-      await ctrl.setSelector(chosen.group, chosen.tag);
-      await ctrl.setSelector('sakura', chosen.group);
+    } else if (!(await this.applySelectorGroup(ctrl, chosen.group, chosen.tag))) {
+      if (current) {
+        await this.applySelectorGroup(ctrl, current.group, current.tag);
+      }
+      this.saveHealthState();
+      return null;
     }
 
     this.healthFailures = 0;
@@ -1081,11 +1113,28 @@ export class LatencySelector {
           const prevGroup = String(this.pendingSwitch.previous_group || '');
           const prevOk = prevTag ? (await this.probeControllerDelay(ctrl, prevTag, 5000)) !== null : false;
           if (prevOk && prevGroup && prevTag) {
-            await ctrl.setSelector(prevGroup, prevTag);
-            await ctrl.setSelector('sakura', prevGroup);
-            if (assessed.health === 'disconnected' || assessed.health === 'blocked') {
-              this.rejectedCandidates[swTag] =
-                Date.now() / 1000 + Math.max(1, Number(this.settings.SakuraRejectionSeconds ?? 300));
+            const restored = await this.applySelectorGroup(ctrl, prevGroup, prevTag);
+            if (restored) {
+              const prevMember = this.findMember(data, prevTag);
+              const selectionPath = path.join(this.root, 'state', 'sakura-selection.json');
+              const existingSelection = readJsonSafe<Record<string, unknown>>(selectionPath, {});
+              writeJsonAtomic(selectionPath, {
+                ...existingSelection,
+                ok: true,
+                applied: true,
+                selection_mode: 'auto',
+                auto_scope: loadSelectionState(this.root, this.settings).scope,
+                region: prevMember?.region ?? existingSelection.region ?? null,
+                group: prevGroup,
+                tag: prevTag,
+                active_tag: prevTag,
+                name: prevMember?.name ?? existingSelection.name ?? null,
+                tested_at: formatLocalIsoTimestamp(),
+              });
+              if (assessed.health === 'disconnected' || assessed.health === 'blocked') {
+                this.rejectedCandidates[swTag] =
+                  Date.now() / 1000 + Math.max(1, Number(this.settings.SakuraRejectionSeconds ?? 300));
+              }
             }
           }
           this.pendingSwitch = null;
@@ -1139,26 +1188,27 @@ export class LatencySelector {
       ((assessed.health === 'disconnected' || assessed.health === 'blocked') ||
         isMeaningfullyBetter(candidate, record, this.policy))
     ) {
-      await ctrl.setSelector(candidate.group, candidate.tag);
-      await ctrl.setSelector('sakura', candidate.group);
-      this.pendingSwitch = {
-        previous_region: current.region,
-        previous_group: current.group,
-        previous_tag: current.tag,
-        switched_region: candidate.region,
-        switched_group: candidate.group,
-        switched_tag: candidate.tag,
-        cross_region: current.region !== candidate.region,
-        baseline_kbps: record.effective_throughput_kbps,
-        baseline_health: record.health,
-        baseline: record,
-        samples: [],
-        started_at: formatLocalIsoTimestamp(),
-      };
-      this.healthFailures = 0;
-      this.recoveryFailures = 0;
-      this.saveHealthState({ last_outcome: { action: 'switch', to: candidate.tag } });
-      return record;
+      const switched = await this.applySelectorGroup(ctrl, candidate.group, candidate.tag);
+      if (switched) {
+        this.pendingSwitch = {
+          previous_region: current.region,
+          previous_group: current.group,
+          previous_tag: current.tag,
+          switched_region: candidate.region,
+          switched_group: candidate.group,
+          switched_tag: candidate.tag,
+          cross_region: current.region !== candidate.region,
+          baseline_kbps: record.effective_throughput_kbps,
+          baseline_health: record.health,
+          baseline: record,
+          samples: [],
+          started_at: formatLocalIsoTimestamp(),
+        };
+        this.healthFailures = 0;
+        this.recoveryFailures = 0;
+        this.saveHealthState({ last_outcome: { action: 'switch', to: candidate.tag } });
+        return record;
+      }
     }
 
     this.recoveryFailures += 1;
@@ -1181,6 +1231,15 @@ export class LatencySelector {
           let manualReady = true;
           if (this.manualAttempted !== sel.node) {
             manualReady = await this.applyManualSelection();
+          } else {
+            // A core reload resets sing-box selectors while this worker stays
+            // alive; verify the active selector still points at the manual node.
+            const data = this.readOutbounds();
+            const active = data ? await this.currentActiveMember(data) : null;
+            if (active && active.tag !== sel.node) {
+              this.manualAttempted = null;
+              manualReady = await this.applyManualSelection();
+            }
           }
           if (
             manualReady &&

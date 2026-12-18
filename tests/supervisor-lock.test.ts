@@ -128,7 +128,7 @@ describe('supervisor lock validation', () => {
         status: {
           SupervisorPid: 21040,
           SupervisorStartId: 'inst-1',
-          UpdatedAt: new Date(NOW - 60_000).toISOString(),
+          UpdatedAt: new Date(NOW - 120_000).toISOString(),
         },
       }),
     ).toBe(false);

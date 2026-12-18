@@ -148,6 +148,8 @@ export function formatUpdateError(err: unknown): string {
   if (
     lower.includes('err_connection') ||
     lower.includes('err_timed_out') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
     lower.includes('err_proxy') ||
     lower.includes('err_name_not_resolved') ||
     lower.includes('etimedout') ||
@@ -183,5 +185,45 @@ export function createInitialUpdateState(
     unsupportedReason: support.reason,
     message: support.supported ? '尚未检查更新' : support.reason || '当前运行模式不支持应用内覆盖更新',
     checkedAt: null,
+  };
+}
+
+export interface UpdateInstallDecision {
+  action: 'download' | 'install-downloaded' | 'not-available' | 'error';
+  version: string | null;
+  message: string;
+}
+
+export function resolveUpdateInstallAction(
+  previous: { phase: string; availableVersion: string | null },
+  rechecked: Pick<AppUpdateState, 'phase' | 'availableVersion' | 'message'>,
+): UpdateInstallDecision {
+  const version = rechecked.availableVersion ?? null;
+  if (rechecked.phase === 'available') {
+    if (
+      previous.phase === 'downloaded' &&
+      previous.availableVersion &&
+      version &&
+      previous.availableVersion === version
+    ) {
+      return { action: 'install-downloaded', version, message: '正在安装' };
+    }
+    return { action: 'download', version, message: '开始下载更新' };
+  }
+  if (previous.phase === 'downloaded' && previous.availableVersion && rechecked.phase === 'error') {
+    // 已下载更新允许离线安装；只有重新检查成功并发现更新版本时才改走下载。
+    return { action: 'install-downloaded', version: previous.availableVersion, message: '正在安装' };
+  }
+  if (rechecked.phase === 'not-available') {
+    return {
+      action: 'not-available',
+      version: null,
+      message: rechecked.message || '当前已是最新版本。',
+    };
+  }
+  return {
+    action: 'error',
+    version: null,
+    message: rechecked.message || '检查更新失败，请稍后重试。',
   };
 }

@@ -2,7 +2,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { readJsonSafe, readTextSafe, stableStringify, writeJsonAtomic, writeTextAtomic } from './atomic-fs';
+import {
+  protectSecretFile,
+  readJsonSafe,
+  readTextSafe,
+  stableStringify,
+  writeJsonAtomic,
+  writeTextAtomic,
+} from './atomic-fs';
 import { normalizeVirtualLanSettings } from './easytier';
 import { getAdapterDnsServers, isPhysicalAdapterUp } from './network';
 import { DEFAULT_SETTINGS, loadSettings, resolveSingBoxBinary } from './settings';
@@ -79,10 +86,12 @@ export function ensureControllerSecret(root: string): string {
   const secretPath = path.join(root, 'state', 'controller-secret.txt');
   const existing = readTextSafe(secretPath, '').trim();
   if (existing.length >= 16) {
+    protectSecretFile(secretPath);
     return existing;
   }
   const generated = crypto.randomBytes(32).toString('hex');
   writeTextAtomic(secretPath, generated);
+  protectSecretFile(secretPath);
   return generated;
 }
 
@@ -129,7 +138,6 @@ export async function generateSingBoxConfig(
   }
   const hasDomestic = Boolean(domesticType);
   const virtualLan = normalizeVirtualLanSettings(settings.VirtualLan);
-  const lanRelayActive = virtualLan.enabled && hasDomestic;
   const effectiveDefaultRoute = normalizeDefaultRoute(settings.DefaultRoute, hasDomestic);
   const chainDomestic = Boolean(settings.SakuraViaDomestic) && hasDomestic;
   const geoIpFallback = effectiveDefaultRoute === 'geoip' && hasDomestic;
@@ -216,11 +224,6 @@ export async function generateSingBoxConfig(
     { port: 53, action: 'hijack-dns' },
     { action: 'sniff', timeout: '300ms' },
   ];
-  if (lanRelayActive) {
-    // Route local EasyTier relay traffic straight into the domestic Reality tunnel
-    // regardless of proxy mode (Rule / Direct / Domestic / Foreign) or ip_is_private.
-    routeRules.push({ inbound: ['lan-relay-in'], action: 'route', outbound: 'domestic' });
-  }
   routeRules.push(
     { ip_is_private: true, action: 'route', outbound: 'direct' },
     { domain_suffix: ['lan', 'local'], action: 'route', outbound: 'direct' },
@@ -360,16 +363,6 @@ export async function generateSingBoxConfig(
     { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: Number(settings.MixedPort) },
     { type: 'direct', tag: 'dns-in', listen: '127.0.0.1', listen_port: Number(settings.DnsPort) },
   ];
-  if (lanRelayActive) {
-    inbounds.push({
-      type: 'direct',
-      tag: 'lan-relay-in',
-      listen: '127.0.0.1',
-      listen_port: virtualLan.relayPort,
-      override_address: virtualLan.remoteAddress,
-      override_port: virtualLan.remotePort,
-    });
-  }
 
   if (enableTun) {
     if (!String(settings.TunName || '').trim()) {
@@ -470,8 +463,10 @@ export async function generateSingBoxConfig(
 
     if (fs.existsSync(targetPath)) {
       fs.copyFileSync(targetPath, backupPath);
+      protectSecretFile(backupPath);
     }
     fs.renameSync(stagingPath, targetPath);
+    protectSecretFile(targetPath);
   } finally {
     if (fs.existsSync(stagingPath)) {
       try {

@@ -86,6 +86,10 @@ function handleLocalHttpRequest(client: net.Socket, initialBuffer: Buffer, root:
       }
       return false;
     }
+    if (altEnd > 65536) {
+      sendHttpJson(client, 413, 'Payload Too Large', { error: 'headers too large' });
+      return true;
+    }
 
     const headerText = buffer.subarray(0, altEnd).toString('latin1');
     const firstLine = headerText.split(/\r?\n/, 1)[0];

@@ -299,7 +299,7 @@ export function filterRetiredEndpoints(
     for (const [ip, item] of Object.entries(retired)) {
       const retiredEpoch = parseEpochSeconds(item.retired_at);
       const age = retiredEpoch ? nowSeconds - retiredEpoch : null;
-      if (age === null || age <= maxAge) {
+      if (age !== null && age <= maxAge) {
         activeRetired[ip] = item;
       } else {
         expired += 1;
@@ -324,15 +324,21 @@ export function filterRetiredEndpoints(
   return { suppressed_retired: removed, expired_tombstones: expired };
 }
 
+function positiveIntSetting(value: unknown, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.trunc(n);
+}
+
 export function pruneEndpointCatalog(
   catalog: EndpointCatalogState,
   nodes: Record<string, NodeDefinition>,
   settings: Partial<GatewaySettings>,
   nowSeconds = Date.now() / 1000,
 ): Record<string, unknown> {
-  const successDays = Math.max(1, Number(settings.SakuraEndpointSuccessRetentionDays ?? 30));
-  const failureDays = Math.max(1, Number(settings.SakuraEndpointFailureRetentionDays ?? 7));
-  const perHost = Math.max(1, Math.trunc(Number(settings.SakuraEndpointHistoryPerHost ?? 24)));
+  const successDays = positiveIntSetting(settings.SakuraEndpointSuccessRetentionDays, 30);
+  const failureDays = positiveIntSetting(settings.SakuraEndpointFailureRetentionDays, 7);
+  const perHost = positiveIntSetting(settings.SakuraEndpointHistoryPerHost, 24);
 
   const removedExpired: Array<{ host: string; ip: string }> = [];
   const removedCapped: Array<{ host: string; ip: string; retired?: boolean }> = [];
@@ -577,7 +583,7 @@ export async function refreshAndRenderEndpoints(
   }
 
   const nodes = extractNodeDefinitions(source);
-  const refreshMinutes = Math.max(1, Number(settings.SakuraEndpointRefreshMinutes ?? 60));
+  const refreshMinutes = positiveIntSetting(settings.SakuraEndpointRefreshMinutes, 60);
   const lastFullEpoch = parseEpochSeconds(catalog.last_full_probe);
   const probeAll = Boolean(options.force) || !lastFullEpoch || Date.now() / 1000 - lastFullEpoch >= refreshMinutes * 60;
 
@@ -596,7 +602,7 @@ export async function refreshAndRenderEndpoints(
   const retiredStats = filterRetiredEndpoints(
     catalog,
     nodes,
-    Number(settings.SakuraEndpointFailureRetentionDays ?? 7),
+    positiveIntSetting(settings.SakuraEndpointFailureRetentionDays, 7),
   );
 
   const bindAddress =
@@ -606,18 +612,23 @@ export async function refreshAndRenderEndpoints(
         ? getPhysicalIpv4Address(settings.PhysicalInterface)
         : undefined;
 
-  const probeLimit = Math.max(1, Math.trunc(Number(settings.SakuraEndpointProbeCandidatesPerNode ?? 8)));
+  const probeLimit = positiveIntSetting(settings.SakuraEndpointProbeCandidatesPerNode, 8);
   const jobs: Array<{ tag: string; node: NodeDefinition; ip: string }> = [];
 
   for (const [tag, node] of Object.entries(nodes)) {
     if (!catalog.nodes[tag]) {
       catalog.nodes[tag] = { host: node.host, port: node.port, sni: node.sni, name: node.name, probes: {} };
     } else {
-      catalog.nodes[tag].host = node.host;
-      catalog.nodes[tag].port = node.port;
-      catalog.nodes[tag].sni = node.sni;
-      catalog.nodes[tag].name = node.name;
-      catalog.nodes[tag].probes = catalog.nodes[tag].probes || {};
+      const previous = catalog.nodes[tag];
+      const endpointChanged =
+        previous.host !== node.host || previous.port !== node.port || previous.sni !== node.sni;
+      previous.host = node.host;
+      previous.port = node.port;
+      previous.sni = node.sni;
+      previous.name = node.name;
+      // Probes are tied to the old host/port/SNI tuple and must not leak into
+      // the new endpoint metadata after a subscription rotates a node.
+      previous.probes = endpointChanged ? {} : previous.probes || {};
     }
     const candidates = selectProbeCandidates(catalog, node, catalog.nodes[tag].probes, probeLimit);
     for (const ip of candidates) {

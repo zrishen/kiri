@@ -104,13 +104,38 @@ async function notifyWinInetSettingsChanged(): Promise<void> {
   }
 }
 
+export function chooseProxyOverride(existing: string | null | undefined): string {
+  const trimmed = String(existing ?? '').trim();
+  // Never discard an existing bypass list owned by the user or another proxy tool.
+  return trimmed || DEFAULT_PROXY_OVERRIDE;
+}
+
+function queryProxyOverride(): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      'reg.exe',
+      ['query', INTERNET_SETTINGS_KEY, '/v', 'ProxyOverride'],
+      { encoding: 'utf-8', windowsHide: true, timeout: 3000 },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve(null);
+          return;
+        }
+        const match = /ProxyOverride\s+REG_(?:EXPAND_)?SZ\s+(.+)/i.exec(stdout);
+        resolve(match ? match[1].trim() : null);
+      },
+    );
+  });
+}
+
 export async function enableWindowsSystemProxy(publicPort: number): Promise<void> {
   if (process.platform !== 'win32') {
     throw new Error('Windows 系统代理仅支持 Windows 平台。');
   }
   const serverVal = `127.0.0.1:${publicPort}`;
+  const existingOverride = await queryProxyOverride();
   await execFilePromise('reg.exe', ['add', INTERNET_SETTINGS_KEY, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', serverVal, '/f']);
-  await execFilePromise('reg.exe', ['add', INTERNET_SETTINGS_KEY, '/v', 'ProxyOverride', '/t', 'REG_SZ', '/d', DEFAULT_PROXY_OVERRIDE, '/f']);
+  await execFilePromise('reg.exe', ['add', INTERNET_SETTINGS_KEY, '/v', 'ProxyOverride', '/t', 'REG_SZ', '/d', chooseProxyOverride(existingOverride), '/f']);
   await execFilePromise('reg.exe', ['add', INTERNET_SETTINGS_KEY, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '1', '/f']);
   await notifyWinInetSettingsChanged();
 }

@@ -10,6 +10,7 @@ import {
   getGuiLaunchSpec,
   getSupervisorLaunchSpec,
   isPidAlive,
+  isDomesticProbeStatusOk,
   saveKiriRules,
   writeDiagnosticSnapshot,
 } from '../src/core/service-control';
@@ -124,6 +125,15 @@ describe('service-control', () => {
     expect(portableInner).toContain("Start-Process -FilePath 'D:\\Portable\\Kiri.exe'");
     expect(portableInner).toContain("-ArgumentList '\"--supervisor\" \"--root\" \"D:\\code\\kiri\"'");
     expect(portableInner).not.toContain('ELECTRON_RUN_AS_NODE');
+  });
+
+  it('treats only 2xx/3xx responses as a successful domestic proxy probe', () => {
+    expect(isDomesticProbeStatusOk(204)).toBe(true);
+    expect(isDomesticProbeStatusOk(200)).toBe(true);
+    expect(isDomesticProbeStatusOk(302)).toBe(true);
+    expect(isDomesticProbeStatusOk(403)).toBe(false);
+    expect(isDomesticProbeStatusOk(407)).toBe(false);
+    expect(isDomesticProbeStatusOk(500)).toBe(false);
   });
 
   it('validates and saves routing rules into settings.local.json', () => {

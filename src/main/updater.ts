@@ -13,6 +13,7 @@ import {
   GITHUB_LATEST_RELEASE_API,
   GITHUB_RELEASES_URL,
   normalizeReleaseNotes,
+  resolveUpdateInstallAction,
 } from '../core/updater-utils';
 import { ActionResponse, AppUpdateState } from '../shared/types';
 
@@ -20,6 +21,7 @@ export interface AppUpdaterOptions {
   dataRoot: string;
   onStateChange: (state: AppUpdateState) => void;
   prepareForInstall: () => Promise<void>;
+  rollbackAfterInstallFailure?: () => Promise<void> | void;
 }
 
 export interface AppUpdaterController {
@@ -27,6 +29,20 @@ export interface AppUpdaterController {
   checkForUpdates(silent?: boolean): Promise<AppUpdateState>;
   startUpdateAndInstall(): Promise<ActionResponse>;
   openReleasePage(): Promise<ActionResponse>;
+}
+
+const UPDATE_CHECK_TIMEOUT_MS = 15_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 function hasProxyEnv(): boolean {
@@ -76,7 +92,7 @@ async function configureSessionProxy(targetSession: Electron.Session, dataRoot: 
 }
 
 export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterController {
-  const { dataRoot, onStateChange, prepareForInstall } = options;
+  const { dataRoot, onStateChange, prepareForInstall, rollbackAfterInstallFailure } = options;
   const logPath = path.join(dataRoot, 'logs', 'gui.log');
   const currentVersion = app.getVersion();
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath || '';
@@ -90,6 +106,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
   let state: AppUpdateState = createInitialUpdateState(currentVersion, support);
   let checkingPromise: Promise<AppUpdateState> | null = null;
   let installing = false;
+  let startingUpdate = false;
   let installWhenDownloaded = false;
   let silentCheckActive = false;
 
@@ -115,7 +132,23 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
     try {
       await prepareForInstall();
     } catch (err) {
-      log(`prepareForInstall warning: ${err instanceof Error ? err.message : String(err)}`);
+      installing = false;
+      const message = err instanceof Error ? err.message : String(err);
+      log(`prepareForInstall failed: ${message}`);
+      try {
+        await rollbackAfterInstallFailure?.();
+      } catch (rollbackErr) {
+        log(
+          `rollbackAfterInstallFailure failed: ${
+            rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)
+          }`,
+        );
+      }
+      emit({
+        phase: 'error',
+        message: `准备安装失败：${formatUpdateError(err)}`,
+      });
+      return;
     }
     try {
       // isSilent=true（NSIS /S 静默覆盖），isForceRunAfter=true（装完自动拉起新版）
@@ -124,6 +157,15 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
       installing = false;
       const formatted = formatUpdateError(err);
       log(`quitAndInstall failed: ${formatted}`);
+      try {
+        await rollbackAfterInstallFailure?.();
+      } catch (rollbackErr) {
+        log(
+          `rollbackAfterInstallFailure failed: ${
+            rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)
+          }`,
+        );
+      }
       emit({
         phase: 'error',
         message: `启动安装程序失败：${formatted}`,
@@ -222,7 +264,10 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
       const formatted = formatUpdateError(err);
       log(`Error: ${err?.message || String(err)}`);
       installWhenDownloaded = false;
-      if (silentCheckActive && state.phase === 'idle') {
+      const userVisibleContext =
+        state.phase === 'checking' || state.phase === 'downloading' || state.phase === 'installing';
+      // 静默检查超时后底层请求仍可能稍后报错，不要覆盖当前可见状态。
+      if (silentCheckActive || !userVisibleContext) {
         return;
       }
       emit({
@@ -237,8 +282,8 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
     });
   }
 
-  const checkViaGithubApi = async (silent: boolean): Promise<AppUpdateState> => {
-    if (!silent) {
+  const checkViaGithubApi = async (): Promise<AppUpdateState> => {
+    if (!silentCheckActive) {
       emit({
         phase: 'checking',
         message: '正在检查更新',
@@ -252,9 +297,10 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
           Accept: 'application/vnd.github+json',
           'User-Agent': `Kiri/${currentVersion}`,
         },
+        signal: AbortSignal.timeout(UPDATE_CHECK_TIMEOUT_MS),
       });
       if (resp.status === 404) {
-        if (!silent) {
+        if (!silentCheckActive) {
           emit({
             phase: 'not-available',
             availableVersion: null,
@@ -297,7 +343,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
     } catch (err) {
       const formatted = formatUpdateError(err);
       log(`Fallback check failed: ${err instanceof Error ? err.message : String(err)}`);
-      if (!silent) {
+      if (!silentCheckActive) {
         emit({
           phase: 'error',
           message: formatted,
@@ -312,7 +358,11 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
     if (state.phase === 'downloading' || state.phase === 'installing') {
       return Promise.resolve({ ...state });
     }
+    if (silent && state.phase === 'downloaded') {
+      return Promise.resolve({ ...state });
+    }
     if (checkingPromise) {
+      if (!silent) silentCheckActive = false;
       return checkingPromise;
     }
 
@@ -320,15 +370,19 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
       silentCheckActive = silent;
       try {
         if (!support.supported) {
-          return await checkViaGithubApi(silent);
+          return await checkViaGithubApi();
         }
         await configureSessionProxy(autoUpdater.netSession, dataRoot);
-        await autoUpdater.checkForUpdates();
+        await withTimeout(
+          autoUpdater.checkForUpdates(),
+          UPDATE_CHECK_TIMEOUT_MS,
+          'update check timed out',
+        );
         return { ...state };
       } catch (err) {
         const formatted = formatUpdateError(err);
         log(`checkForUpdates failed: ${err instanceof Error ? err.message : String(err)}`);
-        if (!silent) {
+        if (!silentCheckActive) {
           emit({
             phase: 'error',
             message: formatted,
@@ -359,21 +413,26 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
       installWhenDownloaded = true;
       return { ok: true, message: '正在下载更新' };
     }
-    if (state.phase === 'downloaded') {
-      void runInstall();
-      return { ok: true, message: '正在安装' };
+    if (startingUpdate) {
+      return { ok: true, message: '正在检查更新' };
     }
 
+    startingUpdate = true;
     try {
       await configureSessionProxy(autoUpdater.netSession, dataRoot);
-      if (state.phase !== 'available') {
-        const checked = await checkForUpdates(false);
-        if (checked.phase !== 'available') {
-          return {
-            ok: checked.phase === 'not-available',
-            message: checked.message || '当前已是最新版本。',
-          };
-        }
+      const previous = { phase: state.phase, availableVersion: state.availableVersion };
+      // 每次点击更新都重新检查最新版本，避免沿用旧状态下载已过期的版本。
+      const checked = await checkForUpdates(false);
+      const decision = resolveUpdateInstallAction(previous, checked);
+      if (decision.action === 'install-downloaded') {
+        void runInstall();
+        return { ok: true, message: decision.message };
+      }
+      if (decision.action === 'not-available') {
+        return { ok: true, message: decision.message };
+      }
+      if (decision.action === 'error') {
+        return { ok: false, message: decision.message };
       }
       installWhenDownloaded = true;
       emit({
@@ -384,7 +443,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
         bytesPerSecond: null,
         message: '正在下载更新',
       });
-      log(`Starting one-click download and install for v${state.availableVersion || 'unknown'}`);
+      log(`Starting one-click download and install for v${decision.version || state.availableVersion || 'unknown'}`);
       // 异步触发下载，进度与完成由事件驱动；下载完成后自动进入 runInstall()
       void autoUpdater.downloadUpdate().catch((err) => {
         installWhenDownloaded = false;
@@ -399,12 +458,14 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdaterControll
           message: formatted,
         });
       });
-      return { ok: true, message: '开始下载更新' };
+      return { ok: true, message: decision.message };
     } catch (err) {
       installWhenDownloaded = false;
       const formatted = formatUpdateError(err);
       emit({ phase: 'error', message: formatted });
       return { ok: false, message: formatted };
+    } finally {
+      startingUpdate = false;
     }
   };
 

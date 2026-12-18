@@ -5,6 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { readJsonSafe, writeJsonAtomic, writeTextAtomic } from './atomic-fs';
 import { probeTcpPort } from './network';
+import { isPidAlive, readProcessCommandLine } from './process-identity';
 import { resolveSingBoxBinary } from './settings';
 
 export function getConfiguredOutboundTags(root: string): Set<string> {
@@ -52,6 +53,15 @@ export function killProcessTree(pid: number): void {
   }
 }
 
+export function isIsolatedProbeCommandLine(
+  commandLine: string | null | undefined,
+  configPath: string,
+): boolean {
+  const cmd = String(commandLine || '').replace(/\//g, '\\').toLowerCase();
+  const cfg = String(configPath || '').replace(/\//g, '\\').toLowerCase();
+  return Boolean(cmd && cfg && cmd.includes(cfg));
+}
+
 export function cleanStaleProbeProcesses(root: string): void {
   const workDir = path.join(root, 'work');
   if (!fs.existsSync(workDir)) return;
@@ -59,11 +69,16 @@ export function cleanStaleProbeProcesses(root: string): void {
     if (!entry.isDirectory() || !entry.name.startsWith('isolated-probes-')) continue;
     const fullDir = path.join(workDir, entry.name);
     const pidFile = path.join(fullDir, 'pid.txt');
+    const cfgPath = path.join(fullDir, 'probe-config.json');
     try {
       if (fs.existsSync(pidFile)) {
         const pid = Number.parseInt(fs.readFileSync(pidFile, 'utf-8').trim(), 10);
-        if (pid > 0) {
-          killProcessTree(pid);
+        if (pid > 0 && isPidAlive(pid)) {
+          // Never trust a stale pid.txt alone: PID could have been reused by an unrelated process.
+          const commandLine = readProcessCommandLine(pid);
+          if (isIsolatedProbeCommandLine(commandLine, cfgPath)) {
+            killProcessTree(pid);
+          }
         }
       }
     } catch {
@@ -191,10 +206,14 @@ export async function openIsolatedProbePool(root: string, candidateTags: string[
     writeJsonAtomic(cfgPath, probeConfig);
 
     const singBox = resolveSingBoxBinary(root);
+    let spawnError: Error | null = null;
     proc = spawn(singBox, ['run', '-D', root, '-c', cfgPath], {
       cwd: root,
       stdio: 'ignore',
       windowsHide: true,
+    });
+    proc.once('error', (err) => {
+      spawnError = err;
     });
     if (proc.pid) {
       writeTextAtomic(path.join(tempDir, 'pid.txt'), String(proc.pid));
@@ -204,6 +223,9 @@ export async function openIsolatedProbePool(root: string, candidateTags: string[
     const portList = Object.values(ports);
     let allReady = false;
     while (Date.now() < deadline) {
+      if (spawnError) {
+        throw spawnError;
+      }
       if (proc.exitCode !== null) {
         throw new Error(`Isolated probe sing-box exited early (${proc.exitCode})`);
       }

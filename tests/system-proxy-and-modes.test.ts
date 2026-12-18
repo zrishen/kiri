@@ -11,6 +11,7 @@ import {
   setKiriTunEnabled,
 } from '../src/core/service-control';
 import {
+  chooseProxyOverride,
   isProxyServerOwnedByKiri,
   parseWindowsRegProxyOutput,
 } from '../src/core/system-proxy';
@@ -52,6 +53,12 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
 
     expect(isProxyServerOwnedByKiri('http=127.0.0.1:8799;https=127.0.0.1:8799', 8799)).toBe(true);
     expect(isProxyServerOwnedByKiri('http=127.0.0.1:7897;https=127.0.0.1:7897', 8799)).toBe(false);
+  });
+
+  it('preserves an existing proxy bypass list instead of overwriting it', () => {
+    expect(chooseProxyOverride('*.corp.local;localhost')).toBe('*.corp.local;localhost');
+    expect(chooseProxyOverride('   ')).toContain('localhost');
+    expect(chooseProxyOverride(null)).toContain('localhost');
   });
 
   it('normalizes all 4 proxy modes and aliases', () => {

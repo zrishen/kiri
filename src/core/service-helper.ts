@@ -293,13 +293,16 @@ export async function startHelperServer(options: {
         const result = skipStop
           ? { ok: true, message: '' }
           : await serialize(() => options.handlers.stop());
+        if (!result.ok) {
+          writeJson(res, 200, {
+            ok: false,
+            message: `停止服务失败，后台服务保持运行：${result.message}`,
+          });
+          return;
+        }
         writeJson(res, 200, {
           ok: true,
-          message: result.ok
-            ? skipStop
-              ? '后台服务正在退出。'
-              : '后台服务已停止并释放文件锁。'
-            : `后台服务正在退出（${result.message}）。`,
+          message: skipStop ? '后台服务正在退出。' : '后台服务已停止并释放文件锁。',
         });
         setTimeout(() => {
           void handle.close().finally(() => {

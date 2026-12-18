@@ -596,16 +596,10 @@ export async function installKiriHelperService(root: string): Promise<ActionResp
     return { ok: false, message: '后台服务模式仅支持 Windows。' };
   }
   ensureHelperSecret(root);
-  const statePath = getHelperStatePath(root);
   // Verify any previously recorded helper via its authenticated loopback /ping
   // before reading/killing its PID; a stale helper.json from a previous boot may
   // contain a PID reused by an unrelated process.
   const prevHelperPing = await pingHelper(root, 400);
-  try {
-    if (fs.existsSync(statePath)) fs.unlinkSync(statePath);
-  } catch {
-    // Ignore stale helper state cleanup failure
-  }
 
   const spec = getHelperLaunchSpec(root);
   const escapedExe = spec.executable.replace(/'/g, "''");
@@ -613,7 +607,7 @@ export async function installKiriHelperService(root: string): Promise<ActionResp
   const argString = spec.args.map(formatPsQuotedArg).join(' ').replace(/'/g, "''");
   const killPrevLine =
     prevHelperPing.running && prevHelperPing.pid && prevHelperPing.pid > 0
-      ? `Stop-Process -Id ${prevHelperPing.pid} -Force -ErrorAction SilentlyContinue`
+      ? `$prev = Get-CimInstance Win32_Process -Filter "ProcessId=${prevHelperPing.pid}" -ErrorAction SilentlyContinue; if ($prev -and $prev.CommandLine -and $prev.CommandLine.Contains('${escapedRoot}') -and $prev.CommandLine -match '--helper') { Stop-Process -Id ${prevHelperPing.pid} -Force -ErrorAction SilentlyContinue }`
       : '';
 
   const script = `
@@ -641,7 +635,12 @@ export async function installKiriHelperService(root: string): Promise<ActionResp
   const deadline = Date.now() + 25_000;
   while (Date.now() < deadline) {
     const ping = await pingHelper(root, 400);
-    if (ping.running) {
+    const stillOldHelper =
+      prevHelperPing.running &&
+      ping.running &&
+      prevHelperPing.pid !== null &&
+      ping.pid === prevHelperPing.pid;
+    if (ping.running && !stillOldHelper) {
       cachedHelperInstalled = true;
       return { ok: true, message: '后台服务已就绪，后续免管理员操作。' };
     }
@@ -800,13 +799,48 @@ async function ensurePrivilegedOrHelper(
   return { ok: true, viaHelper: true };
 }
 
+function spawnHelperUninstallCleanup(root: string): void {
+  if (process.platform !== 'win32') return;
+  const safeTask = HELPER_TASK_NAME.replace(/'/g, "''");
+  const safeSecret = getHelperSecretPath(root).replace(/'/g, "''");
+  const watchPid = process.pid;
+  const script = `
+    $ProgressPreference = 'SilentlyContinue'
+    $ErrorActionPreference = 'SilentlyContinue'
+    $deadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $deadline) {
+      if (-not (Get-Process -Id ${watchPid} -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Milliseconds 200
+    }
+    if (Get-ScheduledTask -TaskName '${safeTask}' -ErrorAction SilentlyContinue) {
+      Unregister-ScheduledTask -TaskName '${safeTask}' -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath '${safeSecret}') {
+      Remove-Item -LiteralPath '${safeSecret}' -Force -ErrorAction SilentlyContinue
+    }
+  `;
+  try {
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      { detached: true, stdio: 'ignore', windowsHide: true },
+    );
+    child.once('error', () => undefined);
+    child.unref();
+  } catch {
+    // Non-fatal: helper still exits, task cleanup can be retried from the console.
+  }
+}
+
 function unregisterHelperTaskElevated(root: string): ActionResponse {
   try {
     const script = `
+      $ErrorActionPreference = 'Stop'
       $ProgressPreference = 'SilentlyContinue'
       if (Get-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -ErrorAction SilentlyContinue | Out-Null
-        Unregister-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -Confirm:$false -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName '${HELPER_TASK_NAME}' -Confirm:$false -ErrorAction Stop
       }
     `;
     const encoded = Buffer.from(script, 'utf16le').toString('base64');
@@ -911,7 +945,13 @@ export async function runKiriHelperDaemon(
         ),
       setTunEnabled: (enabled) => setKiriTunEnabled(root, enabled),
       saveAndApplyVirtualLan: (lan) => saveAndApplyVirtualLan(root, lan),
-      uninstall: async () => unregisterHelperTaskElevated(root),
+      uninstall: async () => {
+        // Never stop/unregister the scheduled task from inside the task's own
+        // process; schedule cleanup to run after this helper process exits.
+        spawnHelperUninstallCleanup(root);
+        cachedHelperInstalled = false;
+        return { ok: true, message: '后台服务已卸载。' };
+      },
     },
   });
 
@@ -957,6 +997,9 @@ export async function shutdownHelperForUpdate(
         break;
       }
       await new Promise((r) => setTimeout(r, 150));
+    }
+    if (res.ok && (await pingHelper(root, 200)).running) {
+      return { ok: false, message: '后台服务未能在限定时间内退出。' };
     }
     return res;
   } catch (err) {
@@ -1007,12 +1050,22 @@ export async function startKiriService(root: string): Promise<ActionResponse> {
   appendRotatingLog(logPath, `Action: startService (tun=${tunEnabled})`);
 
   const spec = getSupervisorLaunchSpec(root);
-  const child = spawn(spec.executable, spec.args, {
-    cwd: root,
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true,
-    env: spec.env,
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(spec.executable, spec.args, {
+      cwd: root,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: spec.env,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    appendRotatingLog(logPath, `Action: startService spawn failed: ${msg}`);
+    return { ok: false, message: `启动服务失败：${msg}` };
+  }
+  child.once('error', (err) => {
+    appendRotatingLog(logPath, `Action: startService spawn error: ${err.message}`);
   });
   child.unref();
 
@@ -1763,6 +1816,15 @@ export async function saveAndApplyVirtualLan(
   }
 
   const settings = loadSettings(root, false);
+  const reservedPorts = new Set([
+    settings.PublicPort,
+    settings.MixedPort,
+    settings.DnsPort,
+    settings.ControllerPort,
+  ]);
+  if (reservedPorts.has(clean.relayPort) || reservedPorts.has(clean.rpcPort)) {
+    return { ok: false, message: '虚拟局域网端口不能与 Kiri 网关或核心端口冲突。' };
+  }
   const hasDomestic = Boolean(settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim());
   if (clean.enabled && !hasDomestic) {
     return { ok: false, message: '请先配置「国内代理」（Reality 通道），虚拟局域网依赖它进行纯中转。' };
@@ -1810,13 +1872,17 @@ export async function saveAndApplyVirtualLan(
     }
   }
 
-  // Reload sing-box core (to add/remove lan-relay-in & TUN exclusion) and restart EasyTier cleanly
+  // Reload sing-box core for TUN exclusion changes and restart EasyTier + its relay cleanly
   writeTextAtomic(path.join(root, 'state', 'core-reload.request'), 'reload\n');
   writeTextAtomic(path.join(root, 'state', 'lan-reload.request'), 'reload\n');
   return {
     ok: true,
     message: clean.enabled ? '虚拟局域网已保存，正在通过 Reality 通道连接…' : '虚拟局域网已关闭。',
   };
+}
+
+export function isDomesticProbeStatusOk(statusCode: number): boolean {
+  return statusCode >= 200 && statusCode < 400;
 }
 
 function getEphemeralLoopbackPort(): Promise<number> {
@@ -1880,9 +1946,13 @@ export async function testDomesticUpstreamConnectivity(
     }
 
     // 2. End-to-end proxy handshake probe over isolated local mixed port
+    let spawnError: Error | null = null;
     child = spawn(singBox, ['run', '-c', cfgPath], {
       stdio: ['ignore', 'ignore', 'ignore'],
       windowsHide: true,
+    });
+    child.once('error', (err) => {
+      spawnError = err;
     });
 
     let listening = false;
@@ -1891,7 +1961,7 @@ export async function testDomesticUpstreamConnectivity(
         listening = true;
         break;
       }
-      if (child.exitCode !== null) break;
+      if (spawnError || child.exitCode !== null) break;
       await new Promise((r) => setTimeout(r, 100));
     }
     if (!listening) {
@@ -1921,7 +1991,7 @@ export async function testDomesticUpstreamConnectivity(
     });
     const elapsedMs = Date.now() - started;
 
-    if (statusCode >= 200 && statusCode < 500) {
+    if (isDomesticProbeStatusOk(statusCode)) {
       return {
         ok: true,
         message: `国内代理连通正常，耗时 ${elapsedMs} ms。`,

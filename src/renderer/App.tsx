@@ -255,6 +255,20 @@ export function App() {
   const editorsInitializedRef = useRef(false);
   const lanConfigRef = useRef<VirtualLanSettings | null>(null);
   const savedLanConfigRef = useRef<VirtualLanSettings | null>(null);
+  const refreshRequestSeqRef = useRef(0);
+  const directTextRef = useRef(directText);
+  const domesticDomainsTextRef = useRef(domesticDomainsText);
+  const foreignTextRef = useRef(foreignText);
+  const defaultRouteRef = useRef(defaultRoute);
+  const domesticTextRef = useRef(domesticText);
+  const domesticTestSeqRef = useRef(0);
+  const lanTestSeqRef = useRef(0);
+  const rulesSaveSeqRef = useRef(0);
+  directTextRef.current = directText;
+  domesticDomainsTextRef.current = domesticDomainsText;
+  foreignTextRef.current = foreignText;
+  defaultRouteRef.current = defaultRoute;
+  domesticTextRef.current = domesticText;
 
   useEffect(() => {
     lanConfigRef.current = lanConfig;
@@ -339,10 +353,16 @@ export function App() {
 
   const refresh = useCallback(async (forceFull = false): Promise<boolean> => {
     const startEpoch = actionEpochRef.current;
+    const requestSeq = refreshRequestSeqRef.current + 1;
+    refreshRequestSeqRef.current = requestSeq;
     try {
       const next = await window.kiri.getDashboard(forceFull);
-      // Drop stale background poll if a user action started or finished mid-flight
-      if (startEpoch !== actionEpochRef.current || activeActionRef.current) {
+      // Drop stale/out-of-order background poll if a newer request or user action superseded it.
+      if (
+        requestSeq !== refreshRequestSeqRef.current ||
+        startEpoch !== actionEpochRef.current ||
+        activeActionRef.current
+      ) {
         return false;
       }
       setSnap(next);
@@ -797,41 +817,88 @@ export function App() {
     });
   };
 
-  const persistRules = useCallback(async () => {
-    const directRes = parseDomainLines(directText, '直连');
-    const domesticRes = parseDomainLines(domesticDomainsText, '国内代理');
-    const foreignRes = parseDomainLines(foreignText, '海外代理');
-    const nextErrors: RuleErrors = {};
-    if (!directRes.ok) nextErrors.direct = toRuleError(directRes.error);
-    if (!domesticRes.ok) nextErrors.domestic = toRuleError(domesticRes.error);
-    if (!foreignRes.ok) nextErrors.foreign = toRuleError(foreignRes.error);
-    setRuleErrors(nextErrors);
-    // 名单存在非法行时只做本地校验，不调用后端。
-    if (Object.keys(nextErrors).length > 0) return;
-
-    const res = await runActionFast(() =>
-      window.kiri.saveAndApplyRules(
-        directRes.domains,
-        foreignRes.domains,
-        undefined,
-        domesticRes.domains,
-        defaultRoute,
-      ),
-    );
-    if (res.ok) {
-      const normD = directRes.domains.join('\n');
-      const normDm = domesticRes.domains.join('\n');
-      const normF = foreignRes.domains.join('\n');
-      setDirectText(normD);
-      setDomesticDomainsText(normDm);
-      setForeignText(normF);
+  const markRulesSaved = useCallback(
+    (
+      payload: { direct: string[]; domestic: string[]; foreign: string[]; route: DefaultRoute },
+      submitted: { direct: string; domestic: string; foreign: string; route: DefaultRoute },
+    ) => {
+      const normD = payload.direct.join('\n');
+      const normDm = payload.domestic.join('\n');
+      const normF = payload.foreign.join('\n');
       setSavedDirectText(normD);
       setSavedDomesticDomainsText(normDm);
       setSavedForeignText(normF);
-      setSavedDefaultRoute(defaultRoute);
-      setRuleErrors({});
+      setSavedDefaultRoute(payload.route);
+      if (
+        directTextRef.current === submitted.direct &&
+        domesticDomainsTextRef.current === submitted.domestic &&
+        foreignTextRef.current === submitted.foreign &&
+        defaultRouteRef.current === submitted.route
+      ) {
+        setDirectText(normD);
+        setDomesticDomainsText(normDm);
+        setForeignText(normF);
+        setDefaultRoute(payload.route);
+        setRuleErrors({});
+      }
+    },
+    [],
+  );
+
+  const collectRulePayloadFromEditors = useCallback(
+    (): {
+      payload: { direct: string[]; domestic: string[]; foreign: string[]; route: DefaultRoute };
+      submitted: { direct: string; domestic: string; foreign: string; route: DefaultRoute };
+    } | null => {
+      const submitted = {
+        direct: directTextRef.current,
+        domestic: domesticDomainsTextRef.current,
+        foreign: foreignTextRef.current,
+        route: defaultRouteRef.current,
+      };
+      const directRes = parseDomainLines(submitted.direct, '直连');
+      const domesticRes = parseDomainLines(submitted.domestic, '国内代理');
+      const foreignRes = parseDomainLines(submitted.foreign, '海外代理');
+      const nextErrors: RuleErrors = {};
+      if (!directRes.ok) nextErrors.direct = toRuleError(directRes.error);
+      if (!domesticRes.ok) nextErrors.domestic = toRuleError(domesticRes.error);
+      if (!foreignRes.ok) nextErrors.foreign = toRuleError(foreignRes.error);
+      setRuleErrors(nextErrors);
+      if (Object.keys(nextErrors).length > 0) return null;
+      return {
+        payload: {
+          direct: directRes.domains,
+          domestic: domesticRes.domains,
+          foreign: foreignRes.domains,
+          route: submitted.route,
+        },
+        submitted,
+      };
+    },
+    [],
+  );
+
+  const persistRules = useCallback(async () => {
+    const parsed = collectRulePayloadFromEditors();
+    // 名单存在非法行时只做本地校验，不调用后端。
+    if (!parsed) return;
+    const { payload, submitted } = parsed;
+    const saveSeq = rulesSaveSeqRef.current + 1;
+    rulesSaveSeqRef.current = saveSeq;
+
+    const res = await runActionFast(() =>
+      window.kiri.saveAndApplyRules(
+        payload.direct,
+        payload.foreign,
+        undefined,
+        payload.domestic,
+        payload.route,
+      ),
+    );
+    if (res.ok && saveSeq === rulesSaveSeqRef.current) {
+      markRulesSaved(payload, submitted);
     }
-  }, [directText, domesticDomainsText, foreignText, defaultRoute, runActionFast]);
+  }, [collectRulePayloadFromEditors, markRulesSaved, runActionFast]);
 
   useEffect(() => {
     if (!editorsInitializedRef.current || !isRulesDirty) return;
@@ -844,8 +911,10 @@ export function App() {
   useEffect(() => {
     if (!tunSwitching || tunSwitchTargetRef.current === null || !snap) return;
     const target = tunSwitchTargetRef.current;
-    const serviceReady = snap.service.phase === 'running' && snap.ports.publicOpen;
-    const modeReady = Boolean(snap.network.tunEnabled) === target && (!target || snap.network.tunUp);
+    const serviceReady = target ? snap.service.phase === 'running' && snap.ports.publicOpen : true;
+    const modeReady = target
+      ? snap.network.tunEnabled === true && snap.network.tunUp
+      : snap.network.tunEnabled === false && !snap.network.tunUp;
     if (!serviceReady || !modeReady) return;
     tunSwitchTargetRef.current = null;
     if (tunSwitchTimerRef.current !== null) {
@@ -868,6 +937,7 @@ export function App() {
     setDomesticForm(next);
     setDomesticFieldErrors({});
     setDomesticJsonError(null);
+    domesticTestSeqRef.current += 1;
     setDomesticTest(null);
     const built = buildDomesticOutbound(next);
     setDomesticText(JSON.stringify(built.value, null, 2));
@@ -890,6 +960,8 @@ export function App() {
       setDomesticFieldErrors({});
       setDomesticJsonError(null);
     }
+    domesticTestSeqRef.current += 1;
+    setDomesticTest(null);
     setDomesticMode(next);
   };
 
@@ -913,28 +985,35 @@ export function App() {
   const handleSaveDomestic = () => {
     const collected = collectDomesticOutbound();
     if (!collected.ok) return;
-    const currentDirect = snap?.rules.directDomains ?? [];
-    const currentDomesticDomains = snap?.rules.domesticDomains ?? [];
-    const currentForeign = snap?.rules.foreignDomains ?? [];
-    const currentDefault = snap?.rules.defaultRoute ?? 'direct';
+    const ruleDraft = collectRulePayloadFromEditors();
+    if (!ruleDraft) {
+      showTransientStatus('规则名单中有无效域名，请先修正后再应用国内代理。', true);
+      return;
+    }
+    const { payload: currentRules, submitted: submittedRules } = ruleDraft;
     const cleanObj = collected.value;
     const prettyText = Object.keys(cleanObj).length > 0 ? JSON.stringify(cleanObj, null, 2) : '';
+    const submittedDomesticText = domesticTextRef.current;
 
     const execute = () => {
+      rulesSaveSeqRef.current += 1;
       void runAction('应用国内代理', () =>
         window.kiri.saveAndApplyRules(
-          currentDirect,
-          currentForeign,
+          currentRules.direct,
+          currentRules.foreign,
           cleanObj,
-          currentDomesticDomains,
-          currentDefault,
+          currentRules.domestic,
+          currentRules.route,
         ),
       ).then((res) => {
         if (!res.ok) return;
-        setDomesticText(prettyText);
+        markRulesSaved(currentRules, submittedRules);
         setSavedDomesticText(prettyText);
-        setDomesticFieldErrors({});
-        setDomesticJsonError(null);
+        if (domesticTextRef.current === submittedDomesticText) {
+          setDomesticText(prettyText);
+          setDomesticFieldErrors({});
+          setDomesticJsonError(null);
+        }
       });
     };
 
@@ -949,16 +1028,27 @@ export function App() {
     }
     const next = !sakuraViaDomestic;
     const execute = () => {
+      const ruleDraft = collectRulePayloadFromEditors();
+      if (!ruleDraft) {
+        showTransientStatus('规则名单中有无效域名，请先修正后再切换节点拨号方式。', true);
+        return;
+      }
+      const { payload, submitted } = ruleDraft;
+      rulesSaveSeqRef.current += 1;
       void runAction(next ? '开启节点经国内代理拨号' : '关闭节点经国内代理拨号', () =>
         window.kiri.saveAndApplyRules(
-          snap?.rules.directDomains ?? [],
-          snap?.rules.foreignDomains ?? [],
+          payload.direct,
+          payload.foreign,
           undefined,
-          snap?.rules.domesticDomains ?? [],
-          snap?.rules.defaultRoute ?? 'direct',
+          payload.domestic,
+          payload.route,
           next,
         ),
-      );
+      ).then((res) => {
+        if (res.ok) {
+          markRulesSaved(payload, submitted);
+        }
+      });
     };
     askConfirm(
       '切换节点拨号方式会重新加载核心并短暂中断现有连接。继续？',
@@ -975,11 +1065,15 @@ export function App() {
       setDomesticTest({ status: 'error', message: '请先填写国内代理配置后再测试。' });
       return;
     }
+    const seq = domesticTestSeqRef.current + 1;
+    domesticTestSeqRef.current = seq;
     setDomesticTest({ status: 'testing', message: '正在测试连通性…' });
     try {
       const res = await window.kiri.testDomesticUpstream(collected.value);
+      if (seq !== domesticTestSeqRef.current) return;
       setDomesticTest({ status: res.ok ? 'ok' : 'error', message: res.message });
     } catch (err) {
+      if (seq !== domesticTestSeqRef.current) return;
       setDomesticTest({
         status: 'error',
         message: err instanceof Error ? err.message : String(err),
@@ -993,9 +1087,12 @@ export function App() {
       setLanTest({ status: 'error', message: '虚拟局域网依赖国内代理，请先在线路配置中填写。' });
       return;
     }
+    const seq = lanTestSeqRef.current + 1;
+    lanTestSeqRef.current = seq;
     setLanTest({ status: 'testing', message: '正在测试虚拟局域网…' });
     try {
       const next = await window.kiri.getDashboard(true);
+      if (seq !== lanTestSeqRef.current) return;
       const lan = next.virtualLan;
       if (lan.running) {
         const remotePeers = lan.peers.filter((peer) => peer.cost !== 'Local').length;
@@ -1012,6 +1109,7 @@ export function App() {
         return;
       }
       const res = await window.kiri.testDomesticUpstream(domestic);
+      if (seq !== lanTestSeqRef.current) return;
       if (!res.ok) {
         setLanTest({
           status: 'error',
@@ -1021,6 +1119,7 @@ export function App() {
       }
       setLanTest({ status: 'ok', message: '虚拟局域网已启用，暂未连接。' });
     } catch (err) {
+      if (seq !== lanTestSeqRef.current) return;
       setLanTest({
         status: 'error',
         message: err instanceof Error ? err.message : String(err),
@@ -1033,6 +1132,7 @@ export function App() {
     setDomesticText('');
     setDomesticFieldErrors({});
     setDomesticJsonError(null);
+    domesticTestSeqRef.current += 1;
     setDomesticTest(null);
   };
 
@@ -1184,7 +1284,7 @@ export function App() {
   const domesticEmpty = domesticText.trim() === '' || domesticText.trim() === '{}';
 
   const handleToggleLan = async () => {
-    const base = lanConfig ?? snap?.virtualLan?.config;
+    const base = savedLanConfigRef.current ?? snap?.virtualLan?.config ?? lanConfigRef.current;
     if (!base) return;
     const nextEnabled = !lanEnabled;
     if (nextEnabled && (!base.networkSecret || base.networkSecret.trim().length < 6)) {
@@ -1193,26 +1293,38 @@ export function App() {
       return;
     }
     const nextCfg: VirtualLanSettings = { ...base, enabled: nextEnabled };
+    const currentBefore = lanConfigRef.current;
+    const savedBefore = savedLanConfigRef.current;
+    const hasUnsavedEdits = Boolean(
+      currentBefore && savedBefore && !virtualLanConfigEquals(currentBefore, savedBefore),
+    );
     const res = await runAction(nextEnabled ? '开启虚拟局域网' : '关闭虚拟局域网', () =>
       window.kiri.saveAndApplyVirtualLan(nextCfg),
     );
     if (res.ok) {
-      lanConfigRef.current = nextCfg;
       savedLanConfigRef.current = nextCfg;
-      setLanConfig(nextCfg);
       setSavedLanConfig(nextCfg);
+      if (hasUnsavedEdits && currentBefore) {
+        const merged = { ...currentBefore, enabled: nextEnabled };
+        lanConfigRef.current = merged;
+        setLanConfig(merged);
+      } else {
+        lanConfigRef.current = nextCfg;
+        setLanConfig(nextCfg);
+      }
       showTransientStatus(res.message, false);
     }
   };
 
   const handleSaveLan = async () => {
     if (!lanConfig) return;
+    const submitted = lanConfig;
     const res = await runAction('保存并应用虚拟局域网', () =>
-      window.kiri.saveAndApplyVirtualLan(lanConfig),
+      window.kiri.saveAndApplyVirtualLan(submitted),
     );
     if (res.ok) {
-      savedLanConfigRef.current = lanConfig;
-      setSavedLanConfig(lanConfig);
+      savedLanConfigRef.current = submitted;
+      setSavedLanConfig(submitted);
       showTransientStatus(res.message, false);
     }
   };
@@ -2506,6 +2618,7 @@ export function App() {
                         setDomesticText(e.target.value);
                         setDomesticJsonError(null);
                         setDomesticFieldErrors({});
+                        domesticTestSeqRef.current += 1;
                         setDomesticTest(null);
                       }}
                       placeholder={

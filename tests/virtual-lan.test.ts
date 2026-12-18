@@ -13,6 +13,8 @@ import {
   validateVirtualLanSettings,
 } from '../src/core/easytier';
 import { DEFAULT_SETTINGS, loadSettings, updateLocalSettings } from '../src/core/settings';
+import { saveAndApplyVirtualLan } from '../src/core/service-control';
+import { buildLanRelayConfig, hashLanRelayConfig, writeLanRelayConfig } from '../src/core/lan-relay';
 
 const tempDirs: string[] = [];
 
@@ -90,6 +92,39 @@ afterEach(() => {
 });
 
 describe('virtual-lan (EasyTier over Reality relay)', () => {
+  it('escapes TOML control characters and rejects newlines in validated fields', () => {
+    const cfg = normalizeVirtualLanSettings({
+      enabled: true,
+      networkName: 'kiri-lan',
+      networkSecret: 'sec"\nsecret2',
+      hostname: 'host"\r\nx',
+    });
+    const toml = buildEasyTierConfigToml(cfg);
+    expect(toml).toContain('hostname = "host\\"\\r\\nx"');
+    expect(toml).toContain('network_secret = "sec\\"\\nsecret2"');
+
+    expect(() =>
+      validateVirtualLanSettings({ ...cfg, networkSecret: 'secret-123\n[flags]' }),
+    ).toThrow(/控制字符|换行/);
+    expect(() =>
+      validateVirtualLanSettings({ ...cfg, networkSecret: 'secret-123', hostname: 'bad\nhost' }),
+    ).toThrow(/控制字符|换行/);
+    expect(redactEasyTierLogLine('network_secret = "abc\\"def"')).toBe('network_secret = "***"');
+  });
+
+  it('rejects virtual LAN ports that collide with Kiri gateway ports', async () => {
+    const root = createTestRoot(false);
+    const cfg = normalizeVirtualLanSettings({
+      ...DEFAULT_SETTINGS.VirtualLan,
+      enabled: false,
+      networkSecret: 'secret-123',
+      relayPort: DEFAULT_SETTINGS.PublicPort,
+    });
+    const res = await saveAndApplyVirtualLan(root, cfg);
+    expect(res.ok).toBe(false);
+    expect(res.message).toContain('端口');
+  });
+
   it('validates and builds stealth relay EasyTier TOML', () => {
     const cfg = validateVirtualLanSettings({
       enabled: true,
@@ -208,7 +243,7 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
     expect(virtualLanConfigEquals(null, null)).toBe(true);
   });
 
-  it('adds lan-relay-in, priority domestic route, and TUN exclusion when enabled', async () => {
+  it('keeps lan-relay-in out of the main core config while excluding the virtual LAN subnet from TUN', async () => {
     const root = createTestRoot(true);
     const { configPath } = await generateSingBoxConfig(root, {
       skipAdapterCheck: true,
@@ -217,11 +252,7 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
     const cfg = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
 
     const relayIn = cfg.inbounds.find((i: { tag?: string }) => i.tag === 'lan-relay-in');
-    expect(relayIn).toBeTruthy();
-    expect(relayIn.type).toBe('direct');
-    expect(relayIn.listen_port).toBe(11011);
-    expect(relayIn.override_address).toBe('127.0.0.1');
-    expect(relayIn.override_port).toBe(11010);
+    expect(relayIn).toBeUndefined();
 
     const tunIn = cfg.inbounds.find((i: { tag?: string }) => i.tag === 'tun-in');
     expect(tunIn.route_exclude_address).toContain('10.144.144.0/24');
@@ -237,13 +268,70 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
     );
 
     const rules = cfg.route.rules as Array<Record<string, unknown>>;
-    const relayRuleIdx = rules.findIndex(
-      (r) => Array.isArray(r.inbound) && (r.inbound as string[]).includes('lan-relay-in'),
-    );
-    const privateRuleIdx = rules.findIndex((r) => r.ip_is_private === true);
-    expect(relayRuleIdx).toBeGreaterThan(-1);
-    expect(relayRuleIdx).toBeLessThan(privateRuleIdx);
-    expect(rules[relayRuleIdx].outbound).toBe('domestic');
+    expect(
+      rules.some((r) => Array.isArray(r.inbound) && (r.inbound as string[]).includes('lan-relay-in')),
+    ).toBe(false);
+  });
+
+  it('builds a dedicated relay config that survives main core reloads', () => {
+    const root = createTestRoot(true);
+    const settings = loadSettings(root, false);
+    const relay = buildLanRelayConfig(root, settings) as {
+      inbounds: Array<Record<string, unknown>>;
+      outbounds: Array<Record<string, unknown>>;
+      route: { rules: Array<Record<string, unknown>>; final: string };
+      dns: { servers: Array<Record<string, unknown>> };
+    };
+
+    expect(relay.inbounds).toEqual([
+      {
+        type: 'direct',
+        tag: 'lan-relay-in',
+        listen: '127.0.0.1',
+        listen_port: 11011,
+        override_address: '127.0.0.1',
+        override_port: 11010,
+      },
+    ]);
+    const domestic = relay.outbounds.find((o) => o.tag === 'domestic')!;
+    expect(domestic.server).toBe('106.52.205.122');
+    expect(domestic.bind_interface).toBe('Ethernet');
+    expect(domestic.domain_resolver).toEqual({ server: 'china-dns' });
+    expect(relay.route.rules).toEqual([
+      { inbound: ['lan-relay-in'], action: 'route', outbound: 'domestic' },
+    ]);
+    expect(relay.route.final).toBe('direct');
+    expect(relay.dns.servers[0]).toMatchObject({
+      server: '223.5.5.5',
+      server_port: 53,
+      detour: 'direct',
+    });
+
+    const hash = hashLanRelayConfig(relay as unknown as Record<string, unknown>);
+    expect(
+      hashLanRelayConfig(buildLanRelayConfig(root, settings)),
+    ).toBe(hash);
+    const changed = buildLanRelayConfig(root, {
+      ...settings,
+      VirtualLan: { ...settings.VirtualLan, relayPort: 12011 },
+    });
+    expect(hashLanRelayConfig(changed)).not.toBe(hash);
+
+    const written = writeLanRelayConfig(root, settings, { skipSingBoxCheck: true });
+    expect(written.hash).toBe(hash);
+    expect(fs.existsSync(written.configPath)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(written.configPath, 'utf-8')).inbounds[0].listen_port).toBe(11011);
+  });
+
+  it('rejects selector/urltest domestic upstream for the dedicated relay', () => {
+    const root = createTestRoot(true);
+    const settings = loadSettings(root, false);
+    expect(() =>
+      buildLanRelayConfig(root, {
+        ...settings,
+        DomesticUpstream: { type: 'selector', outbounds: [] },
+      }),
+    ).toThrow(/国内代理只支持单条服务器配置/);
   });
 
   it('omits lan-relay-in when VirtualLan is disabled', async () => {

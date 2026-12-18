@@ -112,22 +112,22 @@ export function assessRoute(result: RouteSampleInput, policy: RoutePolicy = DEFA
   const first = toPositiveNumber(result.first_byte_ms, 0);
   const stability = Math.min(1, toPositiveNumber(result.stability ?? 1, 1));
 
-  if (chatgptOk === false) {
+  if (!ok || !complete) {
     return {
-      health: 'blocked',
+      health: 'disconnected',
       score: 0,
-      reasons: ['chatgpt_blocked'],
+      reasons: ['disconnected'],
       effective_kbps: effective,
       body_kbps: body,
       first_byte_ms: first,
       stability,
     };
   }
-  if (!ok || !complete) {
+  if (chatgptOk === false) {
     return {
-      health: 'disconnected',
+      health: 'blocked',
       score: 0,
-      reasons: ['disconnected'],
+      reasons: ['chatgpt_blocked'],
       effective_kbps: effective,
       body_kbps: body,
       first_byte_ms: first,

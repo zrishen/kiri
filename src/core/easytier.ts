@@ -67,6 +67,12 @@ export function validateVirtualLanSettings(raw: Partial<VirtualLanSettings>): Vi
   if (cfg.enabled && cfg.networkSecret.length < 6) {
     throw new Error('启用虚拟局域网时，网络密钥至少需要 6 位字符。');
   }
+  if (/[\u0000-\u001f\u007f]/.test(cfg.networkSecret)) {
+    throw new Error('网络密钥不能包含换行或控制字符。');
+  }
+  if (cfg.hostname.length > 64 || /[\u0000-\u001f\u007f]/.test(cfg.hostname)) {
+    throw new Error('主机名长度不能超过 64 位，且不能包含换行或控制字符。');
+  }
   if (cfg.ipv4) {
     if (!IPV4_OR_CIDR_RE.test(cfg.ipv4) || !isValidIpv4Parts(cfg.ipv4)) {
       throw new Error(`本机虚拟 IP 格式无效：${cfg.ipv4}（示例：10.144.144.2 或 10.144.144.2/24，留空则自动分配并固定）`);
@@ -110,7 +116,15 @@ export function resolveEasyTierCliBinary(root: string): string {
 }
 
 function tomlEscape(val: string): string {
-  return val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return String(val)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\t/g, '\\t')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, (ch) => {
+      return `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`;
+    });
 }
 
 export function buildEasyTierConfigToml(lan: VirtualLanSettings): string {
@@ -167,7 +181,7 @@ export function getEasyTierSpawnArgs(configPath: string, rpcPort: number): strin
 }
 
 export function redactEasyTierLogLine(line: string): string {
-  return String(line).replace(/(network_secret\s*=\s*")[^"]*(")/gi, '$1***$2');
+  return String(line).replace(/(network_secret\s*=\s*")(?:[^"\\]|\\.)*(")/gi, '$1***$2');
 }
 
 interface RawEasyTierPeer {

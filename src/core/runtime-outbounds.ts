@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { writeJsonAtomic } from './atomic-fs';
+import { protectSecretFile, writeJsonAtomic } from './atomic-fs';
 import { resolveRuntimeEntryServer } from './runtime-entry-rules';
 
 export interface RuntimeNodeOutbound {
@@ -370,6 +370,7 @@ export function syncRuntimeOutboundsFromSubscription(
     nodes,
   };
   writeJsonAtomic(file, payload);
+  protectSecretFile(file);
   return { total: nodes.length, matched, portChanged, serverChanged, added, updatedAt: nowIso };
 }
 

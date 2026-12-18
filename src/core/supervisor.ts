@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   appendRotatingLog,
   readJsonSafe,
+  stableStringify,
   writeJsonAtomic,
   writeTextAtomic,
 } from './atomic-fs';
@@ -20,6 +21,7 @@ import {
   writeEasyTierConfig,
 } from './easytier';
 import { cleanStaleProbeProcesses, killProcessTree } from './isolated-probes';
+import { buildLanRelayConfig, hashLanRelayConfig, writeLanRelayConfig } from './lan-relay';
 import {
   detectConflictingTunsAsync,
   flushSystemDnsCache,
@@ -28,6 +30,7 @@ import {
   probeTcpPort,
   removeStaleWintunDevice,
 } from './network';
+import { cleanupOrphanedKiriChildren } from './orphan-cleanup';
 import { ensureRootInitialized, loadSettings, resolveDataRoot, resolveSingBoxBinary, updateLocalSettings } from './settings';
 import { restoreManualNodeSelection } from './selection-restore';
 import { updateSubscription } from './subscription';
@@ -44,7 +47,7 @@ function sha256File(filePath: string): string {
 }
 
 function waitForExit(proc: ChildProcess | null, timeoutMs: number): Promise<void> {
-  if (!proc || proc.exitCode !== null) return Promise.resolve();
+  if (!proc || proc.exitCode !== null || proc.pid === undefined) return Promise.resolve();
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, timeoutMs);
     proc.once('exit', () => {
@@ -52,6 +55,59 @@ function waitForExit(proc: ChildProcess | null, timeoutMs: number): Promise<void
       resolve();
     });
   });
+}
+
+async function acquireSupervisorLock(
+  root: string,
+  lockPath: string,
+  record: SupervisorLockRecord,
+  log: (msg: string) => void,
+): Promise<boolean> {
+  const content = JSON.stringify(record, null, 2) + '\n';
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeFileSync(fd, content, 'utf-8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      let existing: SupervisorLockRecord | null = null;
+      try {
+        existing = JSON.parse(fs.readFileSync(lockPath, 'utf-8')) as SupervisorLockRecord;
+      } catch {
+        existing = null;
+      }
+      if (existing && isSupervisorLockActive(root, existing, { selfPid: process.pid })) {
+        log(`Supervisor already active (PID ${existing.pid}); exiting duplicate instance.`);
+        return false;
+      }
+      if (!existing || !existing.pid) {
+        // Another instance may be in the middle of creating/writing the lock.
+        let recent = false;
+        try {
+          recent = Date.now() - fs.statSync(lockPath).mtimeMs < 2000;
+        } catch {
+          continue;
+        }
+        if (recent) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          continue;
+        }
+      }
+      log(`Ignoring stale supervisor lock (PID ${String(existing?.pid ?? 'unknown')}).`);
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // Another contender may have removed/replaced it; retry exclusive create.
+      }
+    }
+  }
+  log('Supervisor lock contention: another instance is starting.');
+  return false;
 }
 
 export async function runSupervisor(root: string): Promise<void> {
@@ -73,28 +129,57 @@ export async function runSupervisor(root: string): Promise<void> {
   const runtimePath = path.join(stateDir, 'runtime.json');
   const statusPath = path.join(stateDir, 'status.json');
   const gatewayStatePath = path.join(stateDir, 'gateway.json');
+  const lanRelayStderrLogPath = path.join(root, 'logs', 'lan-relay-stderr.log');
 
   const log = (msg: string) => appendRotatingLog(logPath, msg);
+  let lastStatusPayload: Record<string, unknown> | null = null;
+  const writeStatus = (payload: Record<string, unknown>) => {
+    lastStatusPayload = payload;
+    writeJsonAtomic(statusPath, payload);
+  };
 
   // Single supervisor instance guard. A lock left by a previous boot/crash may
   // hold a PID that Windows later reuses for an unrelated process; ignore it
   // unless both the boot timestamp and process identity match a live supervisor.
-  const existingLock = fs.existsSync(lockPath)
-    ? readJsonSafe<SupervisorLockRecord>(lockPath, {})
-    : null;
-  if (existingLock && isSupervisorLockActive(root, existingLock, { selfPid: process.pid })) {
-    log(`Supervisor already active (PID ${existingLock.pid}); exiting duplicate instance.`);
+  const supervisorStartId = crypto.randomUUID();
+  const lockAcquired = await acquireSupervisorLock(
+    root,
+    lockPath,
+    {
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+      instanceId: supervisorStartId,
+    },
+    log,
+  );
+  if (!lockAcquired) {
     return;
   }
-  if (existingLock) {
-    log(`Ignoring stale supervisor lock (PID ${String(existingLock.pid ?? 'unknown')}).`);
+  const orphaned = cleanupOrphanedKiriChildren(root, stateDir, { log });
+  if (orphaned.length > 0) {
+    await new Promise((resolve) => setTimeout(resolve, 300));
   }
-  const supervisorStartId = crypto.randomUUID();
-  writeJsonAtomic(lockPath, {
-    pid: process.pid,
-    startedAt: new Date().toISOString(),
-    instanceId: supervisorStartId,
+  writeStatus({
+    Phase: 'starting',
+    ServiceVersion: 4,
+    SupervisorPid: process.pid,
+    SupervisorStartId: supervisorStartId,
+    CorePid: null,
+    GatewayPid: null,
+    LanPid: null,
+    LanRelayPid: null,
+    LanError: null,
+    PublicPort: initialSettings.PublicPort,
+    UpdatedAt: new Date().toISOString(),
   });
+  const heartbeatTimer = setInterval(() => {
+    if (!lastStatusPayload) return;
+    writeJsonAtomic(statusPath, {
+      ...lastStatusPayload,
+      UpdatedAt: new Date().toISOString(),
+    });
+  }, 5000);
+  heartbeatTimer.unref?.();
 
   for (const stale of [stopPath, gatewayRestartPath, coreReloadPath, lanReloadPath]) {
     try {
@@ -108,9 +193,16 @@ export async function runSupervisor(root: string): Promise<void> {
   let coreProc: ChildProcess | null = null;
   let gatewayProc: ChildProcess | null = null;
   let lanProc: ChildProcess | null = null;
+  let lanRelayProc: ChildProcess | null = null;
   let coreRetryAt = 0;
   let gatewayRetryAt = 0;
   let lanRetryAt = 0;
+  let lanRelayRetryAt = 0;
+  let lanRelayHash = '';
+  let relaySettingsKey = '';
+  let relayDesiredHash = '';
+  let relayConfigError = '';
+  let lastRelayConfigError = '';
   let lanPinAttempts = 0;
   let lanPinNextAt = 0;
   let lanPinned = false;
@@ -138,20 +230,21 @@ export async function runSupervisor(root: string): Promise<void> {
   };
 
   const stopChild = (proc: ChildProcess | null): null => {
-    if (proc?.pid) {
+    if (proc && proc.exitCode === null && proc.pid) {
       killProcessTree(proc.pid);
     }
     return null;
   };
 
-  const stopEasyTierBeforeCoreReload = async (label: string) => {
-    if (!lanProc) return;
-    log(`Stopping EasyTier (PID ${lanProc.pid}) before ${label}.`);
-    const lp = lanProc;
-    lanProc = stopChild(lanProc);
-    await waitForExit(lp, 3000);
-    lanRetryAt = 0;
+  const guardChild = (proc: ChildProcess, label: string): ChildProcess => {
+    proc.once('error', (err) => {
+      log(`${label} process error: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    return proc;
   };
+
+  const childDead = (proc: ChildProcess | null): boolean =>
+    Boolean(proc && (proc.exitCode !== null || proc.pid === undefined));
 
   const onSignal = () => {
     stopRequested = true;
@@ -203,10 +296,10 @@ export async function runSupervisor(root: string): Promise<void> {
         : true;
       const wantCore = tunEnabled ? physicalUp && otherTuns.length === 0 && isProcessElevated() : true;
 
-      // Reload core on request (rules changed) without restarting supervisor/gateway
+      // Reload core on request (rules changed) without restarting supervisor/gateway.
+      // The virtual LAN relay runs in its own process, so core restarts never cut EasyTier.
       if (coreReloadRequested && coreProc) {
         log(`Reloading sing-box core (PID ${coreProc.pid}) on request.`);
-        await stopEasyTierBeforeCoreReload('core reload');
         const proc = coreProc;
         coreProc = stopChild(coreProc);
         await waitForExit(proc, 4000);
@@ -223,8 +316,8 @@ export async function runSupervisor(root: string): Promise<void> {
       }
 
       // Check core status
-      if (coreProc && coreProc.exitCode !== null) {
-        log(`sing-box exited (code ${coreProc.exitCode}); retrying in 3s.`);
+      if (coreProc && childDead(coreProc)) {
+        log(`sing-box exited (code ${coreProc.exitCode ?? 'spawn error'}); retrying in 3s.`);
         coreProc = null;
         coreRetryAt = Date.now() + 3000;
       } else if (coreProc && !wantCore) {
@@ -265,11 +358,14 @@ export async function runSupervisor(root: string): Promise<void> {
               log(`Could not remove stale WinTun device for ${settings.TunName}: ${staleTun.message ?? 'unknown error'}`);
             }
           }
-          coreProc = spawn(singBox, ['run', '-D', root, '-c', generated.configPath], {
-            cwd: root,
-            stdio: ['ignore', 'ignore', 'pipe'],
-            windowsHide: true,
-          });
+          coreProc = guardChild(
+            spawn(singBox, ['run', '-D', root, '-c', generated.configPath], {
+              cwd: root,
+              stdio: ['ignore', 'ignore', 'pipe'],
+              windowsHide: true,
+            }),
+            'sing-box',
+          );
           coreProc.stderr?.on('data', (chunk: Buffer) => {
             const stderrLogPath = path.join(root, 'logs', 'sing-box-stderr.log');
             for (const line of String(chunk).split(/\r?\n/)) {
@@ -308,7 +404,7 @@ export async function runSupervisor(root: string): Promise<void> {
       if (
         !restoreSelectionDone &&
         coreProc &&
-        coreProc.exitCode === null &&
+        !childDead(coreProc) &&
         Date.now() >= restoreSelectionAt
       ) {
         const result = await restoreManualNodeSelection(root, settings.ControllerPort, 2500);
@@ -332,13 +428,109 @@ export async function runSupervisor(root: string): Promise<void> {
         }
       }
 
-      // Manage embedded EasyTier virtual LAN process (stealth relay via sing-box domestic inbound)
-      if (lanProc && lanProc.exitCode !== null) {
-        log(`EasyTier exited (code ${lanProc.exitCode}); retrying in 4s.`);
-        lastLanError = `EasyTier 异常退出（exit ${lanProc.exitCode}）`;
+      // Manage the dedicated virtual LAN relay in its own sing-box process.
+      // Keeping it separate from the main core means Sakura endpoint refreshes
+      // and health-triggered core reloads can never cut the EasyTier tunnel.
+      const wantLanRuntime = wantLan && wantCore;
+      if (wantLanRuntime) {
+        const relayKey = stableStringify({
+          root,
+          domestic: settings.DomesticUpstream || {},
+          virtualLan: lanCfg,
+          physicalInterface: settings.PhysicalInterface || '',
+        });
+        if (relayKey !== relaySettingsKey) {
+          relaySettingsKey = relayKey;
+          relayDesiredHash = '';
+          relayConfigError = '';
+          try {
+            relayDesiredHash = hashLanRelayConfig(buildLanRelayConfig(root, settings));
+          } catch (err) {
+            relayConfigError = err instanceof Error ? err.message : String(err);
+            if (relayConfigError !== lastRelayConfigError) {
+              log(`Virtual LAN relay config error: ${relayConfigError}`);
+              lastRelayConfigError = relayConfigError;
+              lastLanError = `虚拟局域网中转配置错误：${relayConfigError}`;
+            }
+          }
+        }
+      } else {
+        relaySettingsKey = '';
+        relayDesiredHash = '';
+        relayConfigError = '';
+        lastRelayConfigError = '';
+      }
+
+      if (lanRelayProc && childDead(lanRelayProc)) {
+        log(`Virtual LAN relay exited (code ${lanRelayProc.exitCode ?? 'spawn error'}); retrying in 2s.`);
+        lanRelayProc = null;
+        lanRelayHash = '';
+        lanRelayRetryAt = Date.now() + 2000;
+      }
+      if (lanRelayProc && (!wantLanRuntime || (relayDesiredHash && relayDesiredHash !== lanRelayHash))) {
+        log(
+          !wantLanRuntime
+            ? `Stopping virtual LAN relay (PID ${lanRelayProc.pid}).`
+            : `Reloading virtual LAN relay (PID ${lanRelayProc.pid}) because relay settings changed.`,
+        );
+        const rp = lanRelayProc;
+        lanRelayProc = stopChild(lanRelayProc);
+        await waitForExit(rp, 3000);
+        lanRelayHash = '';
+        lanRelayRetryAt = 0;
+      }
+
+      if (
+        wantLanRuntime &&
+        !lanRelayProc &&
+        coreProc &&
+        !childDead(coreProc) &&
+        Date.now() >= lanRelayRetryAt
+      ) {
+        if (relayConfigError) {
+          lanRelayRetryAt = Date.now() + 5000;
+        } else {
+          try {
+            if (await probeTcpPort('127.0.0.1', lanCfg.relayPort, 300)) {
+              throw new Error(`端口 ${lanCfg.relayPort} 已被占用`);
+            }
+            const relay = writeLanRelayConfig(root, settings);
+            const singBox = resolveSingBoxBinary(root);
+            const proc = guardChild(
+              spawn(singBox, ['run', '-D', root, '-c', relay.configPath], {
+                cwd: root,
+                stdio: ['ignore', 'ignore', 'pipe'],
+                windowsHide: true,
+              }),
+              'Virtual LAN relay',
+            );
+            proc.stderr?.on('data', (chunk: Buffer) => {
+              for (const line of String(chunk).split(/\r?\n/)) {
+                if (line.trim()) appendRotatingLog(lanRelayStderrLogPath, line);
+              }
+            });
+            lanRelayProc = proc;
+            lanRelayHash = relay.hash;
+            lanRelayRetryAt = 0;
+            log(`Virtual LAN relay started (PID ${proc.pid}) on 127.0.0.1:${lanCfg.relayPort}.`);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            lastLanError = `虚拟局域网中转启动失败：${msg}`;
+            log(`Virtual LAN relay start postponed: ${msg}`);
+            lanRelayProc = stopChild(lanRelayProc);
+            lanRelayHash = '';
+            lanRelayRetryAt = Date.now() + 5000;
+          }
+        }
+      }
+
+      // Manage embedded EasyTier virtual LAN process (stealth relay via dedicated relay process)
+      if (lanProc && childDead(lanProc)) {
+        log(`EasyTier exited (code ${lanProc.exitCode ?? 'spawn error'}); retrying in 4s.`);
+        lastLanError = `EasyTier 异常退出（exit ${lanProc.exitCode ?? 'spawn error'}）`;
         lanProc = null;
         lanRetryAt = Date.now() + 4000;
-      } else if (lanProc && (!wantLan || !coreProc || coreProc.exitCode !== null)) {
+      } else if (lanProc && !wantLanRuntime) {
         log(`Stopping EasyTier (PID ${lanProc.pid}).`);
         const lp = lanProc;
         lanProc = stopChild(lanProc);
@@ -356,7 +548,7 @@ export async function runSupervisor(root: string): Promise<void> {
         lastLanError = '虚拟局域网需要管理员权限创建虚拟网卡。';
       }
 
-      if (wantLan && !lanProc && coreProc && coreProc.exitCode === null && Date.now() >= lanRetryAt) {
+      if (wantLan && !lanProc && coreProc && !childDead(coreProc) && Date.now() >= lanRetryAt) {
         try {
           const relayReady = await probeTcpPort('127.0.0.1', lanCfg.relayPort, 400);
           if (!relayReady) {
@@ -372,11 +564,14 @@ export async function runSupervisor(root: string): Promise<void> {
             if (staleLan.state === 'removed') {
               log(`Removed stale WinTun device for EasyTier interface ${lanCfg.devName}.`);
             }
-            lanProc = spawn(etCore, etArgs, {
-              cwd: path.dirname(etCore),
-              stdio: ['ignore', 'pipe', 'pipe'],
-              windowsHide: true,
-            });
+            lanProc = guardChild(
+              spawn(etCore, etArgs, {
+                cwd: path.dirname(etCore),
+                stdio: ['ignore', 'pipe', 'pipe'],
+                windowsHide: true,
+              }),
+              'EasyTier',
+            );
             const etLogPath = path.join(root, 'logs', 'easytier.log');
             const pipeEtLog = (chunk: Buffer) => {
               for (const line of String(chunk).split(/\r?\n/)) {
@@ -405,7 +600,7 @@ export async function runSupervisor(root: string): Promise<void> {
       if (
         wantLan &&
         lanProc &&
-        lanProc.exitCode === null &&
+        !childDead(lanProc) &&
         !lanCfg.ipv4 &&
         !lanPinned &&
         lanPinAttempts < 60 &&
@@ -443,8 +638,8 @@ export async function runSupervisor(root: string): Promise<void> {
       }
 
       // Check gateway status
-      if (gatewayProc && gatewayProc.exitCode !== null) {
-        log(`Gateway worker exited (code ${gatewayProc.exitCode}); retrying in 500ms.`);
+      if (gatewayProc && childDead(gatewayProc)) {
+        log(`Gateway worker exited (code ${gatewayProc.exitCode ?? 'spawn error'}); retrying in 500ms.`);
         gatewayProc = null;
         updateGatewayState();
         gatewayRetryAt = Date.now() + 500;
@@ -457,15 +652,18 @@ export async function runSupervisor(root: string): Promise<void> {
             throw new Error(`Public port ${settings.PublicPort} is already occupied.`);
           }
           const workerEntry = path.join(__dirname, 'gateway-worker.js');
-          gatewayProc = spawn(
-            process.execPath,
-            [workerEntry, '--root', root, '--port', String(settings.PublicPort), '--mixed-port', String(settings.MixedPort)],
-            {
-              cwd: root,
-              env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-              stdio: 'ignore',
-              windowsHide: true,
-            },
+          gatewayProc = guardChild(
+            spawn(
+              process.execPath,
+              [workerEntry, '--root', root, '--port', String(settings.PublicPort), '--mixed-port', String(settings.MixedPort)],
+              {
+                cwd: root,
+                env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+                stdio: 'ignore',
+                windowsHide: true,
+              },
+            ),
+            'Gateway worker',
           );
           updateGatewayState();
           log(`Gateway worker started (PID ${gatewayProc.pid}) on 127.0.0.1:${settings.PublicPort}.`);
@@ -508,7 +706,6 @@ export async function runSupervisor(root: string): Promise<void> {
         const decision = reloadDecision(health);
         if (decision.reload) {
           log(`Applying staged config reload (reason: ${decision.reason}).`);
-          await stopEasyTierBeforeCoreReload('staged core reload');
           coreProc = stopChild(coreProc);
           coreRetryAt = 0;
           pendingCoreRefresh = false;
@@ -522,7 +719,7 @@ export async function runSupervisor(root: string): Promise<void> {
             ? 'blocked'
             : 'recovering';
 
-      writeJsonAtomic(statusPath, {
+      writeStatus({
         Phase: phase,
         ServiceVersion: 4,
         SupervisorPid: process.pid,
@@ -530,6 +727,7 @@ export async function runSupervisor(root: string): Promise<void> {
         CorePid: coreProc?.pid ?? null,
         GatewayPid: gatewayProc?.pid ?? null,
         LanPid: lanProc?.pid ?? null,
+        LanRelayPid: lanRelayProc?.pid ?? null,
         LanError: lastLanError,
         PublicPort: settings.PublicPort,
         UpdatedAt: new Date().toISOString(),
@@ -541,7 +739,9 @@ export async function runSupervisor(root: string): Promise<void> {
     failed = true;
     log(`Supervisor fatal error: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
+    clearInterval(heartbeatTimer);
     lanProc = stopChild(lanProc);
+    lanRelayProc = stopChild(lanRelayProc);
     gatewayProc = stopChild(gatewayProc);
     coreProc = stopChild(coreProc);
     updateGatewayState();

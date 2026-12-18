@@ -182,6 +182,19 @@ describe('gateway-server', () => {
       c.once('end', () => resolve(Buffer.concat(chunks).toString('latin1')));
     });
     expect(tooLarge).toContain('413 Payload Too Large');
+
+    const tooLargeComplete = await new Promise<string>((resolve, reject) => {
+      const c = net.connect(gw.port, '127.0.0.1');
+      const chunks: Buffer[] = [];
+      c.once('error', reject);
+      c.once('connect', () => {
+        c.write(`GET /__health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ${'A'.repeat(70_000)}\r\n\r\n`);
+      });
+      c.on('data', (d) => chunks.push(d));
+      c.once('end', () => resolve(Buffer.concat(chunks).toString('latin1')));
+      c.once('close', () => resolve(Buffer.concat(chunks).toString('latin1')));
+    });
+    expect(tooLargeComplete).toContain('413 Payload Too Large');
   });
 
   it('returns 502 Bad Gateway when mixed upstream port is closed', async () => {

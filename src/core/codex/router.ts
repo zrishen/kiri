@@ -81,7 +81,12 @@ function safeEqual(left: string, right: string): boolean {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-function replyJson(res: http.ServerResponse, status: number, message: string): void {
+function replyJson(
+  res: http.ServerResponse,
+  status: number,
+  message: string,
+  closeConnection = false,
+): void {
   if (res.headersSent) {
     res.destroy();
     return;
@@ -90,23 +95,39 @@ function replyJson(res: http.ServerResponse, status: number, message: string): v
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(payload),
+    ...(closeConnection ? { connection: 'close' } : {}),
   });
   res.end(payload);
 }
 
-function decodeBody(body: Buffer, encoding: string): Buffer {
+export function decodeBody(body: Buffer, encoding: string, maxOutputLength = MAX_BODY_BYTES): Buffer {
   const normalized = encoding.trim().toLowerCase();
   if (!normalized || normalized === 'identity') return body;
-  if (normalized === 'gzip' || normalized === 'x-gzip') return zlib.gunzipSync(body);
-  if (normalized === 'deflate') return zlib.inflateSync(body);
-  if (normalized === 'br') return zlib.brotliDecompressSync(body);
+  const options = { maxOutputLength };
+  if (normalized === 'gzip' || normalized === 'x-gzip') return zlib.gunzipSync(body, options);
+  if (normalized === 'deflate') return zlib.inflateSync(body, options);
+  if (normalized === 'br') return zlib.brotliDecompressSync(body, options);
   if (normalized === 'zstd') {
-    const decompress = (zlib as unknown as { zstdDecompressSync?: (input: Buffer) => Buffer })
-      .zstdDecompressSync;
+    const decompress = (
+      zlib as unknown as {
+        zstdDecompressSync?: (input: Buffer, opts?: { maxOutputLength?: number }) => Buffer;
+      }
+    ).zstdDecompressSync;
     if (!decompress) throw new Error('zstd not supported');
-    return decompress(body);
+    return decompress(body, options);
   }
   throw new Error(`unsupported content encoding: ${normalized}`);
+}
+
+function isBodyTooLargeError(err: unknown): boolean {
+  if (!err) return false;
+  const message = err instanceof Error ? err.message : String(err);
+  const code = (err as NodeJS.ErrnoException).code;
+  return (
+    message === 'body too large' ||
+    code === 'ERR_BUFFER_TOO_LARGE' ||
+    /larger than|exceeds? the maximum|too large/i.test(message)
+  );
 }
 
 function readRequestBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
@@ -114,16 +135,18 @@ function readRequestBody(req: http.IncomingMessage, maxBytes: number): Promise<B
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
-    const fail = (err: Error) => {
+    const fail = (err: Error, destroyRequest = true) => {
       if (settled) return;
       settled = true;
-      req.destroy();
+      if (destroyRequest) req.destroy();
       reject(err);
     };
     req.on('data', (chunk: Buffer) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        fail(new Error('body too large'));
+        // Keep the socket alive long enough to send a real 413 response.
+        fail(new Error('body too large'), false);
         return;
       }
       chunks.push(chunk);
@@ -168,8 +191,20 @@ function buildUpstreamHeaders(
     const lower = key.toLowerCase();
     if (REQUEST_HOP_HEADERS.has(lower)) continue;
     if (route === 'qianji') {
-      if (lower === 'authorization' || lower === 'content-encoding') continue;
-      if (OFFICIAL_ONLY_HEADERS.has(lower)) continue;
+      if (
+        lower === 'authorization' ||
+        lower === 'content-encoding' ||
+        lower === 'cookie' ||
+        lower === 'origin' ||
+        lower === 'referer' ||
+        lower.startsWith('chatgpt-') ||
+        lower.startsWith('x-openai-') ||
+        lower.startsWith('proxy-') ||
+        lower.startsWith('x-forwarded-') ||
+        OFFICIAL_ONLY_HEADERS.has(lower)
+      ) {
+        continue;
+      }
     }
     headers[key] = value;
   }
@@ -235,6 +270,13 @@ async function handleCodexRequest(
   let forwardBody: Buffer;
 
   const isInference = req.method === 'POST' && pathname === `${CODEX_PREFIX}/responses`;
+  const declaredLength = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+    req.resume();
+    replyJson(res, 413, 'request body too large', true);
+    res.once('finish', () => req.destroy());
+    return;
+  }
   try {
     const body = await readRequestBody(req, MAX_BODY_BYTES);
     if (isInference) {
@@ -254,9 +296,10 @@ async function handleCodexRequest(
       forwardBody = body;
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    if (message === 'body too large') {
-      replyJson(res, 413, 'request body too large');
+    if (isBodyTooLargeError(err)) {
+      req.resume();
+      replyJson(res, 413, 'request body too large', true);
+      res.once('finish', () => req.destroy());
     } else {
       replyJson(res, 400, 'invalid request body');
     }

@@ -9,8 +9,10 @@ import {
   decodeSubscriptionPayload,
   extractContentDispositionName,
   importSubscriptionUrl,
+  isSupportedSubscriptionUrl,
   parseSubscriptionNodes,
   parseSubscriptionUserinfo,
+  parseTrojanUri,
   updateSubscription,
 } from '../src/core/subscription';
 import { writeJsonAtomic } from '../src/core/atomic-fs';
@@ -23,6 +25,18 @@ describe('subscription parser and updater', () => {
     'trojan://pass-mult@jp2.example.net:443#🇯🇵 日本 2倍消耗',
     'trojan://pass-info@info.example.net:443#剩余流量：100GB',
   ].join('\n');
+
+  it('validates subscription URL protocols and tolerates malformed percent escapes in nodes', () => {
+    expect(isSupportedSubscriptionUrl('https://sub.example/feed')).toBe(true);
+    expect(isSupportedSubscriptionUrl('http://127.0.0.1:8080/sub')).toBe(true);
+    expect(isSupportedSubscriptionUrl('file:///C:/secret.txt')).toBe(false);
+    expect(isSupportedSubscriptionUrl('ftp://sub.example/feed')).toBe(false);
+    expect(isSupportedSubscriptionUrl('not a url')).toBe(false);
+
+    const parsed = parseTrojanUri('trojan://pa%ss@node.example:443?sni=node.example#bad%zz', 0);
+    expect(parsed.outbound.password).toBe('pa%ss');
+    expect(parsed.name).toBe('bad%zz');
+  });
 
   it('decodes plain and base64 subscription payloads', () => {
     expect(decodeSubscriptionPayload(Buffer.from(sampleLines, 'utf-8'))).toContain('trojan://');

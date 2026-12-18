@@ -44,6 +44,12 @@ describe('route-policy and core-refresh', () => {
     const disc = assessRoute({ ok: false, complete: false });
     expect(disc.health).toBe('disconnected');
     expect(disc.score).toBe(0);
+
+    // A failed download/probe reports chatgpt_ok=false as a side effect; it must
+    // still be classified as disconnected rather than blocked.
+    const discWithFailedChatgpt = assessRoute({ ok: false, complete: false, chatgpt_ok: false });
+    expect(discWithFailedChatgpt.health).toBe('disconnected');
+    expect(discWithFailedChatgpt.reasons).toEqual(['disconnected']);
   });
 
   it('enforces switch hysteresis and 2-round pending switch decisions', () => {

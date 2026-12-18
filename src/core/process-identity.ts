@@ -54,3 +54,39 @@ export function isKiriSupervisorCommandLine(commandLine: string | null | undefin
   if (/(?:^|[\s"'])--supervisor(?=$|[\s"'])/i.test(cmd)) return true;
   return false;
 }
+
+export type KiriChildRole = 'sing-box' | 'gateway' | 'easytier';
+
+function normalizeCommandPath(value: string): string {
+  return value.replace(/\//g, '\\').toLowerCase();
+}
+
+function commandLineContainsPath(commandLine: string, targetPath: string): boolean {
+  const cmd = normalizeCommandPath(commandLine);
+  const pathValue = normalizeCommandPath(targetPath).replace(/\\+$/, '');
+  if (!pathValue) return false;
+  const escaped = pathValue.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`(?:^|[\\s"'])${escaped}(?=$|[\\s"'\\\\])`);
+  return pattern.test(cmd);
+}
+
+export function isCommandLineForKiriRole(
+  commandLine: string | null | undefined,
+  role: KiriChildRole,
+  root: string,
+): boolean {
+  const cmd = String(commandLine || '');
+  if (!cmd || !root) return false;
+  if (!commandLineContainsPath(cmd, root)) return false;
+  const lower = cmd.toLowerCase();
+  if (role === 'sing-box') {
+    return /(?:^|[\\\s/"'])sing-box(?:\.exe)?(?=$|[\s"'])/i.test(cmd);
+  }
+  if (role === 'gateway') {
+    return lower.includes('gateway-worker.js');
+  }
+  if (role === 'easytier') {
+    return lower.includes('easytier-core') || lower.includes('easytier.toml');
+  }
+  return false;
+}

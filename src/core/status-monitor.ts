@@ -107,16 +107,27 @@ export class StatusMonitor {
 
     const finalNodeTag = activeNodeTag || (typeof selection.tag === 'string' ? selection.tag : null);
     const nodeName =
-      (finalNodeTag && outbounds?.names?.[finalNodeTag]) ||
+      (finalNodeTag && (outbounds?.names?.[finalNodeTag] || runtime?.names?.[finalNodeTag])) ||
       (typeof selection.name === 'string' ? selection.name : null);
 
     let selMode: 'auto' | 'manual' =
-      nodeSelection.mode === 'manual' || this.settings.SakuraNodeSelectionMode === 'manual' ? 'manual' : 'auto';
+      this.settings.SakuraNodeSelectionMode === 'manual' ? 'manual' : 'auto';
+    if (nodeSelection.mode === 'manual' || nodeSelection.mode === 'auto') {
+      selMode = nodeSelection.mode;
+    }
     const selScope: 'regions' | 'all' =
-      nodeSelection.scope === 'all' || this.settings.SakuraAutoScope === 'all' ? 'all' : 'regions';
-    const manualNode = String(nodeSelection.node ?? this.settings.SakuraManualNode ?? '').trim();
+      nodeSelection.scope === 'all' || nodeSelection.scope === 'regions'
+        ? nodeSelection.scope
+        : this.settings.SakuraAutoScope === 'all'
+          ? 'all'
+          : 'regions';
+    let manualNode = String(
+      (typeof nodeSelection.node === 'string' && nodeSelection.node.trim()) ||
+        (nodeSelection.mode === 'auto' ? '' : this.settings.SakuraManualNode || ''),
+    ).trim();
     if (selMode === 'manual' && !manualNode) {
       selMode = 'auto';
+      manualNode = '';
     }
 
     const payload = {

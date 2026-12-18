@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Tray } from 'electron';
 import { execFile } from 'node:child_process';
+import { performance } from 'node:perf_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import { appendRotatingLog } from '../core/atomic-fs';
@@ -37,6 +38,7 @@ import { createSerialQueue } from '../core/serial-queue';
 import { resolveDataRoot, saveRememberedRoot } from '../core/settings';
 import { runSupervisor } from '../core/supervisor';
 import { ActionResponse, DefaultRoute, ProxyMode, VirtualLanSettings } from '../shared/types';
+import { isAllowedRendererUrl, validateRendererIpcArgs } from './ipc-guard';
 import { AppUpdaterController, createAppUpdater } from './updater';
 
 interface CliOptions {
@@ -163,7 +165,19 @@ if (cli.helper) {
   let quitReady = false;
   let skipStopOnQuit = false;
   let launchStarting = false;
+  let installPrepared = false;
   const runSerialized = createSerialQueue();
+  const runActionSerialized = (fn: () => Promise<ActionResponse>): Promise<ActionResponse> => {
+    if (installPrepared) {
+      return Promise.resolve({ ok: false, message: '正在安装更新，请稍候。' });
+    }
+    return runSerialized(fn);
+  };
+  const rendererIndexPath = path.join(__dirname, '..', 'renderer', 'index.html');
+  const rendererUrlPolicy = {
+    devServerUrl: process.env.KIRI_DEV_URL,
+    indexFilePath: rendererIndexPath,
+  };
 
   const readStatusFile = (): { phase: string; updatedAt: string } => {
     try {
@@ -321,12 +335,25 @@ if (cli.helper) {
       );
       revealOnStartup('load-failed');
     });
+    mainWindow.webContents.on('will-navigate', (event, url) => {
+      if (!isAllowedRendererUrl(url, rendererUrlPolicy)) {
+        event.preventDefault();
+        appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Blocked unexpected renderer navigation');
+      }
+    });
+    mainWindow.webContents.setWindowOpenHandler(() => {
+      appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Blocked renderer window.open request');
+      return { action: 'deny' };
+    });
+    mainWindow.webContents.on('will-attach-webview', (event) => {
+      event.preventDefault();
+    });
 
-    const devServerUrl = process.env.KIRI_DEV_URL;
+    const devServerUrl = rendererUrlPolicy.devServerUrl;
     if (devServerUrl) {
       void mainWindow.loadURL(devServerUrl);
     } else {
-      void mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+      void mainWindow.loadFile(rendererIndexPath);
     }
     if (!showOnStartup) {
       appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Window created (hidden to tray)');
@@ -366,40 +393,64 @@ if (cli.helper) {
   };
 
   const registerIpcHandlers = () => {
-    ipcMain.handle('kiri:get-dashboard', (_e, forceFull: boolean) =>
+    const checkSender = (
+      event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent,
+      channel: string,
+      args: unknown[],
+    ) => {
+      const senderUrl = event.senderFrame?.url || event.sender.getURL();
+      if (!isAllowedRendererUrl(senderUrl, rendererUrlPolicy)) {
+        throw new Error('拒绝来自未知页面的操作。');
+      }
+      const argError = validateRendererIpcArgs(channel, args);
+      if (argError) {
+        throw new Error(argError);
+      }
+    };
+    const handleIpc = (
+      channel: string,
+      handler: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown,
+    ) => {
+      ipcMain.handle(channel, (event, ...args: unknown[]) => {
+        checkSender(event, channel, args);
+        return handler(event, ...(args as any[]));
+      });
+    };
+
+    handleIpc('kiri:get-dashboard', (_e, forceFull: boolean) =>
       collectDashboardSnapshot(dataRoot, Boolean(forceFull), { launchStarting }),
     );
-    ipcMain.handle('kiri:start-service', () => runSerialized(() => startKiriService(dataRoot)));
-    ipcMain.handle('kiri:stop-service', () => runSerialized(() => stopKiriService(dataRoot)));
-    ipcMain.handle('kiri:restart-service', () => runSerialized(() => restartKiriService(dataRoot)));
-    ipcMain.handle('kiri:restart-gateway', () => runSerialized(() => restartGatewayWorkerOnly(dataRoot)));
-    ipcMain.handle('kiri:set-proxy-mode', (_e, mode: ProxyMode) =>
-      runSerialized(() => setKiriProxyMode(dataRoot, mode)),
+    handleIpc('kiri:start-service', () => runActionSerialized(() => startKiriService(dataRoot)));
+    handleIpc('kiri:stop-service', () => runActionSerialized(() => stopKiriService(dataRoot)));
+    handleIpc('kiri:restart-service', () => runActionSerialized(() => restartKiriService(dataRoot)));
+    handleIpc('kiri:restart-gateway', () => runActionSerialized(() => restartGatewayWorkerOnly(dataRoot)));
+    handleIpc('kiri:set-proxy-mode', (_e, mode: ProxyMode) =>
+      runActionSerialized(() => setKiriProxyMode(dataRoot, mode)),
     );
-    ipcMain.handle('kiri:set-tun-enabled', (_e, enabled: boolean) =>
-      runSerialized(() => setKiriTunEnabled(dataRoot, Boolean(enabled))),
+    handleIpc('kiri:set-tun-enabled', (_e, enabled: boolean) =>
+      runActionSerialized(() => setKiriTunEnabled(dataRoot, enabled)),
     );
-    ipcMain.handle('kiri:set-system-proxy', (_e, enabled: boolean) =>
-      runSerialized(() => setKiriSystemProxy(dataRoot, Boolean(enabled))),
+    handleIpc('kiri:set-system-proxy', (_e, enabled: boolean) =>
+      runActionSerialized(() => setKiriSystemProxy(dataRoot, enabled)),
     );
-    ipcMain.handle('kiri:enable-autostart', () => runSerialized(() => enableKiriAutostart(dataRoot)));
-    ipcMain.handle('kiri:disable-autostart', () => runSerialized(() => disableKiriAutostart(dataRoot)));
-    ipcMain.handle('kiri:import-subscription', (_e, url: string) =>
-      runSerialized(() => importKiriSubscription(dataRoot, url)),
+    handleIpc('kiri:enable-autostart', () => runActionSerialized(() => enableKiriAutostart(dataRoot)));
+    handleIpc('kiri:disable-autostart', () => runActionSerialized(() => disableKiriAutostart(dataRoot)));
+    handleIpc('kiri:import-subscription', (_e, url: string) =>
+      runActionSerialized(() => importKiriSubscription(dataRoot, url)),
     );
-    ipcMain.handle('kiri:refresh-subscription', () =>
-      runSerialized(() => refreshKiriSubscription(dataRoot)),
+    handleIpc('kiri:refresh-subscription', () =>
+      runActionSerialized(() => refreshKiriSubscription(dataRoot)),
     );
-    ipcMain.handle('kiri:select-node', (_e, tag: string) =>
-      runSerialized(() => selectKiriManualNode(dataRoot, tag)),
+    handleIpc('kiri:select-node', (_e, tag: string) =>
+      runActionSerialized(() => selectKiriManualNode(dataRoot, tag)),
     );
-    ipcMain.handle('kiri:apply-auto-selection', (_e, scope: 'regions' | 'all', scanNow: boolean) =>
-      runSerialized(() => applyKiriAutoSelection(dataRoot, scope, Boolean(scanNow))),
+    handleIpc('kiri:apply-auto-selection', (_e, scope: 'regions' | 'all', scanNow: boolean) =>
+      runActionSerialized(() => applyKiriAutoSelection(dataRoot, scope, scanNow)),
     );
-    ipcMain.handle('kiri:probe-node-delay', (_e, tag: string) => probeSingleNodeDelay(dataRoot, tag));
-    ipcMain.handle('kiri:probe-node-delays', (_e, tags: string[]) => probeNodeDelays(dataRoot, tags));
-    ipcMain.handle('kiri:get-node-delays', () => loadNodeDelays(dataRoot));
-    ipcMain.handle(
+    handleIpc('kiri:probe-node-delay', (_e, tag: string) => probeSingleNodeDelay(dataRoot, tag));
+    handleIpc('kiri:probe-node-delays', (_e, tags: string[]) => probeNodeDelays(dataRoot, tags));
+    handleIpc('kiri:get-node-delays', () => loadNodeDelays(dataRoot));
+    handleIpc(
       'kiri:save-rules',
       (
         _e,
@@ -410,7 +461,7 @@ if (cli.helper) {
         defaultRoute?: DefaultRoute,
         sakuraViaDomestic?: boolean,
       ) =>
-        runSerialized(async () =>
+        runActionSerialized(async () =>
           saveKiriRules(
             dataRoot,
             directDomains,
@@ -422,7 +473,7 @@ if (cli.helper) {
           ),
         ),
     );
-    ipcMain.handle(
+    handleIpc(
       'kiri:save-and-apply-rules',
       (
         _e,
@@ -433,7 +484,7 @@ if (cli.helper) {
         defaultRoute?: DefaultRoute,
         sakuraViaDomestic?: boolean,
       ) =>
-        runSerialized(() =>
+        runActionSerialized(() =>
           saveAndApplyKiriRules(
             dataRoot,
             directDomains,
@@ -445,28 +496,33 @@ if (cli.helper) {
           ),
         ),
     );
-    ipcMain.handle('kiri:test-domestic-upstream', (_e, outbound: Record<string, unknown>) =>
+    handleIpc('kiri:test-domestic-upstream', (_e, outbound: Record<string, unknown>) =>
       testDomesticUpstreamConnectivity(dataRoot, outbound),
     );
-    ipcMain.handle('kiri:save-and-apply-lan', (_e, lan: VirtualLanSettings) =>
-      runSerialized(() => saveAndApplyVirtualLan(dataRoot, lan)),
+    handleIpc('kiri:save-and-apply-lan', (_e, lan: VirtualLanSettings) =>
+      runActionSerialized(() => saveAndApplyVirtualLan(dataRoot, lan)),
     );
-    ipcMain.handle('kiri:install-helper', () => runSerialized(() => installKiriHelperService(dataRoot)));
-    ipcMain.handle('kiri:uninstall-helper', () => runSerialized(() => uninstallKiriHelperService(dataRoot)));
-    ipcMain.handle('kiri:restart-elevated', () => launchElevatedSelf());
-    ipcMain.handle('kiri:get-app-info', () => ({
+    handleIpc('kiri:install-helper', () => runActionSerialized(() => installKiriHelperService(dataRoot)));
+    handleIpc('kiri:uninstall-helper', () => runActionSerialized(() => uninstallKiriHelperService(dataRoot)));
+    handleIpc('kiri:restart-elevated', () => runActionSerialized(() => launchElevatedSelf()));
+    handleIpc('kiri:get-app-info', () => ({
       version: app.getVersion(),
       license: 'GPL-3.0-or-later',
     }));
-    ipcMain.handle('kiri:get-update-state', () => appUpdater?.getState());
-    ipcMain.handle('kiri:check-updates', () => appUpdater?.checkForUpdates(false));
-    ipcMain.handle('kiri:start-update', () =>
+    handleIpc('kiri:get-update-state', () => appUpdater?.getState());
+    handleIpc('kiri:check-updates', () => appUpdater?.checkForUpdates(false));
+    handleIpc('kiri:start-update', () =>
       appUpdater ? appUpdater.startUpdateAndInstall() : { ok: false, message: '更新器尚未就绪。' },
     );
-    ipcMain.handle('kiri:open-release-page', () =>
+    handleIpc('kiri:open-release-page', () =>
       appUpdater ? appUpdater.openReleasePage() : { ok: false, message: '更新器尚未就绪。' },
     );
-    ipcMain.on('kiri:hide-window', () => {
+    ipcMain.on('kiri:hide-window', (event) => {
+      try {
+        checkSender(event, 'kiri:hide-window', []);
+      } catch {
+        return;
+      }
       mainWindow?.hide();
       mainWindow?.setSkipTaskbar(true);
       appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Window hidden to tray');
@@ -498,6 +554,7 @@ if (cli.helper) {
         }
       },
       prepareForInstall: async () => {
+        installPrepared = true;
         quitRequested = true;
         skipStopOnQuit = true;
         const stopRes = await settleSoon(
@@ -533,17 +590,45 @@ if (cli.helper) {
         }
         quitReady = true;
       },
+      rollbackAfterInstallFailure: async () => {
+        if (!installPrepared) return;
+        installPrepared = false;
+        quitRequested = false;
+        quitReady = false;
+        skipStopOnQuit = false;
+        createTray();
+        const res = await settleSoon(
+          runSerialized(() => ensureKiriServiceRunning(dataRoot)),
+          30_000,
+          { ok: false, message: '等待服务恢复超时' },
+        );
+        appendRotatingLog(
+          path.join(dataRoot, 'logs', 'gui.log'),
+          res.ok
+            ? 'Action: startService (after update install failure)'
+            : `Action: startService (after update install failure) failed: ${res.message}`,
+        );
+      },
     });
 
+    let lastSilentUpdateCheckAt = performance.now();
+    const requestSilentUpdateCheck = (reason: string, minIntervalMs = 5 * 60_000) => {
+      if (cli.noUpdateCheck) return;
+      const now = performance.now();
+      if (now - lastSilentUpdateCheckAt < minIntervalMs) return;
+      lastSilentUpdateCheckAt = now;
+      appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), `Updater: ${reason} check requested`);
+      void appUpdater?.checkForUpdates(true);
+    };
     registerIpcHandlers();
     createMainWindow();
     createTray();
+    mainWindow?.on('focus', () => requestSilentUpdateCheck('focus'));
     if (!cli.noUpdateCheck) {
-      const startupUpdateTimer = setTimeout(() => {
-        appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Updater: startup check requested');
-        void appUpdater?.checkForUpdates(true);
-      }, 15_000);
+      const startupUpdateTimer = setTimeout(() => requestSilentUpdateCheck('startup', 0), 15_000);
       startupUpdateTimer.unref?.();
+      const periodicUpdateTimer = setInterval(() => requestSilentUpdateCheck('periodic'), 30 * 60_000);
+      periodicUpdateTimer.unref?.();
     }
     launchStarting = true;
     const statusBeforeLaunch = readStatusFile();

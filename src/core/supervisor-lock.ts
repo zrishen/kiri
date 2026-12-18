@@ -31,7 +31,7 @@ export interface SupervisorLockCheckDeps {
 }
 
 export const DEFAULT_BOOT_TOLERANCE_MS = 30_000;
-export const DEFAULT_HEARTBEAT_WINDOW_MS = 15_000;
+export const DEFAULT_HEARTBEAT_WINDOW_MS = 60_000;
 
 export function defaultBootTimeMs(now = Date.now()): number {
   return now - os.uptime() * 1000;

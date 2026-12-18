@@ -16,6 +16,7 @@ import {
   detectAutoUpdateSupport,
   formatUpdateError,
   normalizeReleaseNotes,
+  resolveUpdateInstallAction,
 } from '../src/core/updater-utils';
 import { formatUpdateSettingsSummary } from '../src/shared/update-view';
 
@@ -113,6 +114,50 @@ describe('updater-utils', () => {
     });
     expect(portable.canAutoUpdate).toBe(false);
     expect(portable.message).toContain('便携版');
+  });
+
+  it('rechecks latest version before downloading or installing a cached update', () => {
+    expect(
+      resolveUpdateInstallAction(
+        { phase: 'available', availableVersion: '1.0.9' },
+        { phase: 'available', availableVersion: '1.0.10', message: '发现新版本 v1.0.10' },
+      ),
+    ).toEqual({ action: 'download', version: '1.0.10', message: '开始下载更新' });
+
+    expect(
+      resolveUpdateInstallAction(
+        { phase: 'downloaded', availableVersion: '1.0.9' },
+        { phase: 'available', availableVersion: '1.0.10', message: '发现新版本 v1.0.10' },
+      ),
+    ).toEqual({ action: 'download', version: '1.0.10', message: '开始下载更新' });
+
+    expect(
+      resolveUpdateInstallAction(
+        { phase: 'downloaded', availableVersion: '1.0.10' },
+        { phase: 'available', availableVersion: '1.0.10', message: '发现新版本 v1.0.10' },
+      ),
+    ).toEqual({ action: 'install-downloaded', version: '1.0.10', message: '正在安装' });
+
+    expect(
+      resolveUpdateInstallAction(
+        { phase: 'downloaded', availableVersion: '1.0.10' },
+        { phase: 'error', availableVersion: null, message: '网络或代理异常，请重试' },
+      ),
+    ).toEqual({ action: 'install-downloaded', version: '1.0.10', message: '正在安装' });
+
+    expect(
+      resolveUpdateInstallAction(
+        { phase: 'available', availableVersion: '1.0.9' },
+        { phase: 'not-available', availableVersion: null, message: '当前已是最新版本' },
+      ).action,
+    ).toBe('not-available');
+
+    expect(
+      resolveUpdateInstallAction(
+        { phase: 'available', availableVersion: '1.0.9' },
+        { phase: 'error', availableVersion: null, message: '网络或代理异常，请重试' },
+      ),
+    ).toEqual({ action: 'error', version: null, message: '网络或代理异常，请重试' });
   });
 
   it('keeps update settings copy free of repeated version and progress text', () => {
@@ -214,6 +259,45 @@ describe('helper shutdown for update', () => {
       expect(shutdownInfo).toEqual({ restartAfterUpdate: true, watchPid: 12345 });
       expect(fs.existsSync(getHelperStatePath(root))).toBe(false);
       expect((await pingHelper(root, 300)).running).toBe(false);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('keeps the helper alive and reports failure when stopping the service fails', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-update-helper-fail-'));
+    tempDirs.push(root);
+    const stopMock = vi.fn(async () => ({ ok: false, message: 'stop timed out' }));
+    let shutdownInfo: HelperShutdownInfo | null = null;
+    const handle = await startHelperServer({
+      root,
+      allowUnprivileged: true,
+      onShutdownComplete: (info) => {
+        shutdownInfo = info;
+      },
+      handlers: {
+        start: async () => ({ ok: true, message: 'ok' }),
+        stop: stopMock,
+        restart: async () => ({ ok: true, message: 'ok' }),
+        enableAutostart: async () => ({ ok: true, message: 'ok' }),
+        disableAutostart: async () => ({ ok: true, message: 'ok' }),
+        saveAndApplyRules: async () => ({ ok: true, message: 'ok' }),
+        setTunEnabled: async () => ({ ok: true, message: 'ok' }),
+        uninstall: async () => ({ ok: true, message: 'ok' }),
+      },
+    });
+    try {
+      const res = await callHelperAction(
+        root,
+        '/action/shutdown',
+        { restartAfterUpdate: true, watchPid: 9999 },
+        5_000,
+      );
+      expect(res.ok).toBe(false);
+      expect(res.message).toContain('stop timed out');
+      expect((await pingHelper(root, 300)).running).toBe(true);
+      expect(shutdownInfo).toBeNull();
+      expect(fs.existsSync(getHelperStatePath(root))).toBe(true);
     } finally {
       await handle.close();
     }

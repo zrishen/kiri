@@ -3,7 +3,7 @@ import https from 'node:https';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { URL } from 'node:url';
-import { formatLocalIsoTimestamp, readJsonSafe, writeJsonAtomic } from './atomic-fs';
+import { formatLocalIsoTimestamp, protectSecretFile, readJsonSafe, writeJsonAtomic } from './atomic-fs';
 import { loadSettings, updateLocalSettings } from './settings';
 import {
   RuntimeSubscriptionSyncResult,
@@ -205,6 +205,23 @@ export function regionGroupTag(region: string): string {
   return `sakura-region-${code}`;
 }
 
+function decodeUriComponentSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+export function isSupportedSubscriptionUrl(raw: string | null | undefined): boolean {
+  try {
+    const parsed = new URL(String(raw ?? '').trim());
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function parseTrojanUri(line: string, index: number): { outbound: TrojanOutbound; name: string } {
   let parsed: URL;
   try {
@@ -224,7 +241,7 @@ export function parseTrojanUri(line: string, index: number): { outbound: TrojanO
   if (port < 1 || port > 65535) {
     throw new Error(`node ${index} has an invalid port`);
   }
-  const password = decodeURIComponent(parsed.username || '');
+  const password = decodeUriComponentSafe(parsed.username || '');
   if (!password) {
     throw new Error(`node ${index} has no password`);
   }
@@ -232,7 +249,7 @@ export function parseTrojanUri(line: string, index: number): { outbound: TrojanO
   const allowInsecure = (parsed.searchParams.get('allowInsecure') || '0').toLowerCase();
   const insecure = allowInsecure === '1' || allowInsecure === 'true';
   const rawHash = parsed.hash.startsWith('#') ? parsed.hash.slice(1) : parsed.hash;
-  const name = decodeURIComponent(rawHash).trim() || `${host}:${port}`;
+  const name = decodeUriComponentSafe(rawHash).trim() || `${host}:${port}`;
 
   return {
     outbound: {
@@ -399,6 +416,10 @@ function httpGetRaw(
       reject(err);
       return;
     }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      reject(new Error('unsupported subscription URL protocol'));
+      return;
+    }
     const client = parsed.protocol === 'https:' ? https : http;
     const req = client.request(
       parsed,
@@ -415,7 +436,22 @@ function httpGetRaw(
         const status = res.statusCode ?? 0;
         if ([301, 302, 303, 307, 308].includes(status) && res.headers.location && redirectsLeft > 0) {
           res.resume();
-          const nextUrl = new URL(res.headers.location, parsed).toString();
+          let nextUrl: string;
+          try {
+            const next = new URL(res.headers.location, parsed);
+            if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+              reject(new Error('unsupported subscription redirect protocol'));
+              return;
+            }
+            if (parsed.protocol === 'https:' && next.protocol !== 'https:') {
+              reject(new Error('refusing to downgrade HTTPS subscription redirect'));
+              return;
+            }
+            nextUrl = next.toString();
+          } catch (err) {
+            reject(err);
+            return;
+          }
           httpGetRaw(nextUrl, method, userAgent, timeoutMs, discardBody, redirectsLeft - 1)
             .then(resolve)
             .catch(reject);
@@ -495,7 +531,7 @@ async function fetchSubscriptionRemote(url: string, timeoutMs: number): Promise<
             );
             userinfo = userinfo || fbUser;
             name = name || fbName;
-            if (userinfo || name) break;
+            if (userinfo && name) break;
           } catch {
             // Ignore optional metadata fallback failure
           }
@@ -554,7 +590,7 @@ export async function updateSubscription(
     writeJsonAtomic(statusPath, { updated_at: formatLocalIsoTimestamp(), ok: false, error });
     return { ok: false, count: 0, error };
   }
-  if (!/^https?:\/\//i.test(url)) {
+  if (!isSupportedSubscriptionUrl(url)) {
     const error = 'subscription URL is invalid';
     writeJsonAtomic(statusPath, { updated_at: formatLocalIsoTimestamp(), ok: false, error });
     return { ok: false, count: 0, error };
@@ -606,6 +642,7 @@ export async function updateSubscription(
     }
 
     writeJsonAtomic(outboundsPath, payload);
+    protectSecretFile(outboundsPath);
     writeJsonAtomic(statusPath, {
       updated_at: updatedAt,
       ok: true,
@@ -650,7 +687,7 @@ export async function updateSubscription(
 
 export async function importSubscriptionUrl(root: string, rawUrl: string): Promise<{ count: number; updatedAt: string }> {
   const url = String(rawUrl || '').trim();
-  if (!/^https?:\/\//i.test(url)) {
+  if (!isSupportedSubscriptionUrl(url)) {
     throw new Error('请输入以 http:// 或 https:// 开头的有效订阅地址。');
   }
   updateLocalSettings(root, { SubscriptionUrl: url });

@@ -263,6 +263,7 @@ const DEFAULT_INTERFACE_CACHE_TTL_MS = 30_000;
 
 export function detectDefaultPhysicalInterface(ownTunName = 'tun'): string {
   const ownLower = ownTunName.toLowerCase();
+  const escapedOwnTunName = String(ownTunName || 'tun').replace(/'/g, "''");
   const now = Date.now();
   const cached = defaultInterfaceCache.get(ownLower);
   if (cached && now - cached.at < DEFAULT_INTERFACE_CACHE_TTL_MS) {
@@ -282,7 +283,7 @@ export function detectDefaultPhysicalInterface(ownTunName = 'tun'): string {
     `$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric
      foreach ($r in $routes) {
        $a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue
-       if ($a -and $a.Status -eq 'Up' -and $a.Name -notin @('${ownTunName}', 'tun0', 'Meta', 'kiri-lan') -and $a.InterfaceDescription -notmatch '(?i)sing-tun|Meta Tunnel|Mihomo|Clash|TAP-Windows|ZeroTier|Wintun') {
+       if ($a -and $a.Status -eq 'Up' -and $a.Name -notin @('${escapedOwnTunName}', 'tun0', 'Meta', 'kiri-lan') -and $a.InterfaceDescription -notmatch '(?i)sing-tun|Meta Tunnel|Mihomo|Clash|TAP-Windows|ZeroTier|Wintun') {
          @{ Name = $a.Name } | ConvertTo-Json -Compress
          break
        }

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { CodexRouterHandle, startCodexRouter } from '../../src/core/codex/router';
+import { CodexRouterHandle, decodeBody, startCodexRouter } from '../../src/core/codex/router';
 
 interface CapturedRequest {
   url: string;
@@ -127,6 +127,9 @@ describe('codex-router', () => {
         'x-unified-codex-key': 'test-gateway-key',
         authorization: 'Bearer official-login-token',
         'chatgpt-account-id': 'account-secret',
+        'x-openai-client-secret': 'should-not-leak',
+        cookie: '__Secure-next-auth.session-token=secret-cookie',
+        origin: 'https://chatgpt.com',
         'content-type': 'application/json',
       },
     });
@@ -136,9 +139,45 @@ describe('codex-router', () => {
     expect(captured?.headers.authorization).toBe('Bearer qianji-test-token');
     expect(captured?.headers['x-openai-actor-authorization']).toBe('qianji');
     expect(captured?.headers['chatgpt-account-id']).toBeUndefined();
+    expect(captured?.headers['x-openai-client-secret']).toBeUndefined();
+    expect(captured?.headers.cookie).toBeUndefined();
+    expect(captured?.headers.origin).toBeUndefined();
     const forwarded = JSON.parse(captured?.body.toString('utf-8') ?? '{}');
     expect(forwarded.model).toBe('ds/deepseek-v4.1-flash');
     expect(forwarded.input).toEqual([{ type: 'message', role: 'user', content: 'hello' }]);
+  });
+
+  it('caps decompressed request bodies to prevent compression bombs', () => {
+    const compressed = zlib.gzipSync(Buffer.alloc(4096, 0x61));
+    expect(() => decodeBody(compressed, 'gzip', 128)).toThrow();
+    expect(decodeBody(compressed, 'gzip', 8192).length).toBe(4096);
+  });
+
+  it('rejects oversized declared request bodies with 413', async () => {
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: router.port,
+          method: 'POST',
+          path: '/codex/responses',
+          headers: {
+            'x-unified-codex-key': 'test-gateway-key',
+            authorization: 'Bearer official-login-token',
+            'content-type': 'application/json',
+            'content-length': String(128 * 1024 * 1024 + 1),
+          },
+          agent: false,
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode ?? 0));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    expect(status).toBe(413);
   });
 
   it('decodes compressed request bodies before routing', async () => {
