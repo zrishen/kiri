@@ -90,6 +90,21 @@ describe('界面色彩对比度（WCAG AA）', () => {
   });
 });
 
+describe('顶部提示条交互', () => {
+  const ruleBody = (selector: string): string => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = new RegExp(`^${escaped}\\s*\\{([^}]*)\\}`, 'm').exec(css);
+    if (!match) throw new Error(`styles.css 缺少 ${selector}`);
+    return match[0];
+  };
+
+  it('提示条与操作按钮不落在窗口拖拽区域内', () => {
+    for (const selector of ['.inline-notice', '.notice-actions', '.link-btn']) {
+      expect(ruleBody(selector)).toContain('-webkit-app-region: no-drag');
+    }
+  });
+});
+
 describe('辅助文字字号', () => {
   it('styles.css 中不存在小于 12px 的字号', () => {
     const sizes = [...css.matchAll(/font-size:\s*([\d.]+)px/g)].map((match) => Number(match[1]));

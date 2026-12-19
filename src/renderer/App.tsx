@@ -1252,6 +1252,8 @@ export function App() {
   };
 
   const handleCheckUpdates = () => {
+    // 用户主动重试时允许再次显示同一错误提示（关闭错误后重试失败不应被吞掉）。
+    dismissedStatusRef.current = null;
     void window.kiri
       .checkForUpdates()
       .then((next) => {
@@ -1267,6 +1269,7 @@ export function App() {
   };
 
   const handleOneClickUpdate = () => {
+    dismissedStatusRef.current = null;
     void window.kiri
       .startUpdateAndInstall()
       .then((res) => {

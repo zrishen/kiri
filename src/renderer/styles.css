@@ -1625,6 +1625,8 @@ button,
   font-size: 12.5px;
   line-height: 1.45;
   user-select: text;
+  /* The notice overlaps the draggable header; opt out so its buttons stay clickable. */
+  -webkit-app-region: no-drag;
 }
 
 .inline-notice .notice-text {
@@ -1643,6 +1645,7 @@ button,
   align-items: center;
   gap: 10px;
   flex-shrink: 0;
+  -webkit-app-region: no-drag;
 }
 
 .link-btn {
@@ -1655,6 +1658,7 @@ button,
   text-decoration: underline;
   text-underline-offset: 2px;
   cursor: pointer;
+  -webkit-app-region: no-drag;
 }
 
 .link-btn:hover {
