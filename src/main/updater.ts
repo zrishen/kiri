@@ -14,6 +14,7 @@ import {
   GITHUB_RELEASES_URL,
   normalizeReleaseNotes,
   resolveUpdateInstallAction,
+  resolveUpdaterProxyMode,
 } from '../core/updater-utils';
 import { ActionResponse, AppUpdateState } from '../shared/types';
 
@@ -64,28 +65,13 @@ async function configureSessionProxy(targetSession: Electron.Session, dataRoot: 
     const settings = loadSettings(dataRoot, false);
     const sysProxy = await getWindowsSystemProxyAsync(settings.PublicPort);
     const kiriPortOpen = await probeTcpPort('127.0.0.1', settings.PublicPort, 350);
-    // 异常关机可能残留指向 Kiri 网关但网关尚未启动；不要用一个已失效的本地代理做更新检查。
-    if (sysProxy.enabled && sysProxy.ownedByKiri && !kiriPortOpen) {
-      if (hasProxyEnv()) {
-        await targetSession.setProxy({ mode: 'system' });
-      } else {
-        await targetSession.setProxy({ mode: 'direct' });
-      }
-      return;
-    }
-    // 系统代理或显式环境变量已启用时，直接跟随系统代理；
-    // 否则若 Kiri 本地网关正在运行且未开启 TUN，自动借道 Kiri 网关访问 GitHub Releases。
-    if (sysProxy.enabled || hasProxyEnv()) {
-      await targetSession.setProxy({ mode: 'system' });
-      return;
-    }
-    const tunEnabled = settings.TunEnabled !== false;
-    if (!tunEnabled && kiriPortOpen) {
-      const proxyRules = `http=127.0.0.1:${settings.PublicPort};https=127.0.0.1:${settings.PublicPort}`;
-      await targetSession.setProxy({ proxyRules, proxyBypassRules: '<local>' });
-      return;
-    }
-    await targetSession.setProxy({ mode: 'system' });
+    const mode = resolveUpdaterProxyMode({
+      systemProxyEnabled: sysProxy.enabled,
+      systemProxyOwnedByKiri: sysProxy.ownedByKiri,
+      localGatewayPortOpen: kiriPortOpen,
+      hasProxyEnv: hasProxyEnv(),
+    });
+    await targetSession.setProxy({ mode });
   } catch {
     // 代理探测失败时不阻塞更新检查
   }

@@ -7,6 +7,30 @@ export const GITHUB_REPO = 'kiri';
 export const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
 export const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
 
+export type UpdaterProxyMode = 'system' | 'direct';
+
+export interface UpdaterProxyModeInput {
+  systemProxyEnabled: boolean;
+  systemProxyOwnedByKiri: boolean;
+  localGatewayPortOpen: boolean;
+  hasProxyEnv: boolean;
+}
+
+/**
+ * 决定更新请求使用哪个代理模式。
+ * 系统代理和代理环境变量都未启用时直接连接，也就是走物理网卡（若开启 TUN 则由 TUN 透明接管），
+ * 不能因为 Kiri 本地网关正在监听就私自借道本地代理。
+ */
+export function resolveUpdaterProxyMode(input: UpdaterProxyModeInput): UpdaterProxyMode {
+  if (input.systemProxyEnabled && input.systemProxyOwnedByKiri && !input.localGatewayPortOpen) {
+    return input.hasProxyEnv ? 'system' : 'direct';
+  }
+  if (input.systemProxyEnabled || input.hasProxyEnv) {
+    return 'system';
+  }
+  return 'direct';
+}
+
 export interface AutoUpdateSupport {
   supported: boolean;
   reason: string | null;

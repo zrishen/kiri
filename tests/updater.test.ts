@@ -17,6 +17,7 @@ import {
   formatUpdateError,
   normalizeReleaseNotes,
   resolveUpdateInstallAction,
+  resolveUpdaterProxyMode,
 } from '../src/core/updater-utils';
 import { formatUpdateSettingsSummary } from '../src/shared/update-view';
 
@@ -100,6 +101,76 @@ describe('updater-utils', () => {
     expect(formatUpdateError(new Error('sha512 checksum mismatch'))).toContain('完整性校验失败');
     expect(formatUpdateError(new Error('ERR_CONNECTION_RESET'))).toContain('网络或代理');
     expect(formatUpdateError(new Error('API rate limit exceeded 403'))).toContain('频率受限');
+  });
+
+  it('uses direct physical NIC when TUN, system proxy and proxy env are all off', () => {
+    // 即使本地网关仍在监听，未启用系统代理/代理环境变量时更新请求也不应借道本地代理。
+    expect(
+      resolveUpdaterProxyMode({
+        systemProxyEnabled: false,
+        systemProxyOwnedByKiri: false,
+        localGatewayPortOpen: true,
+        hasProxyEnv: false,
+      }),
+    ).toBe('direct');
+
+    expect(
+      resolveUpdaterProxyMode({
+        systemProxyEnabled: false,
+        systemProxyOwnedByKiri: false,
+        localGatewayPortOpen: false,
+        hasProxyEnv: false,
+      }),
+    ).toBe('direct');
+  });
+
+  it('follows explicit system proxy or proxy environment when enabled', () => {
+    expect(
+      resolveUpdaterProxyMode({
+        systemProxyEnabled: true,
+        systemProxyOwnedByKiri: false,
+        localGatewayPortOpen: false,
+        hasProxyEnv: false,
+      }),
+    ).toBe('system');
+
+    expect(
+      resolveUpdaterProxyMode({
+        systemProxyEnabled: true,
+        systemProxyOwnedByKiri: true,
+        localGatewayPortOpen: true,
+        hasProxyEnv: false,
+      }),
+    ).toBe('system');
+
+    expect(
+      resolveUpdaterProxyMode({
+        systemProxyEnabled: false,
+        systemProxyOwnedByKiri: false,
+        localGatewayPortOpen: true,
+        hasProxyEnv: true,
+      }),
+    ).toBe('system');
+  });
+
+  it('avoids a stale Kiri system proxy when the local gateway is not listening', () => {
+    expect(
+      resolveUpdaterProxyMode({
+        systemProxyEnabled: true,
+        systemProxyOwnedByKiri: true,
+        localGatewayPortOpen: false,
+        hasProxyEnv: false,
+      }),
+    ).toBe('direct');
+
+    expect(
+      resolveUpdaterProxyMode({
+        systemProxyEnabled: true,
+        systemProxyOwnedByKiri: true,
+        localGatewayPortOpen: false,
+        hasProxyEnv: true,
+      }),
+    ).toBe('system');
   });
 
   it('creates initial update state matching support mode', () => {
