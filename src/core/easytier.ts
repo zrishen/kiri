@@ -4,6 +4,7 @@ import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { protectSecretFile, writeTextAtomic } from './atomic-fs';
+import { defaultVirtualLanProxyPort } from '../shared/virtual-lan-view';
 import {
   VirtualLanDirectProtocol,
   VirtualLanPeer,
@@ -27,6 +28,12 @@ export const DEFAULT_VIRTUAL_LAN: VirtualLanSettings = {
   directAddress: '106.52.205.122',
   directPort: 11010,
   directProtocol: 'udp',
+  proxyAddress: '106.52.205.122',
+  proxyPort: 443,
+  proxyPassword: '',
+  proxyUuid: '',
+  proxySni: 'www.tencent.com',
+  proxyInsecure: true,
 };
 
 function sanitizePort(val: unknown, fallback: number): number {
@@ -38,7 +45,10 @@ function sanitizePort(val: unknown, fallback: number): number {
 export function normalizeVirtualLanSettings(raw?: Partial<VirtualLanSettings> | null): VirtualLanSettings {
   const src = raw && typeof raw === 'object' ? raw : {};
   const defaultHost = os.hostname() || 'kiri-win';
-  const transport: VirtualLanTransport = src.transport === 'direct' ? 'direct' : 'vless-relay';
+  const transport: VirtualLanTransport =
+    src.transport === 'direct' || src.transport === 'hysteria2' || src.transport === 'tuic'
+      ? src.transport
+      : 'vless-relay';
   const directProtocol: VirtualLanDirectProtocol = src.directProtocol === 'tcp' ? 'tcp' : 'udp';
   return {
     enabled: Boolean(src.enabled),
@@ -58,6 +68,17 @@ export function normalizeVirtualLanSettings(raw?: Partial<VirtualLanSettings> | 
       DEFAULT_VIRTUAL_LAN.directAddress,
     directPort: sanitizePort(src.directPort, DEFAULT_VIRTUAL_LAN.directPort),
     directProtocol,
+    proxyAddress:
+      String(src.proxyAddress ?? DEFAULT_VIRTUAL_LAN.proxyAddress).trim() ||
+      DEFAULT_VIRTUAL_LAN.proxyAddress,
+    proxyPort: sanitizePort(src.proxyPort, defaultVirtualLanProxyPort(transport)),
+    proxyPassword: String(src.proxyPassword ?? '').trim(),
+    proxyUuid: String(src.proxyUuid ?? '').trim(),
+    proxySni: String(src.proxySni ?? DEFAULT_VIRTUAL_LAN.proxySni).trim() || DEFAULT_VIRTUAL_LAN.proxySni,
+    proxyInsecure:
+      typeof src.proxyInsecure === 'boolean'
+        ? src.proxyInsecure
+        : DEFAULT_VIRTUAL_LAN.proxyInsecure,
   };
 }
 
@@ -65,6 +86,7 @@ const IPV4_OR_CIDR_RE = /^(\d{1,3}\.){3}\d{1,3}(\/([1-9]|[12]\d|3[0-2]))?$/;
 const CIDR_RE = /^(\d{1,3}\.){3}\d{1,3}\/([1-9]|[12]\d|3[0-2])$/;
 const HOSTNAME_RE =
   /^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 function getSubnetPrefix(cidr: string): number | null {
   const match = CIDR_RE.exec(String(cidr || '').trim());
@@ -79,11 +101,21 @@ function isValidIpv4Parts(ipWithOptionalMask: string): boolean {
   });
 }
 
-function isValidDirectAddress(address: string): boolean {
+function isValidServerAddress(address: string): boolean {
   const value = String(address || '').trim();
   if (!value || value.length > 253) return false;
   if (isIP(value)) return true;
   return HOSTNAME_RE.test(value);
+}
+
+export function isValidProxyUuid(value: string): boolean {
+  return UUID_RE.test(String(value || '').trim());
+}
+
+export function virtualLanNeedsDomestic(
+  lan: Pick<VirtualLanSettings, 'transport'> | null | undefined,
+): boolean {
+  return lan?.transport !== 'direct' && lan?.transport !== 'hysteria2' && lan?.transport !== 'tuic';
 }
 
 export function virtualLanUsesRelay(
@@ -115,11 +147,12 @@ export function planVirtualLanRuntime(
   options: VirtualLanRuntimePlanInput,
 ): VirtualLanRuntimePlan {
   const direct = lan.transport === 'direct';
+  const needsDomestic = virtualLanNeedsDomestic(lan);
   const wantLan =
     lan.enabled &&
     Boolean(lan.networkSecret) &&
     options.elevated &&
-    (direct || options.hasDomestic);
+    (!needsDomestic || options.hasDomestic);
   return {
     direct,
     wantLan,
@@ -136,9 +169,11 @@ export function validateVirtualLanSettings(raw: Partial<VirtualLanSettings>): Vi
     rawTransport !== null &&
     rawTransport !== '' &&
     rawTransport !== 'vless-relay' &&
-    rawTransport !== 'direct'
+    rawTransport !== 'direct' &&
+    rawTransport !== 'hysteria2' &&
+    rawTransport !== 'tuic'
   ) {
-    throw new Error('虚拟局域网传输模式无效（仅支持 vless-relay 或 direct）。');
+    throw new Error('虚拟局域网传输模式无效（仅支持 vless-relay、direct、hysteria2 或 tuic）。');
   }
   const rawProtocol = rawRecord.directProtocol;
   if (
@@ -177,8 +212,25 @@ export function validateVirtualLanSettings(raw: Partial<VirtualLanSettings>): Vi
   if (cfg.relayPort === cfg.rpcPort) {
     throw new Error('本地中转端口与 RPC 端口不能相同。');
   }
-  if (!isValidDirectAddress(cfg.directAddress)) {
+  if (!isValidServerAddress(cfg.directAddress)) {
     throw new Error(`直连服务器地址无效：${cfg.directAddress}`);
+  }
+  if (!isValidServerAddress(cfg.proxyAddress)) {
+    throw new Error(`代理服务器地址无效：${cfg.proxyAddress}`);
+  }
+  if (!isValidServerAddress(cfg.proxySni)) {
+    throw new Error(`代理 SNI 无效：${cfg.proxySni}`);
+  }
+  if (cfg.transport === 'hysteria2' || cfg.transport === 'tuic') {
+    if (!cfg.proxyPassword) {
+      throw new Error('请填写虚拟局域网代理密码。');
+    }
+    if (/[\u0000-\u001f\u007f]/.test(cfg.proxyPassword)) {
+      throw new Error('代理密码不能包含换行或控制字符。');
+    }
+    if (cfg.transport === 'tuic' && !isValidProxyUuid(cfg.proxyUuid)) {
+      throw new Error(`TUIC UUID 格式无效：${cfg.proxyUuid}`);
+    }
   }
   return cfg;
 }
@@ -228,6 +280,7 @@ export function buildEasyTierPeerUri(lan: VirtualLanSettings): string {
         : lan.directAddress;
     return `${lan.directProtocol}://${host}:${lan.directPort}`;
   }
+  // vless-relay, hysteria2 and tuic all terminate at the local lan-relay inbound.
   return `tcp://127.0.0.1:${lan.relayPort}`;
 }
 

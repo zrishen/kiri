@@ -1,8 +1,19 @@
-import type { VirtualLanSettings } from './types';
+import type { VirtualLanSettings, VirtualLanTransport } from './types';
 
 export interface VirtualLanRouteLabel {
   label: string;
   hint: string | null;
+}
+
+export function defaultVirtualLanProxyPort(transport: VirtualLanTransport): number {
+  return transport === 'tuic' ? 8443 : 443;
+}
+
+export function formatVirtualLanTransportLabel(transport: VirtualLanTransport): string {
+  if (transport === 'direct') return '直连';
+  if (transport === 'hysteria2') return 'Hysteria2';
+  if (transport === 'tuic') return 'TUIC';
+  return '纯中转';
 }
 
 export function virtualLanConfigEquals(
@@ -25,7 +36,13 @@ export function virtualLanConfigEquals(
     a.transport === b.transport &&
     a.directAddress === b.directAddress &&
     a.directPort === b.directPort &&
-    a.directProtocol === b.directProtocol
+    a.directProtocol === b.directProtocol &&
+    a.proxyAddress === b.proxyAddress &&
+    a.proxyPort === b.proxyPort &&
+    a.proxyPassword === b.proxyPassword &&
+    a.proxyUuid === b.proxyUuid &&
+    a.proxySni === b.proxySni &&
+    a.proxyInsecure === b.proxyInsecure
   );
 }
 

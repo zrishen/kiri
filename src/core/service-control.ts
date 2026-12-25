@@ -18,7 +18,7 @@ import {
   queryEasyTierPeers,
   resolveEasyTierCoreBinary,
   validateVirtualLanSettings,
-  virtualLanUsesRelay,
+  virtualLanNeedsDomestic,
 } from './easytier';
 import { LatencySelector, loadSelectionState, saveSelectionState } from './latency-selector';
 import { recordNodeDelayResult } from './node-delays';
@@ -1826,9 +1826,9 @@ export async function saveAndApplyVirtualLan(
   if (reservedPorts.has(clean.relayPort) || reservedPorts.has(clean.rpcPort)) {
     return { ok: false, message: '虚拟局域网端口不能与 Kiri 网关或核心端口冲突。' };
   }
-  const usesRelay = virtualLanUsesRelay(clean);
+  const needsDomestic = virtualLanNeedsDomestic(clean);
   const hasDomestic = Boolean(settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim());
-  if (clean.enabled && usesRelay && !hasDomestic) {
+  if (clean.enabled && needsDomestic && !hasDomestic) {
     return { ok: false, message: '请先配置「国内代理」（Reality 通道），虚拟局域网依赖它进行纯中转。' };
   }
   if (clean.enabled && !fs.existsSync(resolveEasyTierCoreBinary(root))) {
@@ -1889,7 +1889,11 @@ export async function saveAndApplyVirtualLan(
     message: clean.enabled
       ? clean.transport === 'direct'
         ? `虚拟局域网已保存，正在直连 EasyTier ${clean.directProtocol.toUpperCase()}…`
-        : '虚拟局域网已保存，正在通过 Reality 通道连接…'
+        : clean.transport === 'hysteria2'
+          ? '虚拟局域网已保存，正在通过 Hysteria2 连接…'
+          : clean.transport === 'tuic'
+            ? '虚拟局域网已保存，正在通过 TUIC 连接…'
+            : '虚拟局域网已保存，正在通过 Reality 通道连接…'
       : '虚拟局域网已关闭。',
   };
 }

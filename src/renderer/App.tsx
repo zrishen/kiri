@@ -27,9 +27,15 @@ import {
   NodeDelayResult,
   ProxyMode,
   VirtualLanSettings,
+  VirtualLanTransport,
 } from '../shared/types';
 import { formatUpdateSettingsSummary } from '../shared/update-view';
-import { formatVirtualLanRoute, virtualLanConfigEquals } from '../shared/virtual-lan-view';
+import {
+  defaultVirtualLanProxyPort,
+  formatVirtualLanRoute,
+  formatVirtualLanTransportLabel,
+  virtualLanConfigEquals,
+} from '../shared/virtual-lan-view';
 import {
   applyDelayResults,
   cancelPendingDelayTargets,
@@ -235,6 +241,7 @@ export function App() {
   const [lanConfig, setLanConfig] = useState<VirtualLanSettings | null>(null);
   const [savedLanConfig, setSavedLanConfig] = useState<VirtualLanSettings | null>(null);
   const [showLanSecret, setShowLanSecret] = useState(false);
+  const [showLanProxyPassword, setShowLanProxyPassword] = useState(false);
   const [lanTest, setLanTest] = useState<{
     status: 'testing' | 'ok' | 'error';
     message: string;
@@ -307,8 +314,13 @@ export function App() {
   const isLanDirty =
     Boolean(lanConfig && savedLanConfig && !virtualLanConfigEquals(lanConfig, savedLanConfig));
   const lanEnabled = Boolean(snap?.virtualLan?.enabled);
-  const lanFormDirect = lanConfig?.transport === 'direct';
-  const lanAppliedDirect = (savedLanConfig ?? snap?.virtualLan?.config)?.transport === 'direct';
+  const lanTransport = lanConfig?.transport ?? 'vless-relay';
+  const lanFormDirect = lanTransport === 'direct';
+  const lanFormProxy = lanTransport === 'hysteria2' || lanTransport === 'tuic';
+  const lanAppliedTransport =
+    (savedLanConfig ?? snap?.virtualLan?.config)?.transport ?? 'vless-relay';
+  const lanAppliedDirect = lanAppliedTransport === 'direct';
+  const lanAppliedNeedsDomestic = lanAppliedTransport === 'vless-relay';
   const sakuraViaDomestic = Boolean(snap?.rules.sakuraViaDomestic);
 
   const showTransientStatus = useCallback((message: string, isError: boolean) => {
@@ -1086,9 +1098,11 @@ export function App() {
   const handleTestLan = async () => {
     const domestic = snap?.rules.domesticUpstream;
     const appliedLan = savedLanConfigRef.current ?? snap?.virtualLan?.config ?? lanConfigRef.current;
-    const directMode = appliedLan?.transport === 'direct';
+    const appliedTransport = appliedLan?.transport ?? 'vless-relay';
+    const directMode = appliedTransport === 'direct';
+    const needsDomestic = appliedTransport === 'vless-relay';
     if (
-      !directMode &&
+      needsDomestic &&
       (!domestic || !String((domestic as Record<string, unknown>).type || '').trim())
     ) {
       setLanTest({ status: 'error', message: '虚拟局域网依赖国内代理，请先在线路配置中填写。' });
@@ -1115,8 +1129,13 @@ export function App() {
         setLanTest({ status: 'error', message: '虚拟局域网未启用，请先在概览页开启。' });
         return;
       }
-      if (directMode) {
-        setLanTest({ status: 'ok', message: '虚拟局域网已启用，直连模式暂未连接。' });
+      if (!needsDomestic) {
+        const modeLabel = directMode
+          ? '直连模式'
+          : appliedTransport === 'hysteria2'
+            ? 'Hysteria2 中转'
+            : 'TUIC 中转';
+        setLanTest({ status: 'ok', message: `虚拟局域网已启用，${modeLabel}暂未连接。` });
         return;
       }
       if (!domestic || !String((domestic as Record<string, unknown>).type || '').trim()) {
@@ -1345,6 +1364,24 @@ export function App() {
       setSavedLanConfig(submitted);
       showTransientStatus(res.message, false);
     }
+  };
+
+  const handleSelectLanTransport = (transport: VirtualLanTransport) => {
+    if (!lanConfig) return;
+    const nextDefaultPort = defaultVirtualLanProxyPort(transport);
+    const isDefaultProxyPort =
+      lanConfig.proxyPort === defaultVirtualLanProxyPort('hysteria2') ||
+      lanConfig.proxyPort === defaultVirtualLanProxyPort('tuic');
+    const adoptDefaultPort =
+      (transport === 'hysteria2' || transport === 'tuic') &&
+      lanConfig.transport !== transport &&
+      isDefaultProxyPort &&
+      lanConfig.proxyPort !== nextDefaultPort;
+    setLanConfig({
+      ...lanConfig,
+      transport,
+      proxyPort: adoptDefaultPort ? nextDefaultPort : lanConfig.proxyPort,
+    });
   };
 
   const showToast = statusVisible && Boolean(statusMessage);
@@ -1669,10 +1706,14 @@ export function App() {
                       </div>
                       <div className="switch-desc">
                         {lanEnabled && snap?.virtualLan?.running
-                          ? `${lanAppliedDirect ? '直连' : '纯中转'} · ${snap.virtualLan.peers.length} 台在线`
+                          ? `${formatVirtualLanTransportLabel(lanAppliedTransport)} · ${snap.virtualLan.peers.length} 台在线`
                           : lanAppliedDirect
                             ? 'EasyTier 直连服务器'
-                            : '复用国内 Reality 组网'}
+                            : lanAppliedTransport === 'hysteria2'
+                              ? 'Hysteria2 中转组网'
+                              : lanAppliedTransport === 'tuic'
+                                ? 'TUIC 中转组网'
+                                : '复用国内 Reality 组网'}
                       </div>
                     </div>
                     <button
@@ -1681,9 +1722,11 @@ export function App() {
                       aria-checked={lanEnabled}
                       aria-label="虚拟局域网"
                       className={`toggle-switch ${lanEnabled ? 'on' : ''}`}
-                      disabled={!canOperate || (!lanAppliedDirect && !snap?.mode.domesticConfigured)}
+                      disabled={
+                        !canOperate || (lanAppliedNeedsDomestic && !snap?.mode.domesticConfigured)
+                      }
                       title={
-                        !lanAppliedDirect && !snap?.mode.domesticConfigured
+                        lanAppliedNeedsDomestic && !snap?.mode.domesticConfigured
                           ? '请先在「线路配置」中配置国内代理'
                           : undefined
                       }
@@ -2753,7 +2796,9 @@ export function App() {
                   <div className="card-hint" style={{ marginBottom: 12 }}>
                     {lanFormDirect
                       ? `EasyTier 直连服务器 ${lanConfig.directProtocol.toUpperCase()} 监听，不经 sing-box 与国内代理中转。`
-                      : '经上方「国内代理」通道中转，不暴露额外端口。'}
+                      : lanFormProxy
+                        ? `经本机 lan-relay 通过 ${lanConfig.transport === 'hysteria2' ? 'Hysteria2（QUIC）' : 'TUIC'} 连接服务器，不使用国内代理。`
+                        : '经上方「国内代理」通道中转，不暴露额外端口。'}
                   </div>
 
                   <div className="form-grid">
@@ -2769,25 +2814,46 @@ export function App() {
                         <button
                           type="button"
                           role="tab"
-                          aria-selected={lanConfig.transport !== 'direct'}
-                          className={`seg-btn ${lanConfig.transport !== 'direct' ? 'active' : ''}`}
-                          onClick={() => setLanConfig({ ...lanConfig, transport: 'vless-relay' })}
+                          aria-selected={lanConfig.transport === 'vless-relay'}
+                          className={`seg-btn ${lanConfig.transport === 'vless-relay' ? 'active' : ''}`}
+                          onClick={() => handleSelectLanTransport('vless-relay')}
                         >
-                          中转（经国内代理）
+                          中转（VLESS）
                         </button>
                         <button
                           type="button"
                           role="tab"
                           aria-selected={lanFormDirect}
                           className={`seg-btn ${lanFormDirect ? 'active' : ''}`}
-                          onClick={() => setLanConfig({ ...lanConfig, transport: 'direct' })}
+                          onClick={() => handleSelectLanTransport('direct')}
                         >
-                          直连（EasyTier {lanConfig.directProtocol.toUpperCase()}）
+                          直连（EasyTier）
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={lanConfig.transport === 'hysteria2'}
+                          className={`seg-btn ${lanConfig.transport === 'hysteria2' ? 'active' : ''}`}
+                          onClick={() => handleSelectLanTransport('hysteria2')}
+                        >
+                          Hysteria2
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={lanConfig.transport === 'tuic'}
+                          className={`seg-btn ${lanConfig.transport === 'tuic' ? 'active' : ''}`}
+                          onClick={() => handleSelectLanTransport('tuic')}
+                        >
+                          TUIC
                         </button>
                       </div>
                       <div className="card-hint" style={{ marginTop: 4 }}>
-                        直连模式绕过 sing-box 与国内代理，需服务器开放 EasyTier{' '}
-                        {lanConfig.directProtocol.toUpperCase()} 端口
+                        {lanFormDirect
+                          ? `直连模式绕过 sing-box 与国内代理，需服务器开放 EasyTier ${lanConfig.directProtocol.toUpperCase()} 端口`
+                          : lanFormProxy
+                            ? `${lanConfig.transport === 'hysteria2' ? 'Hysteria2' : 'TUIC'} 经本机 lan-relay 出站，需服务器开放对应端口并提供 TLS 证书`
+                            : '中转模式复用国内代理 VLESS Reality 通道'}
                       </div>
                     </div>
                     {lanFormDirect && (
@@ -2828,6 +2894,164 @@ export function App() {
                             }}
                             spellCheck={false}
                           />
+                        </div>
+                      </>
+                    )}
+                    {lanFormProxy && (
+                      <>
+                        <div className="field">
+                          <label className="field-label" htmlFor="lan-proxy-address">
+                            服务器地址
+                          </label>
+                          <input
+                            id="lan-proxy-address"
+                            className="input"
+                            value={lanConfig.proxyAddress}
+                            onChange={(e) =>
+                              setLanConfig({ ...lanConfig, proxyAddress: e.target.value })
+                            }
+                            placeholder="106.52.205.122"
+                            spellCheck={false}
+                          />
+                        </div>
+                        <div className="field">
+                          <label className="field-label" htmlFor="lan-proxy-port">
+                            服务器端口
+                          </label>
+                          <input
+                            id="lan-proxy-port"
+                            className="input"
+                            type="number"
+                            min={1024}
+                            max={65535}
+                            step={1}
+                            value={lanConfig.proxyPort}
+                            onChange={(e) => {
+                              const port = Number.parseInt(e.target.value, 10);
+                              setLanConfig({
+                                ...lanConfig,
+                                proxyPort: Number.isFinite(port) ? port : 0,
+                              });
+                            }}
+                            placeholder={lanConfig.transport === 'tuic' ? '8443' : '443'}
+                            spellCheck={false}
+                          />
+                        </div>
+                        {lanConfig.transport === 'tuic' && (
+                          <div className="field">
+                            <label className="field-label" htmlFor="lan-proxy-uuid">
+                              UUID
+                            </label>
+                            <input
+                              id="lan-proxy-uuid"
+                              className="input"
+                              value={lanConfig.proxyUuid}
+                              onChange={(e) =>
+                                setLanConfig({ ...lanConfig, proxyUuid: e.target.value })
+                              }
+                              placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                              spellCheck={false}
+                            />
+                          </div>
+                        )}
+                        <div className="field">
+                          <label className="field-label" htmlFor="lan-proxy-password">
+                            代理密码
+                          </label>
+                          <div className="field-control">
+                            <input
+                              id="lan-proxy-password"
+                              className="input"
+                              type={showLanProxyPassword ? 'text' : 'password'}
+                              autoComplete="off"
+                              value={lanConfig.proxyPassword}
+                              onChange={(e) =>
+                                setLanConfig({ ...lanConfig, proxyPassword: e.target.value })
+                              }
+                              placeholder={
+                                lanConfig.transport === 'hysteria2' ? 'Hysteria2 密码' : 'TUIC 密码'
+                              }
+                              spellCheck={false}
+                              aria-label="代理密码"
+                            />
+                            <button
+                              type="button"
+                              className="input-action"
+                              aria-label={showLanProxyPassword ? '隐藏代理密码' : '显示代理密码'}
+                              title={showLanProxyPassword ? '隐藏代理密码' : '显示代理密码'}
+                              aria-pressed={showLanProxyPassword}
+                              onClick={() => setShowLanProxyPassword((prev) => !prev)}
+                            >
+                              {showLanProxyPassword ? (
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                  <path
+                                    d="M3 3l18 18M10.6 5.8c.5-.1 1-.2 1.4-.2 6 0 9.5 6.4 9.5 6.4a17.6 17.6 0 0 1-2.8 3.7M6.2 6.9A18 18 0 0 0 2.5 12S6 18.4 12 18.4c1.2 0 2.3-.3 3.4-.7M9.9 9.9a3 3 0 0 0 4.2 4.2"
+                                    stroke="currentColor"
+                                    strokeWidth="1.8"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                </svg>
+                              ) : (
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                  <path
+                                    d="M2.5 12S6 5.6 12 5.6 21.5 12 21.5 12 18 18.4 12 18.4 2.5 12 2.5 12Z"
+                                    stroke="currentColor"
+                                    strokeWidth="1.8"
+                                    strokeLinejoin="round"
+                                  />
+                                  <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="1.8" />
+                                </svg>
+                              )}
+                            </button>
+                          </div>
+                          <div className="card-hint" style={{ marginTop: 4 }}>
+                            Hysteria2 与 TUIC 共用此密码
+                          </div>
+                        </div>
+                        <div className="field">
+                          <label className="field-label" htmlFor="lan-proxy-sni">
+                            SNI
+                          </label>
+                          <input
+                            id="lan-proxy-sni"
+                            className="input"
+                            value={lanConfig.proxySni}
+                            onChange={(e) =>
+                              setLanConfig({ ...lanConfig, proxySni: e.target.value })
+                            }
+                            placeholder="www.tencent.com"
+                            spellCheck={false}
+                          />
+                        </div>
+                        <div className="field">
+                          <span className="field-label" id="lan-proxy-tls-label">
+                            TLS 证书校验
+                          </span>
+                          <div
+                            className="seg-group"
+                            role="group"
+                            aria-labelledby="lan-proxy-tls-label"
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={!lanConfig.proxyInsecure}
+                              className={`seg-btn ${!lanConfig.proxyInsecure ? 'active' : ''}`}
+                              onClick={() =>
+                                setLanConfig({ ...lanConfig, proxyInsecure: false })
+                              }
+                            >
+                              校验证书
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={lanConfig.proxyInsecure}
+                              className={`seg-btn ${lanConfig.proxyInsecure ? 'active' : ''}`}
+                              onClick={() => setLanConfig({ ...lanConfig, proxyInsecure: true })}
+                            >
+                              跳过校验（自签）
+                            </button>
+                          </div>
                         </div>
                       </>
                     )}

@@ -14,12 +14,14 @@ import { HealthRecordForRefresh, reloadDecision } from './core-refresh';
 import {
   buildEasyTierPeerUri,
   getEasyTierSpawnArgs,
+  isValidProxyUuid,
   normalizeVirtualLanSettings,
   planVirtualLanRuntime,
   queryEasyTierPeers,
   redactEasyTierLogLine,
   resolveEasyTierCoreBinary,
   validateVirtualLanSettings,
+  virtualLanNeedsDomestic,
   writeEasyTierConfig,
 } from './easytier';
 import { cleanStaleProbeProcesses, killProcessTree } from './isolated-probes';
@@ -305,6 +307,7 @@ export async function runSupervisor(root: string): Promise<void> {
       const wantLan = lanPlan.wantLan;
       const wantLanRuntime = lanPlan.wantEasyTier;
       const wantLanRelay = lanPlan.wantLanRelay;
+      const lanNeedsDomestic = virtualLanNeedsDomestic(lanCfg);
 
       // Reload core on request (rules changed) without restarting supervisor/gateway.
       // The virtual LAN relay runs in its own process, so core restarts never cut EasyTier.
@@ -444,7 +447,7 @@ export async function runSupervisor(root: string): Promise<void> {
       if (wantLanRelay) {
         const relayKey = stableStringify({
           root,
-          domestic: settings.DomesticUpstream || {},
+          domestic: lanNeedsDomestic ? settings.DomesticUpstream || {} : {},
           virtualLan: lanCfg,
           physicalInterface: settings.PhysicalInterface || '',
         });
@@ -549,10 +552,17 @@ export async function runSupervisor(root: string): Promise<void> {
 
       if (!lanCfg.enabled) {
         lastLanError = null;
-      } else if (!lanDirect && !hasDomestic) {
+      } else if (lanNeedsDomestic && !hasDomestic) {
         lastLanError = '虚拟局域网依赖国内代理（Reality）通道，请先配置国内代理。';
       } else if (!lanCfg.networkSecret) {
         lastLanError = '请先填写虚拟局域网密钥。';
+      } else if (
+        (lanCfg.transport === 'hysteria2' || lanCfg.transport === 'tuic') &&
+        !lanCfg.proxyPassword
+      ) {
+        lastLanError = '请填写虚拟局域网代理密码。';
+      } else if (lanCfg.transport === 'tuic' && !isValidProxyUuid(lanCfg.proxyUuid)) {
+        lastLanError = '请填写合法的 TUIC UUID。';
       } else if (!isProcessElevated()) {
         lastLanError = '虚拟局域网需要管理员权限创建虚拟网卡。';
       }
@@ -603,7 +613,11 @@ export async function runSupervisor(root: string): Promise<void> {
             log(
               lanDirect
                 ? `EasyTier started (PID ${lanProc.pid}) via direct ${buildEasyTierPeerUri(lanCfg)}.`
-                : `EasyTier started (PID ${lanProc.pid}) via Reality relay 127.0.0.1:${lanCfg.relayPort}.`,
+                : lanCfg.transport === 'hysteria2'
+                  ? `EasyTier started (PID ${lanProc.pid}) via Hysteria2 relay 127.0.0.1:${lanCfg.relayPort}.`
+                  : lanCfg.transport === 'tuic'
+                    ? `EasyTier started (PID ${lanProc.pid}) via TUIC relay 127.0.0.1:${lanCfg.relayPort}.`
+                    : `EasyTier started (PID ${lanProc.pid}) via Reality relay 127.0.0.1:${lanCfg.relayPort}.`,
             );
           }
         } catch (err) {

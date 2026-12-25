@@ -13,6 +13,7 @@ import {
   planVirtualLanRuntime,
   redactEasyTierLogLine,
   validateVirtualLanSettings,
+  virtualLanNeedsDomestic,
   virtualLanUsesRelay,
 } from '../src/core/easytier';
 import { DEFAULT_SETTINGS, loadSettings, updateLocalSettings } from '../src/core/settings';
@@ -330,6 +331,378 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
     expect(tunIn.route_exclude_address).toContain('10.144.144.0/24');
   });
 
+  it('fills hysteria2/tuic defaults for legacy configs while keeping vless-relay as the default', () => {
+    const legacy = normalizeVirtualLanSettings({
+      enabled: true,
+      networkSecret: 'secret-123',
+      hostname: 'my-pc',
+    });
+    expect(legacy.transport).toBe('vless-relay');
+    expect(legacy.proxyAddress).toBe('106.52.205.122');
+    expect(legacy.proxyPort).toBe(443);
+    expect(legacy.proxyPassword).toBe('');
+    expect(legacy.proxyUuid).toBe('');
+    expect(legacy.proxySni).toBe('www.tencent.com');
+    expect(legacy.proxyInsecure).toBe(true);
+
+    const hy2 = normalizeVirtualLanSettings({
+      enabled: true,
+      networkSecret: 'secret-123',
+      hostname: 'my-pc',
+      transport: 'hysteria2',
+    });
+    expect(hy2.proxyPort).toBe(443);
+    expect(hy2.proxyAddress).toBe('106.52.205.122');
+    expect(hy2.proxySni).toBe('www.tencent.com');
+    expect(hy2.proxyInsecure).toBe(true);
+
+    const tuic = normalizeVirtualLanSettings({
+      enabled: true,
+      networkSecret: 'secret-123',
+      hostname: 'my-pc',
+      transport: 'tuic',
+    });
+    expect(tuic.proxyPort).toBe(8443);
+    expect(tuic.proxyAddress).toBe('106.52.205.122');
+    expect(tuic.proxySni).toBe('www.tencent.com');
+    expect(tuic.proxyInsecure).toBe(true);
+
+    const custom = normalizeVirtualLanSettings({
+      ...tuic,
+      proxyPort: 9443,
+      proxyAddress: 'vpn.example.com',
+      proxySni: 'edge.example.com',
+      proxyInsecure: false,
+    });
+    expect(custom.proxyPort).toBe(9443);
+    expect(custom.proxyAddress).toBe('vpn.example.com');
+    expect(custom.proxySni).toBe('edge.example.com');
+    expect(custom.proxyInsecure).toBe(false);
+
+    const root = createTestRoot(true);
+    const loaded = loadSettings(root, false);
+    expect(loaded.VirtualLan?.proxyAddress).toBe('106.52.205.122');
+    expect(loaded.VirtualLan?.proxyPort).toBe(443);
+    expect(loaded.VirtualLan?.proxySni).toBe('www.tencent.com');
+    expect(loaded.VirtualLan?.proxyInsecure).toBe(true);
+  });
+
+  it('validates hysteria2 and tuic required fields and defaults', () => {
+    const base = normalizeVirtualLanSettings({
+      enabled: true,
+      networkName: 'kiri-lan',
+      networkSecret: 'secret-123',
+      hostname: 'my-pc',
+      transport: 'hysteria2',
+      proxyPassword: 'hy2-secret',
+    });
+    expect(() => validateVirtualLanSettings({ ...base, proxyPassword: '' })).toThrow(/密码/);
+    expect(() => validateVirtualLanSettings({ ...base, proxyPassword: 'bad\npw' })).toThrow(
+      /控制字符/,
+    );
+    expect(() => validateVirtualLanSettings({ ...base, proxyAddress: 'bad address' })).toThrow(
+      /地址/,
+    );
+    expect(() => validateVirtualLanSettings({ ...base, proxySni: 'bad sni' })).toThrow(/SNI/);
+    const hy2 = validateVirtualLanSettings({
+      ...base,
+      proxyAddress: '106.52.205.122',
+      proxyPort: 443,
+      proxySni: 'www.tencent.com',
+    });
+    expect(hy2.transport).toBe('hysteria2');
+    expect(hy2.proxyPort).toBe(443);
+    expect(hy2.proxyInsecure).toBe(true);
+
+    const tuicBase = normalizeVirtualLanSettings({ ...base, transport: 'tuic' });
+    expect(tuicBase.proxyPort).toBe(8443);
+    expect(() => validateVirtualLanSettings({ ...tuicBase, proxyPassword: '' })).toThrow(/密码/);
+    expect(() => validateVirtualLanSettings({ ...tuicBase, proxyUuid: '' })).toThrow(/UUID/);
+    expect(() => validateVirtualLanSettings({ ...tuicBase, proxyUuid: 'not-a-uuid' })).toThrow(
+      /UUID/,
+    );
+    const tuic = validateVirtualLanSettings({
+      ...tuicBase,
+      proxyUuid: '11111111-1111-1111-1111-111111111111',
+      proxyPassword: 'tuic-secret',
+      proxyInsecure: false,
+    });
+    expect(tuic.proxyUuid).toBe('11111111-1111-1111-1111-111111111111');
+    expect(tuic.proxyPort).toBe(8443);
+    expect(tuic.proxyInsecure).toBe(false);
+  });
+
+  it('keeps EasyTier on the local lan-relay peer in hysteria2 and tuic modes', () => {
+    const hy2 = validateVirtualLanSettings({
+      enabled: true,
+      networkName: 'kiri-lan',
+      networkSecret: 'secret-123',
+      hostname: 'my-pc',
+      ipv4: '10.144.144.3',
+      subnetCidr: '10.144.144.0/24',
+      devName: 'kiri-lan',
+      transport: 'hysteria2',
+      proxyPassword: 'hy2-secret',
+    });
+    expect(virtualLanUsesRelay(hy2)).toBe(true);
+    expect(virtualLanNeedsDomestic(hy2)).toBe(false);
+    expect(buildEasyTierPeerUri(hy2)).toBe('tcp://127.0.0.1:11011');
+    const toml = buildEasyTierConfigToml(hy2);
+    expect(toml).toContain('uri = "tcp://127.0.0.1:11011"');
+    expect(toml).toContain('listeners = []');
+    expect(toml).toContain('ipv4 = "10.144.144.3/24"');
+    expect(toml).toContain('dev_name = "kiri-lan"');
+    expect(toml).toContain('network_name = "kiri-lan"');
+    expect(toml).toContain('network_secret = "secret-123"');
+    expect(toml).toContain('disable_p2p = true');
+    expect(toml).toContain('disable_udp_hole_punching = true');
+    expect(toml).toContain('disable_ipv6 = true');
+    expect(toml).toContain('private_mode = true');
+
+    const tuic = validateVirtualLanSettings({
+      ...hy2,
+      transport: 'tuic',
+      proxyUuid: '11111111-1111-1111-1111-111111111111',
+    });
+    expect(virtualLanUsesRelay(tuic)).toBe(true);
+    expect(virtualLanNeedsDomestic(tuic)).toBe(false);
+    expect(buildEasyTierPeerUri(tuic)).toBe('tcp://127.0.0.1:11011');
+    expect(buildEasyTierConfigToml(tuic)).toContain('uri = "tcp://127.0.0.1:11011"');
+  });
+
+  it('builds hysteria2 lan-relay config without depending on domestic upstream', () => {
+    const root = createTestRoot(true);
+    const settings = loadSettings(root, false);
+    const hy2Lan = validateVirtualLanSettings({
+      ...settings.VirtualLan,
+      transport: 'hysteria2',
+      proxyAddress: '106.52.205.122',
+      proxyPort: 443,
+      proxyPassword: 'hy2-secret',
+      proxySni: 'www.tencent.com',
+      proxyInsecure: true,
+    });
+    const hy2Settings = {
+      ...settings,
+      DomesticUpstream: {},
+      VirtualLan: hy2Lan,
+    };
+    const relay = buildLanRelayConfig(root, hy2Settings) as {
+      inbounds: Array<Record<string, unknown>>;
+      outbounds: Array<Record<string, unknown>>;
+      route: { rules: Array<Record<string, unknown>>; final: string };
+    };
+    expect(relay.inbounds).toEqual([
+      {
+        type: 'direct',
+        tag: 'lan-relay-in',
+        listen: '127.0.0.1',
+        listen_port: 11011,
+        override_address: '127.0.0.1',
+        override_port: 11010,
+      },
+    ]);
+    expect(relay.outbounds).toHaveLength(2);
+    expect(relay.outbounds[0]).toMatchObject({ type: 'direct', tag: 'direct' });
+    const hy2Outbound = relay.outbounds[1];
+    expect(hy2Outbound).toMatchObject({
+      type: 'hysteria2',
+      tag: 'lan-proxy',
+      server: '106.52.205.122',
+      server_port: 443,
+      password: 'hy2-secret',
+      up_mbps: 30,
+      down_mbps: 100,
+      tls: {
+        enabled: true,
+        server_name: 'www.tencent.com',
+        insecure: true,
+        alpn: ['h3'],
+      },
+    });
+    expect(hy2Outbound).not.toHaveProperty('uuid');
+    expect(relay.route).toEqual({
+      auto_detect_interface: true,
+      rules: [{ inbound: ['lan-relay-in'], action: 'route', outbound: 'lan-proxy' }],
+      final: 'direct',
+      default_domain_resolver: { server: 'china-dns' },
+    });
+    expect(relay.outbounds.some((o) => o.tag === 'domestic')).toBe(false);
+    expect(JSON.stringify(relay)).not.toContain('11111111-1111-1111-1111-111111111111');
+
+    const hash = hashLanRelayConfig(relay as unknown as Record<string, unknown>);
+    expect(hashLanRelayConfig(buildLanRelayConfig(root, hy2Settings))).toBe(hash);
+    const changed = buildLanRelayConfig(root, {
+      ...hy2Settings,
+      VirtualLan: { ...hy2Lan, proxyPassword: 'other-secret' },
+    });
+    expect(hashLanRelayConfig(changed)).not.toBe(hash);
+  });
+
+  it('builds tuic lan-relay config without depending on domestic upstream', () => {
+    const root = createTestRoot(true);
+    const settings = loadSettings(root, false);
+    const tuicLan = validateVirtualLanSettings({
+      ...settings.VirtualLan,
+      transport: 'tuic',
+      proxyAddress: '106.52.205.122',
+      proxyPort: 8443,
+      proxyPassword: 'tuic-secret',
+      proxyUuid: '22222222-2222-2222-2222-222222222222',
+      proxySni: 'www.tencent.com',
+      proxyInsecure: false,
+    });
+    const tuicSettings = {
+      ...settings,
+      DomesticUpstream: {},
+      VirtualLan: tuicLan,
+    };
+    const relay = buildLanRelayConfig(root, tuicSettings) as {
+      inbounds: Array<Record<string, unknown>>;
+      outbounds: Array<Record<string, unknown>>;
+      route: { rules: Array<Record<string, unknown>>; final: string };
+    };
+    expect(relay.inbounds).toEqual([
+      {
+        type: 'direct',
+        tag: 'lan-relay-in',
+        listen: '127.0.0.1',
+        listen_port: 11011,
+        override_address: '127.0.0.1',
+        override_port: 11010,
+      },
+    ]);
+    expect(relay.outbounds).toHaveLength(2);
+    const tuicOutbound = relay.outbounds[1];
+    expect(tuicOutbound).toMatchObject({
+      type: 'tuic',
+      tag: 'lan-proxy',
+      server: '106.52.205.122',
+      server_port: 8443,
+      uuid: '22222222-2222-2222-2222-222222222222',
+      password: 'tuic-secret',
+      congestion_control: 'bbr',
+      udp_relay_mode: 'native',
+      tls: {
+        enabled: true,
+        server_name: 'www.tencent.com',
+        insecure: false,
+        alpn: ['h3'],
+      },
+    });
+    expect(relay.route.rules).toEqual([
+      { inbound: ['lan-relay-in'], action: 'route', outbound: 'lan-proxy' },
+    ]);
+    expect(relay.route.final).toBe('direct');
+    expect(relay.outbounds.some((o) => o.tag === 'domestic')).toBe(false);
+    expect(JSON.stringify(relay)).not.toContain('106.52.205.122:443');
+
+    expect(() =>
+      buildLanRelayConfig(root, {
+        ...tuicSettings,
+        VirtualLan: { ...tuicLan, proxyPassword: '' },
+      }),
+    ).toThrow(/密码/);
+    expect(() =>
+      buildLanRelayConfig(root, {
+        ...tuicSettings,
+        VirtualLan: { ...tuicLan, proxyUuid: 'bad-uuid' },
+      }),
+    ).toThrow(/UUID/);
+  });
+
+  it('plans hysteria2/tuic runtime without domestic proxy and switches modes cleanly', () => {
+    const hy2 = normalizeVirtualLanSettings({
+      enabled: true,
+      networkSecret: 'secret-123',
+      hostname: 'my-pc',
+      transport: 'hysteria2',
+      proxyPassword: 'hy2-secret',
+    });
+    expect(planVirtualLanRuntime(hy2, { hasDomestic: false, elevated: true, coreAllowed: true })).toEqual({
+      direct: false,
+      wantLan: true,
+      wantLanRelay: true,
+      wantEasyTier: true,
+    });
+    expect(
+      planVirtualLanRuntime(hy2, { hasDomestic: false, elevated: true, coreAllowed: false }),
+    ).toMatchObject({ wantLan: true, wantLanRelay: false, wantEasyTier: false });
+
+    const tuic = normalizeVirtualLanSettings({
+      ...hy2,
+      transport: 'tuic',
+      proxyUuid: '11111111-1111-1111-1111-111111111111',
+    });
+    expect(planVirtualLanRuntime(tuic, { hasDomestic: false, elevated: true, coreAllowed: true })).toEqual({
+      direct: false,
+      wantLan: true,
+      wantLanRelay: true,
+      wantEasyTier: true,
+    });
+
+    const direct = normalizeVirtualLanSettings({ ...hy2, transport: 'direct' });
+    expect(
+      planVirtualLanRuntime(direct, { hasDomestic: false, elevated: true, coreAllowed: false }),
+    ).toEqual({ direct: true, wantLan: true, wantLanRelay: false, wantEasyTier: true });
+
+    const vless = normalizeVirtualLanSettings({ ...hy2, transport: 'vless-relay' });
+    expect(
+      planVirtualLanRuntime(vless, { hasDomestic: false, elevated: true, coreAllowed: true }),
+    ).toMatchObject({ wantLan: false, wantLanRelay: false, wantEasyTier: false });
+    expect(
+      planVirtualLanRuntime(vless, { hasDomestic: true, elevated: true, coreAllowed: true }),
+    ).toEqual({ direct: false, wantLan: true, wantLanRelay: true, wantEasyTier: true });
+
+    // Relay configs switch per transport and the vless-relay fallback stays intact.
+    const root = createTestRoot(true);
+    const settings = loadSettings(root, false);
+    const hy2Relay = buildLanRelayConfig(root, { ...settings, DomesticUpstream: {}, VirtualLan: hy2 });
+    const tuicRelay = buildLanRelayConfig(root, { ...settings, DomesticUpstream: {}, VirtualLan: tuic });
+    const vlessRelay = buildLanRelayConfig(root, settings);
+    expect(hashLanRelayConfig(hy2Relay)).not.toBe(hashLanRelayConfig(tuicRelay));
+    expect(hashLanRelayConfig(tuicRelay)).not.toBe(hashLanRelayConfig(vlessRelay));
+    expect((vlessRelay.outbounds as Array<Record<string, unknown>>).some((o) => o.tag === 'domestic')).toBe(true);
+  });
+
+  it('persists hysteria2/tuic fields through settings.local.json', async () => {
+    const root = createTestRoot(false);
+    const settings = loadSettings(root, false);
+    const cfg = validateVirtualLanSettings({
+      ...settings.VirtualLan,
+      enabled: false,
+      networkSecret: 'secret-123',
+      transport: 'tuic',
+      proxyAddress: '106.52.205.122',
+      proxyPort: 8443,
+      proxyPassword: 'tuic-secret',
+      proxyUuid: '33333333-3333-3333-3333-333333333333',
+      proxySni: 'www.tencent.com',
+      proxyInsecure: false,
+    });
+    const res = await saveAndApplyVirtualLan(root, cfg);
+    expect(res.ok).toBe(true);
+    const local = JSON.parse(
+      fs.readFileSync(path.join(root, 'config', 'settings.local.json'), 'utf-8'),
+    );
+    expect(local.VirtualLan).toMatchObject({
+      transport: 'tuic',
+      proxyAddress: '106.52.205.122',
+      proxyPort: 8443,
+      proxyPassword: 'tuic-secret',
+      proxyUuid: '33333333-3333-3333-3333-333333333333',
+      proxySni: 'www.tencent.com',
+      proxyInsecure: false,
+    });
+    const reloaded = loadSettings(root, false);
+    expect(reloaded.VirtualLan?.transport).toBe('tuic');
+    expect(reloaded.VirtualLan?.proxyPort).toBe(8443);
+
+    const invalid = await saveAndApplyVirtualLan(root, { ...cfg, proxyUuid: 'bad-uuid' });
+    expect(invalid.ok).toBe(false);
+    expect(invalid.message).toContain('UUID');
+  });
+
   it('escapes TOML control characters and rejects newlines in validated fields', () => {
     const cfg = normalizeVirtualLanSettings({
       enabled: true,
@@ -481,6 +854,12 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
     expect(virtualLanConfigEquals(base, { ...base, directAddress: '1.2.3.4' })).toBe(false);
     expect(virtualLanConfigEquals(base, { ...base, directPort: 12010 })).toBe(false);
     expect(virtualLanConfigEquals(base, { ...base, directProtocol: 'tcp' })).toBe(false);
+    expect(virtualLanConfigEquals(base, { ...base, proxyAddress: '1.2.3.4' })).toBe(false);
+    expect(virtualLanConfigEquals(base, { ...base, proxyPort: 8443 })).toBe(false);
+    expect(virtualLanConfigEquals(base, { ...base, proxyPassword: 'other' })).toBe(false);
+    expect(virtualLanConfigEquals(base, { ...base, proxyUuid: '11111111-1111-1111-1111-111111111111' })).toBe(false);
+    expect(virtualLanConfigEquals(base, { ...base, proxySni: 'other.example.com' })).toBe(false);
+    expect(virtualLanConfigEquals(base, { ...base, proxyInsecure: false })).toBe(false);
     expect(virtualLanConfigEquals(base, null)).toBe(false);
     expect(virtualLanConfigEquals(null, null)).toBe(true);
   });
