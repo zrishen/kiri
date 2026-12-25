@@ -12,8 +12,10 @@ import {
 import { generateSingBoxConfig } from './config-generator';
 import { HealthRecordForRefresh, reloadDecision } from './core-refresh';
 import {
+  buildEasyTierPeerUri,
   getEasyTierSpawnArgs,
   normalizeVirtualLanSettings,
+  planVirtualLanRuntime,
   queryEasyTierPeers,
   redactEasyTierLogLine,
   resolveEasyTierCoreBinary,
@@ -289,12 +291,20 @@ export async function runSupervisor(root: string): Promise<void> {
       const tunEnabled = settings.TunEnabled !== false;
       const lanCfg = normalizeVirtualLanSettings(settings.VirtualLan);
       const hasDomestic = Boolean(settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim());
-      const wantLan = lanCfg.enabled && hasDomestic && Boolean(lanCfg.networkSecret) && isProcessElevated();
       const otherTuns = tunEnabled ? await detectConflictingTunsAsync(settings.TunName) : [];
       const physicalUp = tunEnabled
         ? Boolean(settings.PhysicalInterface) && isPhysicalAdapterUp(settings.PhysicalInterface)
         : true;
       const wantCore = tunEnabled ? physicalUp && otherTuns.length === 0 && isProcessElevated() : true;
+      const lanPlan = planVirtualLanRuntime(lanCfg, {
+        hasDomestic,
+        elevated: isProcessElevated(),
+        coreAllowed: wantCore,
+      });
+      const lanDirect = lanPlan.direct;
+      const wantLan = lanPlan.wantLan;
+      const wantLanRuntime = lanPlan.wantEasyTier;
+      const wantLanRelay = lanPlan.wantLanRelay;
 
       // Reload core on request (rules changed) without restarting supervisor/gateway.
       // The virtual LAN relay runs in its own process, so core restarts never cut EasyTier.
@@ -431,8 +441,7 @@ export async function runSupervisor(root: string): Promise<void> {
       // Manage the dedicated virtual LAN relay in its own sing-box process.
       // Keeping it separate from the main core means Sakura endpoint refreshes
       // and health-triggered core reloads can never cut the EasyTier tunnel.
-      const wantLanRuntime = wantLan && wantCore;
-      if (wantLanRuntime) {
+      if (wantLanRelay) {
         const relayKey = stableStringify({
           root,
           domestic: settings.DomesticUpstream || {},
@@ -467,9 +476,9 @@ export async function runSupervisor(root: string): Promise<void> {
         lanRelayHash = '';
         lanRelayRetryAt = Date.now() + 2000;
       }
-      if (lanRelayProc && (!wantLanRuntime || (relayDesiredHash && relayDesiredHash !== lanRelayHash))) {
+      if (lanRelayProc && (!wantLanRelay || (relayDesiredHash && relayDesiredHash !== lanRelayHash))) {
         log(
-          !wantLanRuntime
+          !wantLanRelay
             ? `Stopping virtual LAN relay (PID ${lanRelayProc.pid}).`
             : `Reloading virtual LAN relay (PID ${lanRelayProc.pid}) because relay settings changed.`,
         );
@@ -481,7 +490,7 @@ export async function runSupervisor(root: string): Promise<void> {
       }
 
       if (
-        wantLanRuntime &&
+        wantLanRelay &&
         !lanRelayProc &&
         coreProc &&
         !childDead(coreProc) &&
@@ -540,7 +549,7 @@ export async function runSupervisor(root: string): Promise<void> {
 
       if (!lanCfg.enabled) {
         lastLanError = null;
-      } else if (!hasDomestic) {
+      } else if (!lanDirect && !hasDomestic) {
         lastLanError = '虚拟局域网依赖国内代理（Reality）通道，请先配置国内代理。';
       } else if (!lanCfg.networkSecret) {
         lastLanError = '请先填写虚拟局域网密钥。';
@@ -548,10 +557,17 @@ export async function runSupervisor(root: string): Promise<void> {
         lastLanError = '虚拟局域网需要管理员权限创建虚拟网卡。';
       }
 
-      if (wantLan && !lanProc && coreProc && !childDead(coreProc) && Date.now() >= lanRetryAt) {
+      if (wantLanRuntime && !lanProc && Date.now() >= lanRetryAt) {
         try {
-          const relayReady = await probeTcpPort('127.0.0.1', lanCfg.relayPort, 400);
-          if (!relayReady) {
+          let readyToStart = true;
+          if (!lanDirect) {
+            if (!coreProc || childDead(coreProc)) {
+              readyToStart = false;
+            } else if (!(await probeTcpPort('127.0.0.1', lanCfg.relayPort, 400))) {
+              readyToStart = false;
+            }
+          }
+          if (!readyToStart) {
             lanRetryAt = Date.now() + 1000;
           } else {
             const etCore = resolveEasyTierCoreBinary(root);
@@ -584,7 +600,11 @@ export async function runSupervisor(root: string): Promise<void> {
             lanPinAttempts = 0;
             lanPinNextAt = Date.now() + 2500;
             lanPinned = false;
-            log(`EasyTier started (PID ${lanProc.pid}) via Reality relay 127.0.0.1:${lanCfg.relayPort}.`);
+            log(
+              lanDirect
+                ? `EasyTier started (PID ${lanProc.pid}) via direct ${buildEasyTierPeerUri(lanCfg)}.`
+                : `EasyTier started (PID ${lanProc.pid}) via Reality relay 127.0.0.1:${lanCfg.relayPort}.`,
+            );
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);

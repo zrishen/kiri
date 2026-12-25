@@ -307,6 +307,8 @@ export function App() {
   const isLanDirty =
     Boolean(lanConfig && savedLanConfig && !virtualLanConfigEquals(lanConfig, savedLanConfig));
   const lanEnabled = Boolean(snap?.virtualLan?.enabled);
+  const lanFormDirect = lanConfig?.transport === 'direct';
+  const lanAppliedDirect = (savedLanConfig ?? snap?.virtualLan?.config)?.transport === 'direct';
   const sakuraViaDomestic = Boolean(snap?.rules.sakuraViaDomestic);
 
   const showTransientStatus = useCallback((message: string, isError: boolean) => {
@@ -1083,7 +1085,12 @@ export function App() {
 
   const handleTestLan = async () => {
     const domestic = snap?.rules.domesticUpstream;
-    if (!domestic || !String((domestic as Record<string, unknown>).type || '').trim()) {
+    const appliedLan = savedLanConfigRef.current ?? snap?.virtualLan?.config ?? lanConfigRef.current;
+    const directMode = appliedLan?.transport === 'direct';
+    if (
+      !directMode &&
+      (!domestic || !String((domestic as Record<string, unknown>).type || '').trim())
+    ) {
       setLanTest({ status: 'error', message: '虚拟局域网依赖国内代理，请先在线路配置中填写。' });
       return;
     }
@@ -1106,6 +1113,14 @@ export function App() {
       }
       if (!lan.enabled) {
         setLanTest({ status: 'error', message: '虚拟局域网未启用，请先在概览页开启。' });
+        return;
+      }
+      if (directMode) {
+        setLanTest({ status: 'ok', message: '虚拟局域网已启用，直连模式暂未连接。' });
+        return;
+      }
+      if (!domestic || !String((domestic as Record<string, unknown>).type || '').trim()) {
+        setLanTest({ status: 'error', message: '虚拟局域网依赖国内代理，请先在线路配置中填写。' });
         return;
       }
       const res = await window.kiri.testDomesticUpstream(domestic);
@@ -1654,8 +1669,10 @@ export function App() {
                       </div>
                       <div className="switch-desc">
                         {lanEnabled && snap?.virtualLan?.running
-                          ? `纯中转 · ${snap.virtualLan.peers.length} 台在线`
-                          : '复用国内 Reality 组网'}
+                          ? `${lanAppliedDirect ? '直连' : '纯中转'} · ${snap.virtualLan.peers.length} 台在线`
+                          : lanAppliedDirect
+                            ? 'EasyTier 直连服务器'
+                            : '复用国内 Reality 组网'}
                       </div>
                     </div>
                     <button
@@ -1664,8 +1681,12 @@ export function App() {
                       aria-checked={lanEnabled}
                       aria-label="虚拟局域网"
                       className={`toggle-switch ${lanEnabled ? 'on' : ''}`}
-                      disabled={!canOperate || !snap?.mode.domesticConfigured}
-                      title={!snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内代理' : undefined}
+                      disabled={!canOperate || (!lanAppliedDirect && !snap?.mode.domesticConfigured)}
+                      title={
+                        !lanAppliedDirect && !snap?.mode.domesticConfigured
+                          ? '请先在「线路配置」中配置国内代理'
+                          : undefined
+                      }
                       onClick={() => void handleToggleLan()}
                     >
                       <span className="toggle-knob" />
@@ -2730,10 +2751,86 @@ export function App() {
                   </div>
 
                   <div className="card-hint" style={{ marginBottom: 12 }}>
-                    经上方「国内代理」通道中转，不暴露额外端口。
+                    {lanFormDirect
+                      ? `EasyTier 直连服务器 ${lanConfig.directProtocol.toUpperCase()} 监听，不经 sing-box 与国内代理中转。`
+                      : '经上方「国内代理」通道中转，不暴露额外端口。'}
                   </div>
 
                   <div className="form-grid">
+                    <div className="field" style={{ gridColumn: '1 / -1' }}>
+                      <span className="field-label" id="lan-transport-label">
+                        传输方式
+                      </span>
+                      <div
+                        className="seg-group"
+                        role="tablist"
+                        aria-labelledby="lan-transport-label"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={lanConfig.transport !== 'direct'}
+                          className={`seg-btn ${lanConfig.transport !== 'direct' ? 'active' : ''}`}
+                          onClick={() => setLanConfig({ ...lanConfig, transport: 'vless-relay' })}
+                        >
+                          中转（经国内代理）
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={lanFormDirect}
+                          className={`seg-btn ${lanFormDirect ? 'active' : ''}`}
+                          onClick={() => setLanConfig({ ...lanConfig, transport: 'direct' })}
+                        >
+                          直连（EasyTier {lanConfig.directProtocol.toUpperCase()}）
+                        </button>
+                      </div>
+                      <div className="card-hint" style={{ marginTop: 4 }}>
+                        直连模式绕过 sing-box 与国内代理，需服务器开放 EasyTier{' '}
+                        {lanConfig.directProtocol.toUpperCase()} 端口
+                      </div>
+                    </div>
+                    {lanFormDirect && (
+                      <>
+                        <div className="field">
+                          <label className="field-label" htmlFor="lan-direct-address">
+                            服务器地址
+                          </label>
+                          <input
+                            id="lan-direct-address"
+                            className="input"
+                            value={lanConfig.directAddress}
+                            onChange={(e) =>
+                              setLanConfig({ ...lanConfig, directAddress: e.target.value })
+                            }
+                            placeholder="106.52.205.122"
+                            spellCheck={false}
+                          />
+                        </div>
+                        <div className="field">
+                          <label className="field-label" htmlFor="lan-direct-port">
+                            服务器端口
+                          </label>
+                          <input
+                            id="lan-direct-port"
+                            className="input"
+                            type="number"
+                            min={1024}
+                            max={65535}
+                            step={1}
+                            value={lanConfig.directPort}
+                            onChange={(e) => {
+                              const port = Number.parseInt(e.target.value, 10);
+                              setLanConfig({
+                                ...lanConfig,
+                                directPort: Number.isFinite(port) ? port : 0,
+                              });
+                            }}
+                            spellCheck={false}
+                          />
+                        </div>
+                      </>
+                    )}
                     <div className="field">
                       <label className="field-label" htmlFor="lan-network-name">
                         网络名称

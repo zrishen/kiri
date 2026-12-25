@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { GatewaySettings } from '../shared/types';
 import { protectSecretFile, stableStringify } from './atomic-fs';
-import { normalizeVirtualLanSettings } from './easytier';
+import { normalizeVirtualLanSettings, virtualLanUsesRelay } from './easytier';
 import { resolveSingBoxBinary } from './settings';
 
 const LAN_RELAY_DNS = '223.5.5.5';
@@ -34,6 +34,9 @@ export function buildLanRelayConfig(
   const virtualLan = normalizeVirtualLanSettings(settings.VirtualLan);
   if (!virtualLan.enabled) {
     throw new Error('虚拟局域网未启用。');
+  }
+  if (!virtualLanUsesRelay(virtualLan)) {
+    throw new Error('虚拟局域网直连模式不需要本地中转。');
   }
 
   const bindIface = String(settings.PhysicalInterface || '').trim();

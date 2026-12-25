@@ -1,5 +1,7 @@
 export type ProxyMode = 'Rule' | 'Direct' | 'Domestic' | 'Foreign';
 export type DefaultRoute = 'direct' | 'domestic' | 'foreign' | 'geoip';
+export type VirtualLanTransport = 'vless-relay' | 'direct';
+export type VirtualLanDirectProtocol = 'udp' | 'tcp';
 
 export interface VirtualLanSettings {
   enabled: boolean;
@@ -13,6 +15,10 @@ export interface VirtualLanSettings {
   remoteAddress: string;
   remotePort: number;
   rpcPort: number;
+  transport: VirtualLanTransport;
+  directAddress: string;
+  directPort: number;
+  directProtocol: VirtualLanDirectProtocol;
 }
 
 export interface VirtualLanPeer {

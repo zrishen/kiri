@@ -1,9 +1,15 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { protectSecretFile, writeTextAtomic } from './atomic-fs';
-import { VirtualLanPeer, VirtualLanSettings } from '../shared/types';
+import {
+  VirtualLanDirectProtocol,
+  VirtualLanPeer,
+  VirtualLanSettings,
+  VirtualLanTransport,
+} from '../shared/types';
 
 export const DEFAULT_VIRTUAL_LAN: VirtualLanSettings = {
   enabled: false,
@@ -17,6 +23,10 @@ export const DEFAULT_VIRTUAL_LAN: VirtualLanSettings = {
   remoteAddress: '127.0.0.1',
   remotePort: 11010,
   rpcPort: 15888,
+  transport: 'vless-relay',
+  directAddress: '106.52.205.122',
+  directPort: 11010,
+  directProtocol: 'udp',
 };
 
 function sanitizePort(val: unknown, fallback: number): number {
@@ -28,6 +38,8 @@ function sanitizePort(val: unknown, fallback: number): number {
 export function normalizeVirtualLanSettings(raw?: Partial<VirtualLanSettings> | null): VirtualLanSettings {
   const src = raw && typeof raw === 'object' ? raw : {};
   const defaultHost = os.hostname() || 'kiri-win';
+  const transport: VirtualLanTransport = src.transport === 'direct' ? 'direct' : 'vless-relay';
+  const directProtocol: VirtualLanDirectProtocol = src.directProtocol === 'tcp' ? 'tcp' : 'udp';
   return {
     enabled: Boolean(src.enabled),
     networkName: String(src.networkName ?? DEFAULT_VIRTUAL_LAN.networkName).trim() || DEFAULT_VIRTUAL_LAN.networkName,
@@ -40,11 +52,19 @@ export function normalizeVirtualLanSettings(raw?: Partial<VirtualLanSettings> | 
     remoteAddress: String(src.remoteAddress ?? DEFAULT_VIRTUAL_LAN.remoteAddress).trim() || DEFAULT_VIRTUAL_LAN.remoteAddress,
     remotePort: sanitizePort(src.remotePort, DEFAULT_VIRTUAL_LAN.remotePort),
     rpcPort: sanitizePort(src.rpcPort, DEFAULT_VIRTUAL_LAN.rpcPort),
+    transport,
+    directAddress:
+      String(src.directAddress ?? DEFAULT_VIRTUAL_LAN.directAddress).trim() ||
+      DEFAULT_VIRTUAL_LAN.directAddress,
+    directPort: sanitizePort(src.directPort, DEFAULT_VIRTUAL_LAN.directPort),
+    directProtocol,
   };
 }
 
 const IPV4_OR_CIDR_RE = /^(\d{1,3}\.){3}\d{1,3}(\/([1-9]|[12]\d|3[0-2]))?$/;
 const CIDR_RE = /^(\d{1,3}\.){3}\d{1,3}\/([1-9]|[12]\d|3[0-2])$/;
+const HOSTNAME_RE =
+  /^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 
 function getSubnetPrefix(cidr: string): number | null {
   const match = CIDR_RE.exec(String(cidr || '').trim());
@@ -59,7 +79,77 @@ function isValidIpv4Parts(ipWithOptionalMask: string): boolean {
   });
 }
 
+function isValidDirectAddress(address: string): boolean {
+  const value = String(address || '').trim();
+  if (!value || value.length > 253) return false;
+  if (isIP(value)) return true;
+  return HOSTNAME_RE.test(value);
+}
+
+export function virtualLanUsesRelay(
+  lan: Pick<VirtualLanSettings, 'transport'> | null | undefined,
+): boolean {
+  return lan?.transport !== 'direct';
+}
+
+export interface VirtualLanRuntimePlanInput {
+  hasDomestic: boolean;
+  elevated: boolean;
+  coreAllowed: boolean;
+}
+
+export interface VirtualLanRuntimePlan {
+  direct: boolean;
+  wantLan: boolean;
+  wantEasyTier: boolean;
+  wantLanRelay: boolean;
+}
+
+/**
+ * Decides which Virtual LAN runtime pieces should run for the current config.
+ * Direct mode only needs EasyTier itself; relay mode keeps depending on the
+ * domestic Reality upstream and the main sing-box core as before.
+ */
+export function planVirtualLanRuntime(
+  lan: VirtualLanSettings,
+  options: VirtualLanRuntimePlanInput,
+): VirtualLanRuntimePlan {
+  const direct = lan.transport === 'direct';
+  const wantLan =
+    lan.enabled &&
+    Boolean(lan.networkSecret) &&
+    options.elevated &&
+    (direct || options.hasDomestic);
+  return {
+    direct,
+    wantLan,
+    wantEasyTier: wantLan && (direct || options.coreAllowed),
+    wantLanRelay: wantLan && !direct && options.coreAllowed,
+  };
+}
+
 export function validateVirtualLanSettings(raw: Partial<VirtualLanSettings>): VirtualLanSettings {
+  const rawRecord = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const rawTransport = rawRecord.transport;
+  if (
+    rawTransport !== undefined &&
+    rawTransport !== null &&
+    rawTransport !== '' &&
+    rawTransport !== 'vless-relay' &&
+    rawTransport !== 'direct'
+  ) {
+    throw new Error('虚拟局域网传输模式无效（仅支持 vless-relay 或 direct）。');
+  }
+  const rawProtocol = rawRecord.directProtocol;
+  if (
+    rawProtocol !== undefined &&
+    rawProtocol !== null &&
+    rawProtocol !== '' &&
+    rawProtocol !== 'udp' &&
+    rawProtocol !== 'tcp'
+  ) {
+    throw new Error('虚拟局域网直连协议无效（仅支持 udp 或 tcp）。');
+  }
   const cfg = normalizeVirtualLanSettings(raw);
   if (!/^[A-Za-z0-9._-]{1,64}$/.test(cfg.networkName)) {
     throw new Error('网络名称仅支持字母、数字、点、横线和下划线（1~64 位）。');
@@ -86,6 +176,9 @@ export function validateVirtualLanSettings(raw: Partial<VirtualLanSettings>): Vi
   }
   if (cfg.relayPort === cfg.rpcPort) {
     throw new Error('本地中转端口与 RPC 端口不能相同。');
+  }
+  if (!isValidDirectAddress(cfg.directAddress)) {
+    throw new Error(`直连服务器地址无效：${cfg.directAddress}`);
   }
   return cfg;
 }
@@ -127,6 +220,17 @@ function tomlEscape(val: string): string {
     });
 }
 
+export function buildEasyTierPeerUri(lan: VirtualLanSettings): string {
+  if (lan.transport === 'direct') {
+    const host =
+      lan.directAddress.includes(':') && !lan.directAddress.startsWith('[')
+        ? `[${lan.directAddress}]`
+        : lan.directAddress;
+    return `${lan.directProtocol}://${host}:${lan.directPort}`;
+  }
+  return `tcp://127.0.0.1:${lan.relayPort}`;
+}
+
 export function buildEasyTierConfigToml(lan: VirtualLanSettings): string {
   const lines: string[] = [
     `instance_name = "${tomlEscape(lan.networkName)}"`,
@@ -144,7 +248,7 @@ export function buildEasyTierConfigToml(lan: VirtualLanSettings): string {
     'listeners = []',
     '',
     '[[peer]]',
-    `uri = "tcp://127.0.0.1:${lan.relayPort}"`,
+    `uri = "${tomlEscape(buildEasyTierPeerUri(lan))}"`,
     '',
     '[network_identity]',
     `network_name = "${tomlEscape(lan.networkName)}"`,

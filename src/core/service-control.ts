@@ -18,6 +18,7 @@ import {
   queryEasyTierPeers,
   resolveEasyTierCoreBinary,
   validateVirtualLanSettings,
+  virtualLanUsesRelay,
 } from './easytier';
 import { LatencySelector, loadSelectionState, saveSelectionState } from './latency-selector';
 import { recordNodeDelayResult } from './node-delays';
@@ -1825,14 +1826,16 @@ export async function saveAndApplyVirtualLan(
   if (reservedPorts.has(clean.relayPort) || reservedPorts.has(clean.rpcPort)) {
     return { ok: false, message: '虚拟局域网端口不能与 Kiri 网关或核心端口冲突。' };
   }
+  const usesRelay = virtualLanUsesRelay(clean);
   const hasDomestic = Boolean(settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim());
-  if (clean.enabled && !hasDomestic) {
+  if (clean.enabled && usesRelay && !hasDomestic) {
     return { ok: false, message: '请先配置「国内代理」（Reality 通道），虚拟局域网依赖它进行纯中转。' };
   }
   if (clean.enabled && !fs.existsSync(resolveEasyTierCoreBinary(root))) {
     return { ok: false, message: '未找到内置 easytier-core.exe，请先执行 npm run install:core。' };
   }
 
+  const previousLan = normalizeVirtualLanSettings(settings.VirtualLan);
   const wasEnabled = Boolean(settings.VirtualLan?.enabled);
   const status = readJsonSafe<{ Phase?: string }>(path.join(root, 'state', 'status.json'), {});
   const isRunning =
@@ -1851,7 +1854,7 @@ export async function saveAndApplyVirtualLan(
   updateLocalSettings(root, { VirtualLan: clean });
   appendRotatingLog(
     path.join(root, 'logs', 'gui.log'),
-    `Action: saveAndApplyVirtualLan(enabled=${clean.enabled}, network=${clean.networkName})`,
+    `Action: saveAndApplyVirtualLan(enabled=${clean.enabled}, transport=${clean.transport}, network=${clean.networkName})`,
   );
 
   if (!isRunning) {
@@ -1872,12 +1875,22 @@ export async function saveAndApplyVirtualLan(
     }
   }
 
-  // Reload sing-box core for TUN exclusion changes and restart EasyTier + its relay cleanly
-  writeTextAtomic(path.join(root, 'state', 'core-reload.request'), 'reload\n');
+  // Only reload the main core when its TUN exclusion inputs changed; transport
+  // and server address changes only affect EasyTier and the dedicated relay.
+  if (
+    previousLan.enabled !== clean.enabled ||
+    (clean.enabled && previousLan.subnetCidr !== clean.subnetCidr)
+  ) {
+    writeTextAtomic(path.join(root, 'state', 'core-reload.request'), 'reload\n');
+  }
   writeTextAtomic(path.join(root, 'state', 'lan-reload.request'), 'reload\n');
   return {
     ok: true,
-    message: clean.enabled ? '虚拟局域网已保存，正在通过 Reality 通道连接…' : '虚拟局域网已关闭。',
+    message: clean.enabled
+      ? clean.transport === 'direct'
+        ? `虚拟局域网已保存，正在直连 EasyTier ${clean.directProtocol.toUpperCase()}…`
+        : '虚拟局域网已保存，正在通过 Reality 通道连接…'
+      : '虚拟局域网已关闭。',
   };
 }
 

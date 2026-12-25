@@ -6,11 +6,14 @@ import { formatVirtualLanRoute, virtualLanConfigEquals } from '../src/shared/vir
 import { generateSingBoxConfig } from '../src/core/config-generator';
 import {
   buildEasyTierConfigToml,
+  buildEasyTierPeerUri,
   getEasyTierSpawnArgs,
   normalizeVirtualLanSettings,
   parseEasyTierPeersJson,
+  planVirtualLanRuntime,
   redactEasyTierLogLine,
   validateVirtualLanSettings,
+  virtualLanUsesRelay,
 } from '../src/core/easytier';
 import { DEFAULT_SETTINGS, loadSettings, updateLocalSettings } from '../src/core/settings';
 import { saveAndApplyVirtualLan } from '../src/core/service-control';
@@ -92,6 +95,241 @@ afterEach(() => {
 });
 
 describe('virtual-lan (EasyTier over Reality relay)', () => {
+  it('keeps legacy configs on the vless-relay transport and fills direct defaults', () => {
+    const legacy = normalizeVirtualLanSettings({
+      enabled: true,
+      networkName: 'kiri-lan',
+      networkSecret: 'secret-123',
+      hostname: 'my-pc',
+    });
+    expect(legacy.transport).toBe('vless-relay');
+    expect(legacy.directAddress).toBe('106.52.205.122');
+    expect(legacy.directPort).toBe(11010);
+    expect(legacy.directProtocol).toBe('udp');
+    expect(virtualLanUsesRelay(legacy)).toBe(true);
+    expect(buildEasyTierPeerUri(legacy)).toBe('tcp://127.0.0.1:11011');
+    expect(buildEasyTierConfigToml(legacy)).toContain('uri = "tcp://127.0.0.1:11011"');
+    expect(buildEasyTierConfigToml(legacy)).not.toContain('106.52.205.122');
+
+    const root = createTestRoot(true);
+    const loaded = loadSettings(root, false);
+    expect(loaded.VirtualLan?.transport).toBe('vless-relay');
+    expect(loaded.VirtualLan?.directAddress).toBe('106.52.205.122');
+  });
+
+  it('builds direct EasyTier TOML pointing at the configured server endpoint', () => {
+    const cfg = validateVirtualLanSettings({
+      enabled: true,
+      networkName: 'kiri-lan',
+      networkSecret: 'my-secret-token',
+      hostname: 'my-pc',
+      ipv4: '10.144.144.3',
+      subnetCidr: '10.144.144.0/24',
+      devName: 'kiri-lan',
+      transport: 'direct',
+      directAddress: '106.52.205.122',
+      directPort: 11010,
+      directProtocol: 'udp',
+    });
+    expect(virtualLanUsesRelay(cfg)).toBe(false);
+    expect(buildEasyTierPeerUri(cfg)).toBe('udp://106.52.205.122:11010');
+    const toml = buildEasyTierConfigToml(cfg);
+    expect(toml).toContain('uri = "udp://106.52.205.122:11010"');
+    expect(toml).not.toContain('tcp://127.0.0.1:11011');
+    expect(toml).toContain('listeners = []');
+    expect(toml).toContain('ipv4 = "10.144.144.3/24"');
+    expect(toml).toContain('dev_name = "kiri-lan"');
+    expect(toml).toContain('network_name = "kiri-lan"');
+    expect(toml).toContain('network_secret = "my-secret-token"');
+    expect(toml).toContain('disable_p2p = true');
+    expect(toml).toContain('disable_udp_hole_punching = true');
+    expect(toml).toContain('disable_ipv6 = true');
+    expect(toml).toContain('private_mode = true');
+
+    const custom = validateVirtualLanSettings({
+      ...cfg,
+      directAddress: 'vpn.example.com',
+      directPort: 12010,
+      directProtocol: 'tcp',
+    });
+    expect(buildEasyTierPeerUri(custom)).toBe('tcp://vpn.example.com:12010');
+    expect(buildEasyTierConfigToml(custom)).toContain('uri = "tcp://vpn.example.com:12010"');
+  });
+
+  it('validates direct transport fields and rejects invalid values', () => {
+    const base = normalizeVirtualLanSettings({
+      enabled: true,
+      networkSecret: 'secret-123',
+      hostname: 'my-pc',
+      transport: 'direct',
+    });
+    expect(() =>
+      validateVirtualLanSettings({
+        ...base,
+        directAddress: 'bad address',
+      }),
+    ).toThrow(/地址/);
+    expect(() =>
+      validateVirtualLanSettings({
+        ...base,
+        transport: 'carrier-pigeon' as unknown as typeof base.transport,
+      }),
+    ).toThrow(/传输模式/);
+    expect(() =>
+      validateVirtualLanSettings({
+        ...base,
+        directProtocol: 'quic' as unknown as typeof base.directProtocol,
+      }),
+    ).toThrow(/协议/);
+    expect(
+      validateVirtualLanSettings({
+        ...base,
+        directAddress: '106.52.205.122',
+        directPort: 11010,
+        directProtocol: 'udp',
+      }).directAddress,
+    ).toBe('106.52.205.122');
+  });
+
+  it('plans direct mode without domestic proxy or lan-relay and restores relay mode', () => {
+    const direct = normalizeVirtualLanSettings({
+      enabled: true,
+      networkSecret: 'secret-123',
+      hostname: 'my-pc',
+      transport: 'direct',
+    });
+    const directPlan = planVirtualLanRuntime(direct, {
+      hasDomestic: false,
+      elevated: true,
+      coreAllowed: false,
+    });
+    expect(directPlan).toEqual({
+      direct: true,
+      wantLan: true,
+      wantLanRelay: false,
+      wantEasyTier: true,
+    });
+
+    const relay = normalizeVirtualLanSettings({
+      ...direct,
+      transport: 'vless-relay',
+    });
+    expect(
+      planVirtualLanRuntime(relay, {
+        hasDomestic: false,
+        elevated: true,
+        coreAllowed: true,
+      }),
+    ).toMatchObject({ wantLan: false, wantLanRelay: false, wantEasyTier: false });
+    expect(
+      planVirtualLanRuntime(relay, {
+        hasDomestic: true,
+        elevated: true,
+        coreAllowed: true,
+      }),
+    ).toEqual({
+      direct: false,
+      wantLan: true,
+      wantLanRelay: true,
+      wantEasyTier: true,
+    });
+    expect(
+      planVirtualLanRuntime(relay, {
+        hasDomestic: true,
+        elevated: true,
+        coreAllowed: false,
+      }),
+    ).toMatchObject({ wantLan: true, wantLanRelay: false, wantEasyTier: false });
+  });
+
+  it('refuses to build a lan-relay config in direct mode and restores relay fallback', () => {
+    const root = createTestRoot(true);
+    const settings = loadSettings(root, false);
+    const directSettings = {
+      ...settings,
+      VirtualLan: { ...settings.VirtualLan, transport: 'direct' as const },
+    };
+    expect(() => buildLanRelayConfig(root, directSettings)).toThrow(/直连模式/);
+
+    const fallbackSettings = {
+      ...settings,
+      VirtualLan: { ...settings.VirtualLan, transport: 'vless-relay' as const },
+    };
+    const relay = buildLanRelayConfig(root, fallbackSettings);
+    expect(relay.inbounds).toEqual([
+      {
+        type: 'direct',
+        tag: 'lan-relay-in',
+        listen: '127.0.0.1',
+        listen_port: 11011,
+        override_address: '127.0.0.1',
+        override_port: 11010,
+      },
+    ]);
+    expect(
+      buildEasyTierConfigToml(normalizeVirtualLanSettings(fallbackSettings.VirtualLan)),
+    ).toContain('uri = "tcp://127.0.0.1:11011"');
+  });
+
+  it('persists direct transport fields through settings.local.json', async () => {
+    const root = createTestRoot(false);
+    const settings = loadSettings(root, false);
+    const cfg = validateVirtualLanSettings({
+      ...settings.VirtualLan,
+      enabled: false,
+      networkSecret: 'secret-123',
+      transport: 'direct',
+      directAddress: '106.52.205.122',
+      directPort: 11010,
+      directProtocol: 'udp',
+    });
+    const res = await saveAndApplyVirtualLan(root, cfg);
+    expect(res.ok).toBe(true);
+    const local = JSON.parse(
+      fs.readFileSync(path.join(root, 'config', 'settings.local.json'), 'utf-8'),
+    );
+    expect(local.VirtualLan).toMatchObject({
+      transport: 'direct',
+      directAddress: '106.52.205.122',
+      directPort: 11010,
+      directProtocol: 'udp',
+    });
+    const reloaded = loadSettings(root, false);
+    expect(reloaded.VirtualLan?.transport).toBe('direct');
+    expect(buildEasyTierConfigToml(normalizeVirtualLanSettings(reloaded.VirtualLan))).toContain(
+      'uri = "udp://106.52.205.122:11010"',
+    );
+
+    const invalid = await saveAndApplyVirtualLan(root, {
+      ...cfg,
+      directAddress: 'not a host',
+    });
+    expect(invalid.ok).toBe(false);
+    expect(invalid.message).toContain('地址');
+  });
+
+  it('keeps TUN exclusion and no lan-relay inbound in direct mode', async () => {
+    const root = createTestRoot(false);
+    const settings = loadSettings(root, false);
+    updateLocalSettings(root, {
+      VirtualLan: validateVirtualLanSettings({
+        ...settings.VirtualLan,
+        enabled: true,
+        networkSecret: 'secret-123',
+        transport: 'direct',
+      }),
+    });
+    const { configPath } = await generateSingBoxConfig(root, {
+      skipAdapterCheck: true,
+      directDnsOverride: '223.5.5.5',
+    });
+    const cfg = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+    const relayIn = cfg.inbounds.find((i: { tag?: string }) => i.tag === 'lan-relay-in');
+    expect(relayIn).toBeUndefined();
+    const tunIn = cfg.inbounds.find((i: { tag?: string }) => i.tag === 'tun-in');
+    expect(tunIn.route_exclude_address).toContain('10.144.144.0/24');
+  });
+
   it('escapes TOML control characters and rejects newlines in validated fields', () => {
     const cfg = normalizeVirtualLanSettings({
       enabled: true,
@@ -239,6 +477,10 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
     expect(virtualLanConfigEquals(base, { ...base })).toBe(true);
     expect(virtualLanConfigEquals(base, { ...base, ipv4: '10.144.144.3' })).toBe(false);
     expect(virtualLanConfigEquals(base, { ...base, enabled: false })).toBe(false);
+    expect(virtualLanConfigEquals(base, { ...base, transport: 'direct' })).toBe(false);
+    expect(virtualLanConfigEquals(base, { ...base, directAddress: '1.2.3.4' })).toBe(false);
+    expect(virtualLanConfigEquals(base, { ...base, directPort: 12010 })).toBe(false);
+    expect(virtualLanConfigEquals(base, { ...base, directProtocol: 'tcp' })).toBe(false);
     expect(virtualLanConfigEquals(base, null)).toBe(false);
     expect(virtualLanConfigEquals(null, null)).toBe(true);
   });

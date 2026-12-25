@@ -21,7 +21,11 @@ export function virtualLanConfigEquals(
     a.relayPort === b.relayPort &&
     a.remoteAddress === b.remoteAddress &&
     a.remotePort === b.remotePort &&
-    a.rpcPort === b.rpcPort
+    a.rpcPort === b.rpcPort &&
+    a.transport === b.transport &&
+    a.directAddress === b.directAddress &&
+    a.directPort === b.directPort &&
+    a.directProtocol === b.directProtocol
   );
 }
 
