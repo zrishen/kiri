@@ -22,7 +22,10 @@ import {
   virtualLanUsesRelay,
 } from '../src/core/easytier';
 import { DEFAULT_SETTINGS, loadSettings, updateLocalSettings } from '../src/core/settings';
-import { saveAndApplyVirtualLan } from '../src/core/service-control';
+import {
+  saveAndApplyVirtualLan,
+  shouldReloadMainCoreForVirtualLanChange,
+} from '../src/core/service-control';
 import { buildLanRelayConfig, hashLanRelayConfig, writeLanRelayConfig } from '../src/core/lan-relay';
 
 const tempDirs: string[] = [];
@@ -334,7 +337,7 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
     expect(invalid.message).toContain('地址');
   });
 
-  it('keeps TUN exclusion and no lan-relay inbound in direct mode', async () => {
+  it('keeps TUN exclusion (subnet + direct server) and no lan-relay inbound in direct mode', async () => {
     const root = createTestRoot(false);
     const settings = loadSettings(root, false);
     updateLocalSettings(root, {
@@ -343,6 +346,7 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
         enabled: true,
         networkSecret: 'secret-123',
         transport: 'direct',
+        directAddress: '106.52.205.122',
       }),
     });
     const { configPath } = await generateSingBoxConfig(root, {
@@ -355,6 +359,49 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
     expect(relayIn).toBeUndefined();
     const tunIn = cfg.inbounds.find((i: { tag?: string }) => i.tag === 'tun-in');
     expect(tunIn.route_exclude_address).toContain('10.144.144.0/24');
+    expect(tunIn.route_exclude_address).toContain('106.52.205.122/32');
+    const rules = cfg.route.rules as Array<{
+      action?: string;
+      ip_cidr?: string[];
+      outbound?: string;
+    }>;
+    const directServerRuleIdx = rules.findIndex(
+      (r) => Array.isArray(r.ip_cidr) && r.ip_cidr.includes('106.52.205.122/32') && r.outbound === 'direct',
+    );
+    const sniffIdx = rules.findIndex((r) => r.action === 'sniff');
+    expect(directServerRuleIdx).toBeGreaterThanOrEqual(0);
+    expect(directServerRuleIdx).toBeLessThan(sniffIdx);
+
+    // Hostname directAddress gets early direct DNS + route rules before clash_mode
+    updateLocalSettings(root, {
+      VirtualLan: validateVirtualLanSettings({
+        ...settings.VirtualLan,
+        enabled: true,
+        networkSecret: 'secret-123',
+        transport: 'direct',
+        directAddress: 'lan-server.example.com',
+      }),
+    });
+    const { configPath: domainCfgPath } = await generateSingBoxConfig(root, {
+      skipAdapterCheck: true,
+      skipSingBoxCheck: !hasSingBoxBinary,
+      directDnsOverride: '223.5.5.5',
+    });
+    const domainCfg = JSON.parse(fs.readFileSync(domainCfgPath, 'utf-8'));
+    const dnsRules = domainCfg.dns.rules as Array<{ domain?: string[]; clash_mode?: string; server?: string }>;
+    const dnsIdx = dnsRules.findIndex(
+      (r) => Array.isArray(r.domain) && r.domain.includes('lan-server.example.com') && r.server === 'direct-dns',
+    );
+    const dnsForeignIdx = dnsRules.findIndex((r) => r.clash_mode === 'Foreign');
+    expect(dnsIdx).toBeGreaterThanOrEqual(0);
+    expect(dnsIdx).toBeLessThan(dnsForeignIdx);
+    const routeRules = domainCfg.route.rules as Array<{ domain?: string[]; clash_mode?: string; outbound?: string }>;
+    const routeIdx = routeRules.findIndex(
+      (r) => Array.isArray(r.domain) && r.domain.includes('lan-server.example.com') && r.outbound === 'direct',
+    );
+    const routeForeignIdx = routeRules.findIndex((r) => r.clash_mode === 'Foreign');
+    expect(routeIdx).toBeGreaterThanOrEqual(0);
+    expect(routeIdx).toBeLessThan(routeForeignIdx);
   });
 
   it('silently falls back legacy hysteria2/tuic configs to direct on load and rejects them on save', () => {
@@ -431,7 +478,9 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
     expect(virtualLanUsesP2p(directOff)).toBe(false);
     const tomlOff = buildEasyTierConfigToml(directOff);
     expect(tomlOff).toContain('listeners = []');
-    expect(tomlOff).toContain('bind_device = false');
+    // Direct mode always enables bind_device so EasyTier traffic to the public
+    // server bypasses Kiri TUN even when P2P is disabled.
+    expect(tomlOff).toContain('bind_device = true');
     expect(tomlOff).toContain('disable_p2p = true');
     expect(tomlOff).toContain('disable_udp_hole_punching = true');
     expect(tomlOff).not.toContain('disable_sym_hole_punching');
@@ -509,6 +558,23 @@ describe('virtual-lan (EasyTier over Reality relay)', () => {
     expect(res.ok).toBe(true);
     expect(fs.existsSync(path.join(root, 'state', 'lan-reload.request'))).toBe(true);
     expect(fs.existsSync(path.join(root, 'state', 'core-reload.request'))).toBe(false);
+
+    // Verify TUN vs non-TUN main-core reload policy across all LAN config changes.
+    const baseDirect = normalizeVirtualLanSettings({
+      enabled: true,
+      networkSecret: 'secret-123',
+      transport: 'direct',
+      directAddress: '106.52.205.122',
+      subnetCidr: '10.144.144.0/24',
+      enableP2p: false,
+    });
+    expect(shouldReloadMainCoreForVirtualLanChange(false, baseDirect, { ...baseDirect, enabled: false })).toBe(false);
+    expect(shouldReloadMainCoreForVirtualLanChange(true, baseDirect, { ...baseDirect, enabled: false })).toBe(true);
+    expect(shouldReloadMainCoreForVirtualLanChange(true, baseDirect, { ...baseDirect, directAddress: '106.52.205.123' })).toBe(true);
+    expect(shouldReloadMainCoreForVirtualLanChange(true, baseDirect, { ...baseDirect, transport: 'vless-relay' })).toBe(true);
+    expect(shouldReloadMainCoreForVirtualLanChange(true, baseDirect, { ...baseDirect, subnetCidr: '10.145.0.0/24' })).toBe(true);
+    // Changing P2P or port does not affect TUN exclusion CIDRs -> no main core reload.
+    expect(shouldReloadMainCoreForVirtualLanChange(true, baseDirect, { ...baseDirect, enableP2p: true, directPort: 11012 })).toBe(false);
   });
 
   it('escapes TOML control characters and rejects newlines in validated fields', () => {

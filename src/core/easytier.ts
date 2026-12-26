@@ -255,6 +255,11 @@ export function buildEasyTierPeerUri(lan: VirtualLanSettings): string {
 
 export function buildEasyTierConfigToml(lan: VirtualLanSettings): string {
   const effectiveP2p = virtualLanUsesP2p(lan);
+  // Direct mode talks to a public EasyTier server (and optionally peers);
+  // bind_device bypasses Kiri's own WinTun so EasyTier packets are never
+  // hijacked and double-encapsulated by sing-box TUN. vless-relay connects to
+  // 127.0.0.1 loopback and must keep bind_device = false.
+  const bindDevice = lan.transport === 'direct';
   const lines: string[] = [
     `instance_name = "${tomlEscape(lan.networkName)}"`,
     `hostname = "${tomlEscape(lan.hostname)}"`,
@@ -281,16 +286,15 @@ export function buildEasyTierConfigToml(lan: VirtualLanSettings): string {
     `dev_name = "${tomlEscape(lan.devName)}"`,
     'multi_thread = true',
     'latency_first = true',
+    `bind_device = ${bindDevice ? 'true' : 'false'}`,
     ...(effectiveP2p
       ? [
-          'bind_device = true',
           'disable_p2p = false',
           'disable_udp_hole_punching = false',
           'disable_sym_hole_punching = true',
           'disable_upnp = true',
         ]
       : [
-          'bind_device = false',
           'disable_p2p = true',
           'disable_udp_hole_punching = true',
         ]),

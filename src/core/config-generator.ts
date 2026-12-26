@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
@@ -138,6 +139,14 @@ export async function generateSingBoxConfig(
   }
   const hasDomestic = Boolean(domesticType);
   const virtualLan = normalizeVirtualLanSettings(settings.VirtualLan);
+  const directLanHost =
+    virtualLan.enabled && virtualLan.transport === 'direct'
+      ? String(virtualLan.directAddress || '').trim()
+      : '';
+  const directLanIpVer = directLanHost ? net.isIP(directLanHost) : 0;
+  const directLanCidr =
+    directLanIpVer === 4 ? `${directLanHost}/32` : directLanIpVer === 6 ? `${directLanHost}/128` : '';
+  const directLanDomain = directLanHost && directLanIpVer === 0 ? directLanHost : '';
   const effectiveDefaultRoute = normalizeDefaultRoute(settings.DefaultRoute, hasDomestic);
   const chainDomestic = Boolean(settings.SakuraViaDomestic) && hasDomestic;
   const geoIpFallback = effectiveDefaultRoute === 'geoip' && hasDomestic;
@@ -195,6 +204,9 @@ export async function generateSingBoxConfig(
   const dnsRules: Array<Record<string, unknown>> = [
     { query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
     { domain_suffix: ['lan', 'local', 'arpa'], action: 'route', server: directDnsServer },
+    ...(directLanDomain
+      ? [{ domain: [directLanDomain], action: 'route', server: directDnsServer }]
+      : []),
     { clash_mode: 'Direct', action: 'route', server: directDnsServer },
     { clash_mode: 'Domestic', action: 'route', server: 'china-dns' },
     { clash_mode: 'Foreign', action: 'route', server: 'remote-dns' },
@@ -222,11 +234,16 @@ export async function generateSingBoxConfig(
   const routeRules: Array<Record<string, unknown>> = [
     { inbound: ['dns-in'], action: 'hijack-dns' },
     { port: 53, action: 'hijack-dns' },
+    // Short-circuit private IPs and direct Virtual LAN endpoints before sniff
+    // so server-speaks-first TCP protocols (SSH/RDP/DB/SMB) and EasyTier never
+    // pay a 300ms sniff wait or get encapsulated through a proxy.
+    { ip_is_private: true, action: 'route', outbound: 'direct' },
+    ...(directLanCidr ? [{ ip_cidr: [directLanCidr], action: 'route', outbound: 'direct' }] : []),
     { action: 'sniff', timeout: '300ms' },
   ];
   routeRules.push(
-    { ip_is_private: true, action: 'route', outbound: 'direct' },
     { domain_suffix: ['lan', 'local'], action: 'route', outbound: 'direct' },
+    ...(directLanDomain ? [{ domain: [directLanDomain], action: 'route', outbound: 'direct' }] : []),
     // Pin the health-check download probe to the selected foreign node so it
     // cannot fall through to the Rule-mode domestic fallback.
     { domain_suffix: [HEALTH_CHECK_DOWNLOAD_DOMAIN], action: 'route', outbound: 'sakura' },
@@ -357,6 +374,7 @@ export async function generateSingBoxConfig(
       ...DEFAULT_TUN_EXCLUDE_ADDRESSES,
       ...extraTunExcludeAddress,
       ...(virtualLan.enabled && virtualLan.subnetCidr ? [virtualLan.subnetCidr] : []),
+      ...(directLanCidr ? [directLanCidr] : []),
     ]),
   );
 

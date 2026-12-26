@@ -92,6 +92,11 @@ export interface TrojanOutbound {
     enabled: boolean;
     server_name: string;
     insecure: boolean;
+    alpn?: string[];
+    utls?: {
+      enabled: boolean;
+      fingerprint: string;
+    };
   };
 }
 
@@ -248,8 +253,28 @@ export function parseTrojanUri(line: string, index: number): { outbound: TrojanO
   const sni = parsed.searchParams.get('sni') || parsed.searchParams.get('peer') || host;
   const allowInsecure = (parsed.searchParams.get('allowInsecure') || '0').toLowerCase();
   const insecure = allowInsecure === '1' || allowInsecure === 'true';
+  const rawAlpn = (parsed.searchParams.get('alpn') || '').trim();
+  const alpn = rawAlpn
+    ? rawAlpn
+        .split(',')
+        .map((v) => v.trim())
+        .filter(Boolean)
+    : [];
+  const fp = (parsed.searchParams.get('fp') || '').trim();
   const rawHash = parsed.hash.startsWith('#') ? parsed.hash.slice(1) : parsed.hash;
   const name = decodeUriComponentSafe(rawHash).trim() || `${host}:${port}`;
+
+  const tlsConfig: TrojanOutbound['tls'] = {
+    enabled: true,
+    server_name: sni,
+    insecure,
+  };
+  if (alpn.length > 0) {
+    tlsConfig.alpn = alpn;
+  }
+  if (fp) {
+    tlsConfig.utls = { enabled: true, fingerprint: fp };
+  }
 
   return {
     outbound: {
@@ -258,11 +283,7 @@ export function parseTrojanUri(line: string, index: number): { outbound: TrojanO
       server_port: port,
       password,
       domain_resolver: 'china-dns',
-      tls: {
-        enabled: true,
-        server_name: sni,
-        insecure,
-      },
+      tls: tlsConfig,
     },
     name,
   };

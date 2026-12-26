@@ -28,8 +28,8 @@ import { cleanStaleProbeProcesses, killProcessTree } from './isolated-probes';
 import { buildLanRelayConfig, hashLanRelayConfig, writeLanRelayConfig } from './lan-relay';
 import {
   detectConflictingTunsAsync,
-  flushSystemDnsCache,
-  isPhysicalAdapterUp,
+  flushSystemDnsCacheAsync,
+  isPhysicalAdapterUpAsync,
   isProcessElevated,
   probeTcpPort,
   removeStaleWintunDevice,
@@ -332,7 +332,7 @@ export async function runSupervisor(root: string): Promise<void> {
       const hasDomestic = Boolean(settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim());
       const otherTuns = tunEnabled ? await detectConflictingTunsAsync(settings.TunName) : [];
       const physicalUp = tunEnabled
-        ? Boolean(settings.PhysicalInterface) && isPhysicalAdapterUp(settings.PhysicalInterface)
+        ? Boolean(settings.PhysicalInterface) && (await isPhysicalAdapterUpAsync(settings.PhysicalInterface))
         : true;
       const wantCore = tunEnabled ? physicalUp && otherTuns.length === 0 && isProcessElevated() : true;
       const lanPlan = planVirtualLanRuntime(lanCfg, {
@@ -433,7 +433,7 @@ export async function runSupervisor(root: string): Promise<void> {
             StartedAt: new Date().toISOString(),
           });
           if (tunEnabled) {
-            flushSystemDnsCache();
+            void flushSystemDnsCacheAsync();
           }
           pendingCoreRefresh = false;
           restoreSelectionAt = Date.now() + 1000;
@@ -809,7 +809,7 @@ export async function runSupervisor(root: string): Promise<void> {
       // Non-fatal cleanup
     }
     if (initialTunEnabled) {
-      flushSystemDnsCache();
+      await flushSystemDnsCacheAsync();
     }
 
     for (const f of [runtimePath, stopPath]) {

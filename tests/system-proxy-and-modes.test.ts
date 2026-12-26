@@ -124,12 +124,19 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
       expect(cfg.dns.rules.some((r: { clash_mode?: string; server?: string }) => r.clash_mode === 'Foreign' && r.server === 'remote-dns')).toBe(true);
       expect(cfg.dns.rules.some((r: { clash_mode?: string; server?: string }) => r.clash_mode === 'Domestic' && r.server === 'china-dns')).toBe(true);
 
-      // Private IP rule precedes Domestic & Foreign clash_mode rules
-      const rules = cfg.route.rules as Array<{ ip_is_private?: boolean; clash_mode?: string; outbound?: string }>;
+      // Private IP rule precedes sniff and Domestic/Foreign clash_mode rules
+      const rules = cfg.route.rules as Array<{
+        action?: string;
+        ip_is_private?: boolean;
+        clash_mode?: string;
+        outbound?: string;
+      }>;
       const privIdx = rules.findIndex((r) => r.ip_is_private === true);
+      const sniffIdx = rules.findIndex((r) => r.action === 'sniff');
       const foreignIdx = rules.findIndex((r) => r.clash_mode === 'Foreign');
       const domesticIdx = rules.findIndex((r) => r.clash_mode === 'Domestic');
       expect(privIdx).toBeGreaterThanOrEqual(0);
+      expect(privIdx).toBeLessThan(sniffIdx);
       expect(privIdx).toBeLessThan(foreignIdx);
       expect(privIdx).toBeLessThan(domesticIdx);
       expect(rules[foreignIdx].outbound).toBe('sakura');

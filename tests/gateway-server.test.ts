@@ -142,6 +142,32 @@ describe('gateway-server', () => {
     expect(echoed.equals(Buffer.from([0x16, 0x03, 0x01, 0x00, 0xff, 0x42]))).toBe(true);
   });
 
+  it('preserves back-to-back client frames sent while loopback upstream is connecting', async () => {
+    const payload = Buffer.from('pipelined-body-chunk-1234567890');
+    const echoed = await new Promise<Buffer>((resolve, reject) => {
+      const c = net.connect(gw.port, '127.0.0.1');
+      c.once('error', reject);
+      c.once('connect', () => {
+        // Send CONNECT line and immediately follow with a second write on the
+        // next microtask so it arrives before or right as upstream connects.
+        c.write('CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\n\r\n');
+        queueMicrotask(() => {
+          if (!c.destroyed) c.write(payload);
+        });
+      });
+      let buf = Buffer.alloc(0);
+      c.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        const sep = buf.indexOf('\r\n\r\n');
+        if (sep >= 0 && buf.length >= sep + 4 + payload.length) {
+          c.destroy();
+          resolve(buf.subarray(sep + 4, sep + 4 + payload.length));
+        }
+      });
+    });
+    expect(echoed.equals(payload)).toBe(true);
+  });
+
   it('relays SOCKS5 handshakes transparently on the same port', async () => {
     const reply = await new Promise<Buffer>((resolve, reject) => {
       const c = net.connect(gw.port, '127.0.0.1');

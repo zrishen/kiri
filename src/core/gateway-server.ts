@@ -146,6 +146,8 @@ function handleLocalHttpRequest(client: net.Socket, initialBuffer: Buffer, root:
 function relayToMixedInbound(client: net.Socket, initialBuffer: Buffer, mixedPort: number): void {
   const upstream = net.connect({ host: '127.0.0.1', port: mixedPort, family: 4 });
   upstream.setNoDelay(true);
+  upstream.setKeepAlive(true, 30_000);
+  client.setKeepAlive(true, 30_000);
   upstream.setTimeout(600_000);
   client.setTimeout(600_000);
 
@@ -217,6 +219,9 @@ export function startGatewayServer(options: {
         const boundPort = typeof addr === 'object' && addr ? addr.port : options.listenPort;
 
         if (kind === 'proxy') {
+          // Pause the client until the loopback upstream connects so pipelined
+          // bytes arriving in the gap are buffered instead of dropped.
+          client.pause();
           relayToMixedInbound(client, prefix, options.mixedPort);
         } else if (kind === 'local') {
           handleLocalHttpRequest(client, prefix, options.root, boundPort);

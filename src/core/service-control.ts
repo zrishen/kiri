@@ -1854,6 +1854,22 @@ export async function saveAndApplyKiriRules(
   return { ok: true, message: reloaded ? '规则已应用。' : '规则已应用，核心正在重新加载。' };
 }
 
+export function shouldReloadMainCoreForVirtualLanChange(
+  tunEnabled: boolean,
+  previousLan: VirtualLanSettings,
+  nextLan: VirtualLanSettings,
+): boolean {
+  if (!tunEnabled) return false;
+  if (previousLan.enabled !== nextLan.enabled) return true;
+  if (!nextLan.enabled) return false;
+  if (previousLan.subnetCidr !== nextLan.subnetCidr) return true;
+  if (previousLan.transport !== nextLan.transport) return true;
+  if (nextLan.transport === 'direct' && previousLan.directAddress !== nextLan.directAddress) {
+    return true;
+  }
+  return false;
+}
+
 export async function saveAndApplyVirtualLan(
   root: string,
   rawLan: VirtualLanSettings,
@@ -1925,14 +1941,11 @@ export async function saveAndApplyVirtualLan(
   }
 
   // Only reload the main core when TUN is enabled and its TUN exclusion inputs
-  // changed; pure system-proxy mode has no TUN adapter, and transport/server
-  // changes only affect EasyTier and the dedicated lan-relay process.
+  // changed (enable/disable, subnet CIDR, direct vs relay transport, or direct
+  // server address). Pure system-proxy mode has no TUN adapter, so toggling or
+  // tuning Virtual LAN never reloads the main proxy core.
   const tunEnabled = settings.TunEnabled !== false;
-  if (
-    tunEnabled &&
-    (previousLan.enabled !== clean.enabled ||
-      (clean.enabled && previousLan.subnetCidr !== clean.subnetCidr))
-  ) {
+  if (shouldReloadMainCoreForVirtualLanChange(tunEnabled, previousLan, clean)) {
     writeTextAtomic(path.join(root, 'state', 'core-reload.request'), 'reload\n');
   }
   writeTextAtomic(path.join(root, 'state', 'lan-reload.request'), 'reload\n');
@@ -1999,12 +2012,13 @@ export async function testDomesticUpstreamConnectivity(
     };
     fs.writeFileSync(cfgPath, JSON.stringify(testConfig, null, 2), 'utf-8');
 
-    // 1. Schema validation via sing-box check
+    // 1. Schema validation via sing-box check (async so main process IPC stays responsive)
     try {
-      execFileSync(singBox, ['check', '-c', cfgPath], {
-        stdio: 'pipe',
-        windowsHide: true,
-        timeout: 8000,
+      await new Promise<void>((resolve, reject) => {
+        execFile(singBox, ['check', '-c', cfgPath], { windowsHide: true, timeout: 8000 }, (err) => {
+          if (err) reject(err);
+          else resolve();
+        });
       });
     } catch {
       return { ok: false, message: '国内代理配置校验未通过，请检查填写内容。' };

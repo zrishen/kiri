@@ -36,6 +36,15 @@ describe('subscription parser and updater', () => {
     const parsed = parseTrojanUri('trojan://pa%ss@node.example:443?sni=node.example#bad%zz', 0);
     expect(parsed.outbound.password).toBe('pa%ss');
     expect(parsed.name).toBe('bad%zz');
+    expect(parsed.outbound.tls.alpn).toBeUndefined();
+    expect(parsed.outbound.tls.utls).toBeUndefined();
+
+    const withPerfParams = parseTrojanUri(
+      'trojan://pw@node.example:443?sni=sni.example&alpn=h2,http/1.1&fp=chrome#US',
+      1,
+    );
+    expect(withPerfParams.outbound.tls.alpn).toEqual(['h2', 'http/1.1']);
+    expect(withPerfParams.outbound.tls.utls).toEqual({ enabled: true, fingerprint: 'chrome' });
   });
 
   it('decodes plain and base64 subscription payloads', () => {

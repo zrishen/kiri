@@ -7,7 +7,7 @@ import { formatLocalIsoTimestamp, readJsonSafe, readTextSafe, writeJsonAtomic } 
 import { ControllerClient } from './controller-client';
 import { recordNodeDelayResult } from './node-delays';
 import { probeWarmNodeDelays } from './node-latency-probe';
-import { flushSystemDnsCache } from './network';
+import { flushSystemDnsCacheAsync } from './network';
 import { getConfiguredOutboundTags, openIsolatedProbePool } from './isolated-probes';
 import {
   assessRoute,
@@ -875,12 +875,16 @@ export class LatencySelector {
     let tunVerified = false;
     let tunStats: Partial<HttpsViaProxyResult> = {};
 
-    if (this.settings.SakuraTunValidation) {
+    // Direct host-stack TUN validation only makes sense when Kiri TUN actually
+    // owns system routing. In pure System Proxy mode (TunEnabled === false),
+    // directHttpsCheck bypasses the local proxy and would fail on foreign
+    // targets like chatgpt.com, falsely rolling back every auto-select run.
+    if (this.settings.SakuraTunValidation && this.settings.TunEnabled !== false) {
       const finalists = Array.from(new Set([chosen, ...ranked.slice(0, 3), ...(currentEval ? [currentEval] : [])]));
       let winner: EvaluatedCandidate | null = null;
       for (const fin of finalists) {
         if (!(await this.applySelectorGroup(ctrl, fin.group, fin.tag))) continue;
-        flushSystemDnsCache();
+        await flushSystemDnsCacheAsync();
         const dlTun = await directHttpsCheck(HEALTH_CHECK_DOWNLOAD_DOMAIN, `/__down?bytes=131072&t=${Date.now()}`, 131072, 12_000);
         if (!dlTun.ok) continue;
         const c1 = await directHttpsCheck('chatgpt.com', '/robots.txt', 0, 10_000);

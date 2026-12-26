@@ -213,6 +213,18 @@ export function isPhysicalAdapterUp(adapterName: string): boolean {
   return up.some((a) => String(a.Name).toLowerCase() === adapterName.toLowerCase());
 }
 
+export async function isPhysicalAdapterUpAsync(adapterName: string): Promise<boolean> {
+  if (!adapterName) return false;
+  const interfaces = os.networkInterfaces();
+  for (const [name, addrs] of Object.entries(interfaces)) {
+    if (name.toLowerCase() === adapterName.toLowerCase() && addrs && addrs.some((a) => !a.internal)) {
+      return true;
+    }
+  }
+  const up = await listUpAdaptersAsync();
+  return up.some((a) => String(a.Name).toLowerCase() === adapterName.toLowerCase());
+}
+
 function isExcludedPhysicalInterfaceName(name: string, ownTunNameLower: string): boolean {
   const lower = name.toLowerCase();
   return (
@@ -351,6 +363,19 @@ export function flushSystemDnsCache(): void {
   } catch {
     // Non-fatal
   }
+}
+
+export function flushSystemDnsCacheAsync(): Promise<void> {
+  if (process.platform !== 'win32') return Promise.resolve();
+  return new Promise((resolve) => {
+    try {
+      execFile('ipconfig.exe', ['/flushdns'], { windowsHide: true, timeout: 5000 }, () => {
+        resolve();
+      });
+    } catch {
+      resolve();
+    }
+  });
 }
 
 export function wintunGuidForDeviceName(name: string): string {
