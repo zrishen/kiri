@@ -122,4 +122,11 @@ describe('辅助文字字号', () => {
     const gridMatch = /\.node-list-head\s*\{[^}]*grid-template-columns:\s*(\d+)px/.exec(css);
     expect(Number(gridMatch?.[1] ?? 0)).toBeGreaterThanOrEqual(60);
   });
+
+  it('节点工具栏在窄宽下可安全折行且搜索框不会溢出覆盖右侧文本', () => {
+    const toolbarMatch = /\.card-toolbar\s*\{([^}]*)\}/.exec(css);
+    expect(toolbarMatch?.[1]).toContain('flex-wrap: wrap');
+    const searchMatch = /\.node-search-input\s*\{([^}]*)\}/.exec(css);
+    expect(searchMatch?.[1]).toContain('min-width: 0');
+  });
 });

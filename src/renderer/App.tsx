@@ -1753,8 +1753,7 @@ export function App() {
                   <div className="card-toolbar">
                     <div className="row-gap toolbar-filters">
                       <select
-                        className="select"
-                        style={{ width: 170, flexShrink: 0 }}
+                        className="select node-region-select"
                         aria-label="地区筛选"
                         value={regionFilter}
                         onChange={(e) => setRegionFilter(e.target.value)}
@@ -1767,8 +1766,7 @@ export function App() {
                         ))}
                       </select>
                       <input
-                        className="input"
-                        style={{ flex: 1, minWidth: 140 }}
+                        className="input node-search-input"
                         aria-label="搜索节点"
                         placeholder="搜索节点名称、标签或地区…"
                         value={searchQuery}
