@@ -244,12 +244,13 @@ export async function generateSingBoxConfig(
     routeRules.push({ domain_suffix: foreignDomains, action: 'route', outbound: 'sakura' });
   }
 
-  // Resolve remaining destination domains through the proxied remote DNS right
-  // before the final outbound. Direct/domestic rules above terminate earlier,
-  // so only proxied traffic is affected. This avoids the polluted answers the
-  // local China DoH returns for blocked domains (the outbound-level
-  // domain_resolver still handles proxy server hostnames).
-  routeRules.push({ action: 'resolve', server: 'remote-dns' });
+  // Resolve remaining destination domains through the proxied remote DNS only
+  // when the fallback route actually goes overseas or needs unpolluted IPs for
+  // GeoIP matching. When DefaultRoute is direct or domestic, unmatched domains
+  // should resolve via local/china DNS to avoid extra overseas RTT and wrong CDN IPs.
+  if (effectiveDefaultRoute === 'foreign' || effectiveDefaultRoute === 'geoip') {
+    routeRules.push({ action: 'resolve', server: 'remote-dns' });
+  }
 
   // GeoIP fallback: after all three whitelists and the final domain
   // resolution, send Chinese IPs through the domestic relay and let the rest

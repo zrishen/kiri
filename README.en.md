@@ -42,8 +42,8 @@ In Rule mode, unmatched traffic can fall back to direct, domestic, foreign, or I
 ## Quick Start
 
 1. Download and launch the installer (or run the portable executable).
-2. Open **系统代理 → 线路配置 (Routes)** to import a foreign subscription and optionally configure a domestic proxy.
-3. Open **系统代理 → 节点 (Nodes)** to pin a node or enable automatic selection, and toggle System Proxy or TUN from the top control area.
+2. Open **网络代理 → 线路配置 (Network Proxy → Routes)** to import a foreign subscription and optionally configure a domestic proxy.
+3. Open **网络代理 → 节点 (Network Proxy → Nodes)** to pin a node or enable automatic selection, and toggle System Proxy or TUN from the top bar.
 4. Open **虚拟局域网 (Virtual LAN)** to configure Direct (with optional P2P) or VLESS Relay; quick toggles and proxy mode switching are also available in the system tray menu.
 
 > Turn off the Windows system proxy and any other proxy TUN before enabling TUN. Kiri does not provide public nodes or subscriptions; use your own subscription and domestic VPS.

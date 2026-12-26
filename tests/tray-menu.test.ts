@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   buildTrayMenuTemplate,
   normalizeTrayProxyMode,
+  trayMenuStateEquals,
   TrayMenuState,
 } from '../src/main/tray-menu';
 
@@ -91,5 +92,22 @@ describe('system tray dynamic menu', () => {
     expect(normalizeTrayProxyMode('domestic')).toBe('Domestic');
     expect(normalizeTrayProxyMode('direct')).toBe('Direct');
     expect(normalizeTrayProxyMode('')).toBe('Rule');
+  });
+
+  it('compares tray menu states field by field to avoid redundant menu rebuilds', () => {
+    const base: TrayMenuState = {
+      proxyMode: 'Rule',
+      systemProxyOn: true,
+      lanEnabled: true,
+      lanRunning: true,
+      domesticConfigured: true,
+      foreignAvailable: true,
+      busy: false,
+    };
+    expect(trayMenuStateEquals(base, { ...base })).toBe(true);
+    expect(trayMenuStateEquals(base, { ...base, proxyMode: 'Direct' })).toBe(false);
+    expect(trayMenuStateEquals(base, { ...base, systemProxyOn: false })).toBe(false);
+    expect(trayMenuStateEquals(base, { ...base, lanEnabled: false })).toBe(false);
+    expect(trayMenuStateEquals(base, { ...base, busy: true })).toBe(false);
   });
 });

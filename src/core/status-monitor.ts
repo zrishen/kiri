@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { formatLocalIsoTimestamp, readJsonSafe, readTextSafe, writeJsonAtomic } from './atomic-fs';
+import { formatLocalIsoTimestamp, readJsonSafe, readTextSafe, stableStringify, writeJsonAtomic } from './atomic-fs';
 import { normalizeProxyMode } from './config-generator';
 import { ControllerClient } from './controller-client';
 import { loadSettings } from './settings';
@@ -12,6 +12,8 @@ export class StatusMonitor {
   private settings: GatewaySettings;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
+  private lastWrittenFingerprint = '';
+  private lastWrittenAt = 0;
 
   constructor(root: string, settings: GatewaySettings) {
     this.root = root;
@@ -130,7 +132,7 @@ export class StatusMonitor {
       manualNode = '';
     }
 
-    const payload = {
+    const corePayload = {
       mode,
       foreign: 'subscription',
       embedded_state: embeddedState,
@@ -148,10 +150,19 @@ export class StatusMonitor {
       domestic_configured: Boolean(
         this.settings.DomesticUpstream && String(this.settings.DomesticUpstream.type || '').trim(),
       ),
+    };
+    const payload = {
+      ...corePayload,
       updated_at: formatLocalIsoTimestamp(),
     };
 
-    writeJsonAtomic(path.join(this.root, 'state', 'mode.json'), payload);
+    const fingerprint = stableStringify(corePayload);
+    const now = Date.now();
+    if (fingerprint !== this.lastWrittenFingerprint || now - this.lastWrittenAt >= 15_000) {
+      writeJsonAtomic(path.join(this.root, 'state', 'mode.json'), payload);
+      this.lastWrittenFingerprint = fingerprint;
+      this.lastWrittenAt = now;
+    }
     return payload;
   }
 

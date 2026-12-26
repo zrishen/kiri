@@ -443,11 +443,20 @@ export function App() {
     void refresh(true);
     let tickCount = 0;
     const id = window.setInterval(() => {
-      if (activeActionRef.current) return;
+      if (activeActionRef.current || document.hidden) return;
       tickCount += 1;
       void refresh(tickCount % 6 === 0);
     }, 5000);
-    return () => window.clearInterval(id);
+    const onVisibilityChange = () => {
+      if (!document.hidden && !activeActionRef.current) {
+        void refresh(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [refresh]);
 
   useEffect(() => window.kiri.onDashboardRefresh(() => void refresh(true)), [refresh]);
@@ -728,7 +737,7 @@ export function App() {
     }, 5000);
   }, []);
 
-  const handleRowSwitch = async (tag: string) => {
+  const handleRowSwitch = useCallback(async (tag: string) => {
     if (!canOperate || tag === activeNodeTag) return;
     const previous = {
       tag: snap?.node.tag || null,
@@ -755,7 +764,7 @@ export function App() {
           : window.kiri.selectNode(previous.tag as string),
       );
     });
-  };
+  }, [activeNodeTag, autoScope, canOperate, nodeMode, runActionFast, showNodeUndo, snap]);
 
   const handleSwitchToAuto = (scope: 'regions' | 'all' = autoScope, scanNow = false) => {
     if (!canOperate) return;
@@ -1087,7 +1096,7 @@ export function App() {
       needsDomestic &&
       (!domestic || !String((domestic as Record<string, unknown>).type || '').trim())
     ) {
-      setLanTest({ status: 'error', message: 'VLESS 中转依赖国内代理，请先在「系统代理 → 线路配置」填写。' });
+      setLanTest({ status: 'error', message: 'VLESS 中转依赖国内代理，请先在「网络代理 → 线路配置」填写。' });
       return;
     }
     const seq = lanTestSeqRef.current + 1;
@@ -1116,7 +1125,7 @@ export function App() {
         return;
       }
       if (!domestic || !String((domestic as Record<string, unknown>).type || '').trim()) {
-        setLanTest({ status: 'error', message: 'VLESS 中转依赖国内代理，请先在「系统代理 → 线路配置」填写。' });
+        setLanTest({ status: 'error', message: 'VLESS 中转依赖国内代理，请先在「网络代理 → 线路配置」填写。' });
         return;
       }
       const res = await window.kiri.testDomesticUpstream(domestic);
@@ -1492,7 +1501,7 @@ export function App() {
           >
             <div className="nav-item-top">
               <NavIcon tab="proxy" />
-              <span className="nav-item-label">系统代理</span>
+              <span className="nav-item-label">网络代理</span>
               {(isDomesticDirty || isRulesDirty) && (
                 <span className="nav-dirty-dot" title="有未保存修改" aria-label="有未保存修改" />
               )}
@@ -1537,7 +1546,7 @@ export function App() {
           {tab === 'proxy' && (
             <>
               <div className="topbar-left">
-                <h1 className="page-title">系统代理</h1>
+                <h1 className="page-title">网络代理</h1>
                 <div className="seg-group mode-seg" role="radiogroup" aria-label="代理模式">
                   {(
                     [
@@ -1707,7 +1716,7 @@ export function App() {
           {tab === 'proxy' && (
             <div className="proxy-page">
               {/* Clean underline secondary tabs */}
-              <div className="underline-tabs" role="tablist" aria-label="系统代理子页面">
+              <div className="underline-tabs" role="tablist" aria-label="网络代理子页面">
                 <button
                   type="button"
                   role="tab"
@@ -1867,64 +1876,17 @@ export function App() {
                         )}
                       </div>
                     ) : (
-                      sortedNodes.map((n) => {
-                        const isCurr = n.tag === activeNodeTag;
-                        const d = delays[n.tag];
-                        let delayText = '—';
-                        let delayClass = 'delay-muted';
-                        if (d?.status === 'testing') {
-                          delayText = '测试中…';
-                          delayClass = 'delay-testing';
-                        } else if (isQueuedDelayResult(d)) {
-                          delayText = '等待测试…';
-                          delayClass = 'delay-muted';
-                        } else if (d?.status === 'ok' && d.delayMs !== null) {
-                          delayText = `${d.delayMs} ms`;
-                          delayClass = d.delayMs <= 160 ? 'delay-fast' : d.delayMs <= 360 ? 'delay-mid' : 'delay-err';
-                        } else if (d?.status === 'timeout') {
-                          delayText = '超时';
-                          delayClass = 'delay-err';
-                        } else if (d?.status === 'error') {
-                          delayText = '失败';
-                          delayClass = 'delay-err';
-                        } else if (d?.status === 'untested' && d.hint === '已取消') {
-                          delayText = '已取消';
-                          delayClass = 'delay-muted';
-                        }
-
-                        return (
-                          <div
-                            key={n.tag}
-                            className={`node-list-row ${isCurr ? 'selected' : ''}`}
-                            role="button"
-                            tabIndex={0}
-                            aria-pressed={isCurr}
-                            aria-label={isCurr ? `当前节点 ${n.name}` : `切换到 ${n.name}`}
-                            onClick={() => void handleRowSwitch(n.tag)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
-                                void handleRowSwitch(n.tag);
-                              }
-                            }}
-                          >
-                            <div className="node-cell-center">{isCurr && <span className="dot accent" />}</div>
-                            <div className="node-cell-ellipsis" title={n.name}>{n.name}</div>
-                            <div className="node-cell-ellipsis">{n.region}</div>
-                            <div className="node-cell-ellipsis mono-cell">{n.tag}</div>
-                            <div
-                              className={delayClass}
-                              title={
-                                d?.timestamp
-                                  ? `上次测试 ${formatTestTimestamp(d.timestamp)}`
-                                  : d?.hint || ''
-                              }
-                            >
-                              {delayText}
-                            </div>
-                          </div>
-                        );
-                      })
+                      sortedNodes.map((n) => (
+                        <NodeRow
+                          key={n.tag}
+                          tag={n.tag}
+                          name={n.name}
+                          region={n.region}
+                          selected={n.tag === activeNodeTag}
+                          delay={delays[n.tag]}
+                          onSelect={handleRowSwitch}
+                        />
+                      ))
                     )}
                   </div>
 
@@ -3249,7 +3211,77 @@ function ModalShell({
   );
 }
 
-function RulePane({
+const NodeRow = React.memo(function NodeRow({
+  tag,
+  name,
+  region,
+  selected,
+  delay,
+  onSelect,
+}: {
+  tag: string;
+  name: string;
+  region: string;
+  selected: boolean;
+  delay: NodeDelayResult | undefined;
+  onSelect: (tag: string) => void;
+}) {
+  let delayText = '—';
+  let delayClass = 'delay-muted';
+  if (delay?.status === 'testing') {
+    delayText = '测试中…';
+    delayClass = 'delay-testing';
+  } else if (isQueuedDelayResult(delay)) {
+    delayText = '等待测试…';
+    delayClass = 'delay-muted';
+  } else if (delay?.status === 'ok' && delay.delayMs !== null) {
+    delayText = `${delay.delayMs} ms`;
+    delayClass = delay.delayMs <= 160 ? 'delay-fast' : delay.delayMs <= 360 ? 'delay-mid' : 'delay-err';
+  } else if (delay?.status === 'timeout') {
+    delayText = '超时';
+    delayClass = 'delay-err';
+  } else if (delay?.status === 'error') {
+    delayText = '失败';
+    delayClass = 'delay-err';
+  } else if (delay?.status === 'untested' && delay.hint === '已取消') {
+    delayText = '已取消';
+    delayClass = 'delay-muted';
+  }
+
+  return (
+    <div
+      className={`node-list-row ${selected ? 'selected' : ''}`}
+      role="button"
+      tabIndex={0}
+      aria-pressed={selected}
+      aria-label={selected ? `当前节点 ${name}` : `切换到 ${name}`}
+      onClick={() => void onSelect(tag)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          void onSelect(tag);
+        }
+      }}
+    >
+      <div className="node-cell-center">{selected && <span className="dot accent" />}</div>
+      <div className="node-cell-ellipsis" title={name}>{name}</div>
+      <div className="node-cell-ellipsis">{region}</div>
+      <div className="node-cell-ellipsis mono-cell">{tag}</div>
+      <div
+        className={delayClass}
+        title={
+          delay?.timestamp
+            ? `上次测试 ${formatTestTimestamp(delay.timestamp)}`
+            : delay?.hint || ''
+        }
+      >
+        {delayText}
+      </div>
+    </div>
+  );
+});
+
+const RulePane = React.memo(function RulePane({
   textareaId,
   label,
   dotClass,
@@ -3345,7 +3377,7 @@ function RulePane({
       )}
     </div>
   );
-}
+});
 
 function NavIcon({ tab }: { tab: TabKey }) {
   if (tab === 'proxy') {

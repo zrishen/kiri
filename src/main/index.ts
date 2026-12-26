@@ -7,6 +7,7 @@ import { normalizeVirtualLanSettings, virtualLanNeedsDomestic } from '../core/ea
 import {
   applyKiriAutoSelection,
   collectDashboardSnapshot,
+  collectTrayStateFast,
   disableKiriAutostart,
   enableKiriAutostart,
   ensureKiriServiceRunning,
@@ -36,6 +37,8 @@ import { isAllowedRendererUrl, validateRendererIpcArgs } from './ipc-guard';
 import {
   buildTrayMenuTemplate,
   DEFAULT_TRAY_MENU_STATE,
+  normalizeTrayProxyMode,
+  trayMenuStateEquals,
   TrayMenuState,
   trayStateFromSnapshot,
 } from './tray-menu';
@@ -167,6 +170,7 @@ if (cli.helper) {
   let launchStarting = false;
   let installPrepared = false;
   let trayActionBusy = false;
+  let trayMenuApplied = false;
   let trayMenuState: TrayMenuState = { ...DEFAULT_TRAY_MENU_STATE };
   const runSerialized = createSerialQueue();
   const runActionSerialized = (fn: () => Promise<ActionResponse>): Promise<ActionResponse> => {
@@ -264,11 +268,13 @@ if (cli.helper) {
     }
   };
 
-  const syncTrayMenu = (next?: Partial<TrayMenuState>) => {
-    if (next) {
-      trayMenuState = { ...trayMenuState, ...next };
-    }
+  const syncTrayMenu = (next?: Partial<TrayMenuState>, force = false) => {
+    const merged: TrayMenuState = next ? { ...trayMenuState, ...next } : trayMenuState;
+    const changed = !trayMenuApplied || !trayMenuStateEquals(trayMenuState, merged);
+    trayMenuState = merged;
     if (!tray || quitRequested) return;
+    if (!force && !changed) return;
+    trayMenuApplied = true;
     tray.setContextMenu(
       Menu.buildFromTemplate(
         buildTrayMenuTemplate(trayMenuState, {
@@ -285,8 +291,16 @@ if (cli.helper) {
   const refreshTrayState = async () => {
     if (!tray || quitRequested) return;
     try {
-      const snap = await collectDashboardSnapshot(dataRoot, false, { launchStarting });
-      syncTrayMenu(trayStateFromSnapshot(snap, trayActionBusy));
+      const fast = await collectTrayStateFast(dataRoot);
+      syncTrayMenu({
+        proxyMode: normalizeTrayProxyMode(fast.proxyMode),
+        systemProxyOn: fast.systemProxyOwnedByKiri,
+        lanEnabled: fast.lanEnabled,
+        lanRunning: fast.lanRunning,
+        domesticConfigured: fast.domesticConfigured,
+        foreignAvailable: fast.foreignCount > 0,
+        busy: trayActionBusy,
+      });
     } catch {
       // Ignore transient tray refresh errors
     }
@@ -474,7 +488,8 @@ if (cli.helper) {
       : nativeImage.createFromPath(resolveAssetPath('kiri.png'));
     tray = new Tray(icon);
     tray.setToolTip('Kiri');
-    syncTrayMenu();
+    trayMenuApplied = false;
+    syncTrayMenu(undefined, true);
     tray.on('click', () => restoreMainWindow('tray-click'));
     void refreshTrayState();
     appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Tray created');

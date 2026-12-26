@@ -845,7 +845,7 @@ button,
 
 .node-list-head {
   display: grid;
-  grid-template-columns: 48px minmax(0, 1.5fr) 116px 132px 104px;
+  grid-template-columns: 64px minmax(0, 1.5fr) 108px 128px 98px;
   align-items: center;
   height: 36px;
   padding-right: 9px;
@@ -862,10 +862,12 @@ button,
   font-size: 12px;
   font-weight: 600;
   color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .node-list-head > .node-head-center {
   justify-content: center;
+  padding: 0 8px;
 }
 
 .head-sort {
@@ -921,7 +923,7 @@ button,
 
 .node-list-row {
   display: grid;
-  grid-template-columns: 48px minmax(0, 1.5fr) 116px 132px 104px;
+  grid-template-columns: 64px minmax(0, 1.5fr) 108px 128px 98px;
   align-items: center;
   border-bottom: 1px solid var(--divider);
   cursor: pointer;
@@ -937,10 +939,11 @@ button,
   color: var(--text-secondary);
 }
 
-.node-cell-center {
+.node-list-row > .node-cell-center {
   display: flex;
   justify-content: center;
   align-items: center;
+  padding: 10px 8px;
 }
 
 .node-cell-ellipsis {

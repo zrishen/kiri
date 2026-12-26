@@ -22,7 +22,7 @@ import {
   virtualLanUsesP2p,
 } from './easytier';
 import { LatencySelector, loadSelectionState, saveSelectionState } from './latency-selector';
-import { recordNodeDelayResult } from './node-delays';
+import { recordNodeDelayResult, recordNodeDelayResultsBatch } from './node-delays';
 import { probeWarmNodeDelays } from './node-latency-probe';
 import {
   detectConflictingTunsAsync,
@@ -191,10 +191,51 @@ export async function getHelperTaskInfoAsync(): Promise<{
   return { installed: res.exists, enabled: res.enabled, state: res.state };
 }
 
+export interface TrayFastSnapshot {
+  proxyMode: string;
+  systemProxyOwnedByKiri: boolean;
+  lanEnabled: boolean;
+  lanRunning: boolean;
+  domesticConfigured: boolean;
+  foreignCount: number;
+}
+
+export async function collectTrayStateFast(root: string): Promise<TrayFastSnapshot> {
+  const settings = loadSettings(root, false);
+  const stateDir = path.join(root, 'state');
+  const rawStatusJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'status.json'), {});
+  const statusJson =
+    typeof rawStatusJson.UpdatedAt === 'string' && isTimestampBeforeBoot(rawStatusJson.UpdatedAt)
+      ? {}
+      : rawStatusJson;
+  const modeJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'mode.json'), {});
+  const subJson = readJsonSafe<Record<string, unknown>>(path.join(stateDir, 'sakura-subscription.json'), {});
+  const outboundsJson = readJsonSafe<OutboundsPayload | null>(path.join(stateDir, 'sakura-outbounds.json'), null);
+  const lanCfg = normalizeVirtualLanSettings(settings.VirtualLan);
+  const lanPid = typeof statusJson.LanPid === 'number' ? statusJson.LanPid : null;
+  const lanRunning = Boolean(lanPid && isPidAlive(lanPid));
+  const systemProxy = await getWindowsSystemProxyAsync(settings.PublicPort);
+  const savedProxyMode = readTextSafe(path.join(stateDir, 'proxy-mode.txt'), '').trim();
+  const modeFromJson = typeof modeJson.mode === 'string' ? modeJson.mode.trim() : '';
+  const domesticConfigured = Boolean(
+    settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim(),
+  );
+  const foreignCount = typeof subJson.count === 'number' ? subJson.count : outboundsJson?.count ?? 0;
+
+  return {
+    proxyMode: savedProxyMode || modeFromJson || 'Rule',
+    systemProxyOwnedByKiri: systemProxy.ownedByKiri,
+    lanEnabled: lanCfg.enabled,
+    lanRunning,
+    domesticConfigured,
+    foreignCount,
+  };
+}
+
 export async function collectDashboardSnapshot(
   root: string,
   forceFull = true,
-  options: { deepAdapterProbe?: boolean; launchStarting?: boolean } = {},
+  options: { deepAdapterProbe?: boolean; launchStarting?: boolean; includeLanPeers?: boolean } = {},
 ): Promise<DashboardSnapshot> {
   const settings = loadSettings(root, false);
   const stateDir = path.join(root, 'state');
@@ -229,7 +270,7 @@ export async function collectDashboardSnapshot(
       forceFull
         ? Promise.all([getAutostartInfoAsync(), getHelperTaskInfoAsync()])
         : Promise.resolve(null),
-      lanRunning
+      lanRunning && options.includeLanPeers !== false
         ? queryEasyTierPeers(root, lanCfg.rpcPort, 1200)
         : Promise.resolve({ ok: false, ipv4: null, peers: [], error: null }),
     ]);
@@ -1643,22 +1684,29 @@ export async function probeNodeDelays(root: string, tags: string[]): Promise<Nod
   try {
     warmResults = await probeWarmNodeDelays(root, unique, {
       timeoutMs: NODE_DELAY_PROBE_TIMEOUT_MS,
-      concurrency: 4,
+      concurrency: 8,
     });
   } catch {
     warmResults = null;
   }
 
+  const warmOkList: NodeDelayResult[] = [];
+  if (warmResults) {
+    for (const tag of unique) {
+      const warm = warmResults[tag];
+      if (warm && warm.status === 'ok' && warm.delayMs !== null) {
+        warmOkList.push(warm);
+      }
+    }
+  }
+  const batchCached = warmOkList.length > 0 ? recordNodeDelayResultsBatch(root, warmOkList) : {};
+
   const results: NodeDelayResult[] = [];
   for (const tag of unique) {
     const warm = warmResults?.[tag];
     if (warm) {
-      if (warm.status === 'ok' && warm.delayMs !== null) {
-        const cached = recordNodeDelayResult(root, warm);
-        results.push(cached ? { ...warm, timestamp: cached.timestamp } : warm);
-      } else {
-        results.push(warm);
-      }
+      const cached = batchCached[tag];
+      results.push(cached ? { ...warm, timestamp: cached.timestamp } : warm);
       continue;
     }
     results.push(await probeSingleNodeDelay(root, tag));

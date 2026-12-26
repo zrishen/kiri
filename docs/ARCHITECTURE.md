@@ -22,7 +22,7 @@
 |---|---|
 | `src/main/index.ts` | Electron 主进程：窗口生命周期（打开即启动、关闭隐藏到托盘、动态托盘快捷菜单、托盘退出即停止）、IPC 串行调度、`--snapshot` / `--supervisor` / `--helper` 入口 |
 | `src/main/preload.ts` | 安全上下文桥接（`contextIsolation: true`、`sandbox: true`） |
-| `src/renderer/App.tsx` | React 19 三页控制台界面（系统代理含节点/分流规则/线路配置、虚拟局域网、设置） |
+| `src/renderer/App.tsx` | React 19 三页控制台界面（网络代理含节点/分流规则/线路配置、虚拟局域网、设置） |
 | `src/core/supervisor.ts` | 常驻守护进程：单实例锁、TUN 冲突监测、sing-box 与网关进程监督、配置定期刷新 |
 | `src/core/gateway-worker.ts` | 独立 `8799` 网关工作进程入口（加载 `gateway-server`、`status-monitor` 与 `latency-selector`） |
 | `src/core/gateway-server.ts` | 单端口 TCP 分流器：本地 `/__health` / `/__status` 与 HTTP/CONNECT/SOCKS5 透明转发 |

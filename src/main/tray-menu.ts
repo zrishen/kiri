@@ -58,6 +58,18 @@ export function trayStateFromSnapshot(
   };
 }
 
+export function trayMenuStateEquals(a: TrayMenuState, b: TrayMenuState): boolean {
+  return (
+    a.proxyMode === b.proxyMode &&
+    a.systemProxyOn === b.systemProxyOn &&
+    a.lanEnabled === b.lanEnabled &&
+    a.lanRunning === b.lanRunning &&
+    a.domesticConfigured === b.domesticConfigured &&
+    a.foreignAvailable === b.foreignAvailable &&
+    a.busy === b.busy
+  );
+}
+
 export function buildTrayMenuTemplate(
   state: TrayMenuState,
   actions: TrayMenuActions,

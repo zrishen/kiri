@@ -137,9 +137,39 @@ export async function runSupervisor(root: string): Promise<void> {
 
   const log = (msg: string) => appendRotatingLog(logPath, msg);
   let lastStatusPayload: Record<string, unknown> | null = null;
-  const writeStatus = (payload: Record<string, unknown>) => {
+  let lastStatusFingerprint = '';
+  let lastStatusWriteAt = 0;
+  const writeStatus = (payload: Record<string, unknown>, force = false) => {
     lastStatusPayload = payload;
-    writeJsonAtomic(statusPath, payload);
+    const { UpdatedAt: _ignored, ...rest } = payload;
+    const fingerprint = stableStringify(rest);
+    const now = Date.now();
+    if (force || fingerprint !== lastStatusFingerprint || now - lastStatusWriteAt >= 5000) {
+      writeJsonAtomic(statusPath, payload);
+      lastStatusFingerprint = fingerprint;
+      lastStatusWriteAt = now;
+    }
+  };
+
+  const baseSettingsPath = path.join(root, 'config', 'settings.json');
+  const localSettingsPath = path.join(root, 'config', 'settings.local.json');
+  const statStamp = (filePath: string): string => {
+    try {
+      const st = fs.statSync(filePath);
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return 'missing';
+    }
+  };
+  let cachedSettings = initialSettings;
+  let cachedSettingsStamp = `${statStamp(baseSettingsPath)}|${statStamp(localSettingsPath)}`;
+  const loadSettingsCached = (forceReload = false) => {
+    const stamp = `${statStamp(baseSettingsPath)}|${statStamp(localSettingsPath)}`;
+    if (forceReload || stamp !== cachedSettingsStamp || !cachedSettings.PhysicalInterface) {
+      cachedSettings = loadSettings(root, true);
+      cachedSettingsStamp = stamp;
+    }
+    return cachedSettings;
   };
 
   // Single supervisor instance guard. A lock left by a previous boot/crash may
@@ -163,25 +193,32 @@ export async function runSupervisor(root: string): Promise<void> {
   if (orphaned.length > 0) {
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
-  writeStatus({
-    Phase: 'starting',
-    ServiceVersion: 4,
-    SupervisorPid: process.pid,
-    SupervisorStartId: supervisorStartId,
-    CorePid: null,
-    GatewayPid: null,
-    LanPid: null,
-    LanRelayPid: null,
-    LanError: null,
-    PublicPort: initialSettings.PublicPort,
-    UpdatedAt: new Date().toISOString(),
-  });
+  writeStatus(
+    {
+      Phase: 'starting',
+      ServiceVersion: 4,
+      SupervisorPid: process.pid,
+      SupervisorStartId: supervisorStartId,
+      CorePid: null,
+      GatewayPid: null,
+      LanPid: null,
+      LanRelayPid: null,
+      LanError: null,
+      PublicPort: initialSettings.PublicPort,
+      UpdatedAt: new Date().toISOString(),
+    },
+    true,
+  );
   const heartbeatTimer = setInterval(() => {
     if (!lastStatusPayload) return;
-    writeJsonAtomic(statusPath, {
-      ...lastStatusPayload,
-      UpdatedAt: new Date().toISOString(),
-    });
+    if (Date.now() - lastStatusWriteAt < 4500) return;
+    writeStatus(
+      {
+        ...lastStatusPayload,
+        UpdatedAt: new Date().toISOString(),
+      },
+      true,
+    );
   }, 5000);
   heartbeatTimer.unref?.();
 
@@ -289,7 +326,7 @@ export async function runSupervisor(root: string): Promise<void> {
         }
       }
 
-      const settings = loadSettings(root, true);
+      const settings = loadSettingsCached(coreReloadRequested || lanReloadRequested);
       const tunEnabled = settings.TunEnabled !== false;
       const lanCfg = normalizeVirtualLanSettings(settings.VirtualLan);
       const hasDomestic = Boolean(settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim());

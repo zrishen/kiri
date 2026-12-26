@@ -279,6 +279,8 @@ export function buildEasyTierConfigToml(lan: VirtualLanSettings): string {
     '',
     '[flags]',
     `dev_name = "${tomlEscape(lan.devName)}"`,
+    'multi_thread = true',
+    'latency_first = true',
     ...(effectiveP2p
       ? [
           'bind_device = true',

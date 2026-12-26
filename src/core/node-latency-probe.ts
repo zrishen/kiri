@@ -166,7 +166,7 @@ export async function probeWarmNodeDelays(
   if (unique.length === 0) return results;
 
   const timeoutMs = Math.max(1000, options.timeoutMs ?? NODE_DELAY_PROBE_TIMEOUT_MS);
-  const concurrency = Math.max(1, Math.floor(options.concurrency ?? 4));
+  const concurrency = Math.max(1, Math.floor(options.concurrency ?? 8));
   const pool = await openIsolatedProbePool(root, unique);
   try {
     let cursor = 0;

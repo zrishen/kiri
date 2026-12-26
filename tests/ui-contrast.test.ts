@@ -115,4 +115,11 @@ describe('辅助文字字号', () => {
     const sizes = [...appSource.matchAll(/fontSize:\s*([\d.]+)/g)].map((match) => Number(match[1]));
     expect(sizes.filter((size) => size < 12)).toEqual([]);
   });
+
+  it('节点列表表头不折行且状态列宽度充足', () => {
+    const headDivMatch = /\.node-list-head\s*>\s*div\s*\{([^}]*)\}/.exec(css);
+    expect(headDivMatch?.[1]).toContain('white-space: nowrap');
+    const gridMatch = /\.node-list-head\s*\{[^}]*grid-template-columns:\s*(\d+)px/.exec(css);
+    expect(Number(gridMatch?.[1] ?? 0)).toBeGreaterThanOrEqual(60);
+  });
 });

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { loadNodeDelays, recordNodeDelayResult } from '../src/core/node-delays';
+import { loadNodeDelays, recordNodeDelayResult, recordNodeDelayResultsBatch } from '../src/core/node-delays';
 import { NodeDelayResult } from '../src/shared/types';
 
 let root = '';
@@ -82,5 +82,18 @@ describe('node delay cache', () => {
     expect(loadNodeDelays(root)).toEqual({
       good: { delayMs: 123, timestamp: '2026-12-11T10:00:00+0800', status: 'ok' },
     });
+  });
+
+  it('persists a batch of successful probe results in one atomic write and skips failures', () => {
+    const recorded = recordNodeDelayResultsBatch(root, [
+      resultOf({ tag: 'node-1', delayMs: 42.4 }),
+      resultOf({ tag: 'node-2', status: 'timeout', delayMs: null }),
+      resultOf({ tag: 'node-3', delayMs: 95.6 }),
+    ]);
+    expect(Object.keys(recorded).sort()).toEqual(['node-1', 'node-3']);
+    const loaded = loadNodeDelays(root);
+    expect(loaded['node-1'].delayMs).toBe(42);
+    expect(loaded['node-3'].delayMs).toBe(96);
+    expect(loaded['node-2']).toBeUndefined();
   });
 });

@@ -279,10 +279,34 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
       expect(trojan.domain_resolver).toEqual({ server: 'china-dns' });
 
       // All 3 domain whitelists present in route rules & DNS rules
-      const routeRules = cfg.route.rules as Array<{ domain_suffix?: string[]; outbound?: string }>;
+      const routeRules = cfg.route.rules as Array<{
+        action?: string;
+        server?: string;
+        domain_suffix?: string[];
+        outbound?: string;
+      }>;
       expect(routeRules.some((r) => r.domain_suffix?.includes('qq.com') && r.outbound === 'direct')).toBe(true);
       expect(routeRules.some((r) => r.domain_suffix?.includes('corp.cn') && r.outbound === 'domestic')).toBe(true);
       expect(routeRules.some((r) => r.domain_suffix?.includes('google.com') && r.outbound === 'sakura')).toBe(true);
+      expect(routeRules.some((r) => r.action === 'resolve' && r.server === 'remote-dns')).toBe(true);
+
+      // Direct fallback should NOT force remote-dns resolution for unmatched domestic domains.
+      writeJsonAtomic(path.join(tempRoot, 'config', 'settings.local.json'), {
+        DirectDomains: ['qq.com'],
+        DomesticDomains: ['corp.cn'],
+        ForeignDomains: ['google.com'],
+        DefaultRoute: 'direct',
+      });
+      const genDirect = await generateSingBoxConfig(tempRoot, {
+        skipSingBoxCheck: true,
+        skipAdapterCheck: true,
+        directDnsOverride: '192.168.1.1',
+      });
+      const cfgDirect = JSON.parse(fs.readFileSync(genDirect.configPath, 'utf-8'));
+      expect(cfgDirect.route.final).toBe('direct');
+      expect(
+        (cfgDirect.route.rules as Array<{ action?: string }>).some((r) => r.action === 'resolve'),
+      ).toBe(false);
 
       const dnsRules = cfg.dns.rules as Array<{ domain_suffix?: string[]; server?: string }>;
       expect(dnsRules.some((r) => r.domain_suffix?.includes('corp.cn') && r.server === 'china-dns')).toBe(true);
