@@ -135,7 +135,7 @@ describe('国内代理表单', () => {
   });
 
   it('不支持的协议要求使用 JSON 模式', () => {
-    const parsed = parseDomesticForm({ type: 'hysteria2', server: 'x', server_port: 443 });
+    const parsed = parseDomesticForm({ type: 'wireguard', server: 'x', server_port: 443 });
     expect(parsed.ok).toBe(false);
     if (parsed.ok) return;
     expect(parsed.error).toContain('JSON');

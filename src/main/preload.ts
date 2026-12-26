@@ -3,10 +3,6 @@ import { KiriApi } from '../shared/types';
 
 const api: KiriApi = {
   getDashboard: (forceFull = false) => ipcRenderer.invoke('kiri:get-dashboard', forceFull),
-  startService: () => ipcRenderer.invoke('kiri:start-service'),
-  stopService: () => ipcRenderer.invoke('kiri:stop-service'),
-  restartService: () => ipcRenderer.invoke('kiri:restart-service'),
-  restartGateway: () => ipcRenderer.invoke('kiri:restart-gateway'),
   setProxyMode: (mode) => ipcRenderer.invoke('kiri:set-proxy-mode', mode),
   setTunEnabled: (enabled) => ipcRenderer.invoke('kiri:set-tun-enabled', enabled),
   setSystemProxy: (enabled) => ipcRenderer.invoke('kiri:set-system-proxy', enabled),
@@ -16,26 +12,8 @@ const api: KiriApi = {
   refreshSubscription: () => ipcRenderer.invoke('kiri:refresh-subscription'),
   selectNode: (tag) => ipcRenderer.invoke('kiri:select-node', tag),
   applyAutoSelection: (scope, scanNow) => ipcRenderer.invoke('kiri:apply-auto-selection', scope, scanNow),
-  probeNodeDelay: (tag) => ipcRenderer.invoke('kiri:probe-node-delay', tag),
   probeNodeDelays: (tags) => ipcRenderer.invoke('kiri:probe-node-delays', tags),
   getNodeDelays: () => ipcRenderer.invoke('kiri:get-node-delays'),
-  saveRules: (
-    directDomains,
-    foreignDomains,
-    domesticUpstream,
-    domesticDomains,
-    defaultRoute,
-    sakuraViaDomestic,
-  ) =>
-    ipcRenderer.invoke(
-      'kiri:save-rules',
-      directDomains,
-      foreignDomains,
-      domesticUpstream,
-      domesticDomains,
-      defaultRoute,
-      sakuraViaDomestic,
-    ),
   saveAndApplyRules: (
     directDomains,
     foreignDomains,
@@ -55,19 +33,22 @@ const api: KiriApi = {
     ),
   testDomesticUpstream: (outbound) => ipcRenderer.invoke('kiri:test-domestic-upstream', outbound),
   saveAndApplyVirtualLan: (lan) => ipcRenderer.invoke('kiri:save-and-apply-lan', lan),
-  installHelperService: () => ipcRenderer.invoke('kiri:install-helper'),
-  uninstallHelperService: () => ipcRenderer.invoke('kiri:uninstall-helper'),
-  restartElevated: () => ipcRenderer.invoke('kiri:restart-elevated'),
   getAppInfo: () => ipcRenderer.invoke('kiri:get-app-info'),
   getUpdateState: () => ipcRenderer.invoke('kiri:get-update-state'),
   checkForUpdates: () => ipcRenderer.invoke('kiri:check-updates'),
   startUpdateAndInstall: () => ipcRenderer.invoke('kiri:start-update'),
-  openReleasePage: () => ipcRenderer.invoke('kiri:open-release-page'),
   onUpdateState: (listener) => {
     const wrapped = (_event: Electron.IpcRendererEvent, state: Parameters<typeof listener>[0]) => listener(state);
     ipcRenderer.on('kiri:update-state', wrapped);
     return () => {
       ipcRenderer.removeListener('kiri:update-state', wrapped);
+    };
+  },
+  onDashboardRefresh: (listener) => {
+    const wrapped = () => listener();
+    ipcRenderer.on('kiri:dashboard-refresh', wrapped);
+    return () => {
+      ipcRenderer.removeListener('kiri:dashboard-refresh', wrapped);
     };
   },
   hideWindow: () => ipcRenderer.send('kiri:hide-window'),

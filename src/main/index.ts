@@ -1,9 +1,9 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Tray } from 'electron';
-import { execFile } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import { appendRotatingLog } from '../core/atomic-fs';
+import { normalizeVirtualLanSettings, virtualLanNeedsDomestic } from '../core/easytier';
 import {
   applyKiriAutoSelection,
   collectDashboardSnapshot,
@@ -11,34 +11,34 @@ import {
   enableKiriAutostart,
   ensureKiriServiceRunning,
   importKiriSubscription,
-  installKiriHelperService,
   probeNodeDelays,
-  probeSingleNodeDelay,
   refreshKiriSubscription,
-  restartGatewayWorkerOnly,
-  restartKiriService,
   runKiriHelperDaemon,
   saveAndApplyKiriRules,
   saveAndApplyVirtualLan,
-  saveKiriRules,
   selectKiriManualNode,
   setKiriProxyMode,
   setKiriSystemProxy,
   setKiriTunEnabled,
   shutdownHelperForUpdate,
-  startKiriService,
   stopKiriService,
   testDomesticUpstreamConnectivity,
-  uninstallKiriHelperService,
   writeDiagnosticSnapshot,
 } from '../core/service-control';
 import { loadNodeDelays } from '../core/node-delays';
 import { shouldShowMainWindowOnStartup } from '../core/gui-startup';
 import { createSerialQueue } from '../core/serial-queue';
-import { resolveDataRoot, saveRememberedRoot } from '../core/settings';
+import { loadSettings, resolveDataRoot, saveRememberedRoot } from '../core/settings';
 import { runSupervisor } from '../core/supervisor';
+import { getWindowsSystemProxyAsync } from '../core/system-proxy';
 import { ActionResponse, DefaultRoute, ProxyMode, VirtualLanSettings } from '../shared/types';
 import { isAllowedRendererUrl, validateRendererIpcArgs } from './ipc-guard';
+import {
+  buildTrayMenuTemplate,
+  DEFAULT_TRAY_MENU_STATE,
+  TrayMenuState,
+  trayStateFromSnapshot,
+} from './tray-menu';
 import { AppUpdaterController, createAppUpdater } from './updater';
 
 interface CliOptions {
@@ -166,6 +166,8 @@ if (cli.helper) {
   let skipStopOnQuit = false;
   let launchStarting = false;
   let installPrepared = false;
+  let trayActionBusy = false;
+  let trayMenuState: TrayMenuState = { ...DEFAULT_TRAY_MENU_STATE };
   const runSerialized = createSerialQueue();
   const runActionSerialized = (fn: () => Promise<ActionResponse>): Promise<ActionResponse> => {
     if (installPrepared) {
@@ -247,37 +249,128 @@ if (cli.helper) {
     }
   };
 
-  const launchElevatedSelf = (): Promise<ActionResponse> => {
-    return new Promise((resolve) => {
-      const targetExe = String(process.env.PORTABLE_EXECUTABLE_FILE || '').trim() || process.execPath;
-      const args: string[] = [];
-      if (!app.isPackaged && !process.env.PORTABLE_EXECUTABLE_FILE) {
-        args.push(path.resolve(__dirname, '..', '..'));
-      }
-      args.push('--root', dataRoot, '--wait-for-pid', String(process.pid), '--show');
-      if (cli.instance) {
-        args.push('--instance', cli.instance);
-      }
+  const notifyRendererDashboardRefresh = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('kiri:dashboard-refresh');
+    }
+  };
 
-      const escapedArgs = args.map((a) => `'${a.replace(/'/g, "''")}'`).join(', ');
-      const psCmd = `Start-Process -FilePath '${targetExe.replace(/'/g, "''")}' -ArgumentList @(${escapedArgs}) -Verb RunAs`;
-      const encoded = Buffer.from(psCmd, 'utf16le').toString('base64');
+  const showTrayWarning = (title: string, content: string) => {
+    if (!tray) return;
+    try {
+      tray.displayBalloon({ iconType: 'warning', title, content });
+    } catch {
+      // 托盘气泡不可用时仅记录日志。
+    }
+  };
 
-      execFile(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-        { windowsHide: true },
-        (err) => {
-          if (err) {
-            resolve({ ok: false, message: '已取消管理员授权，控制台继续以普通权限运行。' });
-            return;
-          }
-          resolve({ ok: true, message: '正在以管理员身份重启…' });
-          skipStopOnQuit = true;
-          setTimeout(() => app.quit(), 150);
-        },
+  const syncTrayMenu = (next?: Partial<TrayMenuState>) => {
+    if (next) {
+      trayMenuState = { ...trayMenuState, ...next };
+    }
+    if (!tray || quitRequested) return;
+    tray.setContextMenu(
+      Menu.buildFromTemplate(
+        buildTrayMenuTemplate(trayMenuState, {
+          onOpenWindow: () => restoreMainWindow('tray-menu'),
+          onToggleSystemProxy: (nextEnabled) => void handleTrayToggleSystemProxy(nextEnabled),
+          onToggleVirtualLan: (nextEnabled) => void handleTrayToggleVirtualLan(nextEnabled),
+          onSelectProxyMode: (mode) => void handleTraySelectProxyMode(mode),
+          onQuit: () => requestQuit(),
+        }),
+      ),
+    );
+  };
+
+  const refreshTrayState = async () => {
+    if (!tray || quitRequested) return;
+    try {
+      const snap = await collectDashboardSnapshot(dataRoot, false, { launchStarting });
+      syncTrayMenu(trayStateFromSnapshot(snap, trayActionBusy));
+    } catch {
+      // Ignore transient tray refresh errors
+    }
+  };
+
+  const runTrayAction = async (
+    label: string,
+    fn: () => Promise<ActionResponse>,
+  ): Promise<ActionResponse> => {
+    trayActionBusy = true;
+    syncTrayMenu({ busy: true });
+    try {
+      const res = await runActionSerialized(fn);
+      if (!res.ok) {
+        appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), `Tray action ${label} failed: ${res.message}`);
+        showTrayWarning('Kiri 操作未完成', res.message);
+      }
+      return res;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), `Tray action ${label} error: ${message}`);
+      showTrayWarning('Kiri 操作失败', message);
+      return { ok: false, message };
+    } finally {
+      trayActionBusy = false;
+      await refreshTrayState();
+      notifyRendererDashboardRefresh();
+    }
+  };
+
+  const handleTrayToggleSystemProxy = async (nextEnabled: boolean) => {
+    if (nextEnabled) {
+      const settings = loadSettings(dataRoot, false);
+      const current = await getWindowsSystemProxyAsync(settings.PublicPort);
+      if (current.enabled && !current.ownedByKiri) {
+        const confirmOpts = {
+          type: 'warning' as const,
+          buttons: ['取消', '覆盖并开启'],
+          defaultId: 0,
+          cancelId: 0,
+          title: '覆盖其他系统代理',
+          message: `当前系统代理由其他软件设置为 ${current.server || '未知地址'}，开启 Kiri 系统代理会覆盖它。是否继续？`,
+        };
+        const chosen = mainWindow
+          ? await dialog.showMessageBox(mainWindow, confirmOpts)
+          : await dialog.showMessageBox(confirmOpts);
+        if (chosen.response !== 1) {
+          await refreshTrayState();
+          return;
+        }
+      }
+    }
+    await runTrayAction(`setSystemProxy(${nextEnabled})`, () =>
+      setKiriSystemProxy(dataRoot, nextEnabled),
+    );
+  };
+
+  const handleTrayToggleVirtualLan = async (nextEnabled: boolean) => {
+    const settings = loadSettings(dataRoot, false);
+    const lan = normalizeVirtualLanSettings(settings.VirtualLan);
+    if (nextEnabled) {
+      if (lan.networkSecret.trim().length < 6) {
+        restoreMainWindow('tray-vlan-config');
+        showTrayWarning('虚拟局域网尚未配置', '请先在虚拟局域网页面填写网络密钥后再开启。');
+        await refreshTrayState();
+        return;
+      }
+      const domesticConfigured = Boolean(
+        settings.DomesticUpstream && String(settings.DomesticUpstream.type || '').trim(),
       );
-    });
+      if (virtualLanNeedsDomestic(lan) && !domesticConfigured) {
+        restoreMainWindow('tray-vlan-domestic');
+        showTrayWarning('缺少国内代理配置', 'VLESS 中转模式依赖国内代理，请先配置或切换到直连模式。');
+        await refreshTrayState();
+        return;
+      }
+    }
+    await runTrayAction(`setVirtualLan(${nextEnabled})`, () =>
+      saveAndApplyVirtualLan(dataRoot, { ...lan, enabled: nextEnabled }),
+    );
+  };
+
+  const handleTraySelectProxyMode = async (mode: ProxyMode) => {
+    await runTrayAction(`setProxyMode(${mode})`, () => setKiriProxyMode(dataRoot, mode));
   };
 
   const createMainWindow = () => {
@@ -381,14 +474,9 @@ if (cli.helper) {
       : nativeImage.createFromPath(resolveAssetPath('kiri.png'));
     tray = new Tray(icon);
     tray.setToolTip('Kiri');
-    tray.setContextMenu(
-      Menu.buildFromTemplate([
-        { label: '打开主界面', click: () => restoreMainWindow('tray-menu') },
-        { type: 'separator' },
-        { label: '退出 Kiri', click: () => requestQuit() },
-      ]),
-    );
+    syncTrayMenu();
     tray.on('click', () => restoreMainWindow('tray-click'));
+    void refreshTrayState();
     appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Tray created');
   };
 
@@ -417,65 +505,49 @@ if (cli.helper) {
       });
     };
 
-    handleIpc('kiri:get-dashboard', (_e, forceFull: boolean) =>
-      collectDashboardSnapshot(dataRoot, Boolean(forceFull), { launchStarting }),
-    );
-    handleIpc('kiri:start-service', () => runActionSerialized(() => startKiriService(dataRoot)));
-    handleIpc('kiri:stop-service', () => runActionSerialized(() => stopKiriService(dataRoot)));
-    handleIpc('kiri:restart-service', () => runActionSerialized(() => restartKiriService(dataRoot)));
-    handleIpc('kiri:restart-gateway', () => runActionSerialized(() => restartGatewayWorkerOnly(dataRoot)));
-    handleIpc('kiri:set-proxy-mode', (_e, mode: ProxyMode) =>
-      runActionSerialized(() => setKiriProxyMode(dataRoot, mode)),
-    );
-    handleIpc('kiri:set-tun-enabled', (_e, enabled: boolean) =>
-      runActionSerialized(() => setKiriTunEnabled(dataRoot, enabled)),
-    );
-    handleIpc('kiri:set-system-proxy', (_e, enabled: boolean) =>
-      runActionSerialized(() => setKiriSystemProxy(dataRoot, enabled)),
-    );
+    handleIpc('kiri:get-dashboard', async (_e, forceFull: boolean) => {
+      const snap = await collectDashboardSnapshot(dataRoot, Boolean(forceFull), { launchStarting });
+      syncTrayMenu(trayStateFromSnapshot(snap, trayActionBusy));
+      return snap;
+    });
+    handleIpc('kiri:set-proxy-mode', async (_e, mode: ProxyMode) => {
+      const res = await runActionSerialized(() => setKiriProxyMode(dataRoot, mode));
+      void refreshTrayState();
+      return res;
+    });
+    handleIpc('kiri:set-tun-enabled', async (_e, enabled: boolean) => {
+      const res = await runActionSerialized(() => setKiriTunEnabled(dataRoot, enabled));
+      void refreshTrayState();
+      return res;
+    });
+    handleIpc('kiri:set-system-proxy', async (_e, enabled: boolean) => {
+      const res = await runActionSerialized(() => setKiriSystemProxy(dataRoot, enabled));
+      void refreshTrayState();
+      return res;
+    });
     handleIpc('kiri:enable-autostart', () => runActionSerialized(() => enableKiriAutostart(dataRoot)));
     handleIpc('kiri:disable-autostart', () => runActionSerialized(() => disableKiriAutostart(dataRoot)));
-    handleIpc('kiri:import-subscription', (_e, url: string) =>
-      runActionSerialized(() => importKiriSubscription(dataRoot, url)),
-    );
-    handleIpc('kiri:refresh-subscription', () =>
-      runActionSerialized(() => refreshKiriSubscription(dataRoot)),
-    );
+    handleIpc('kiri:import-subscription', async (_e, url: string) => {
+      const res = await runActionSerialized(() => importKiriSubscription(dataRoot, url));
+      void refreshTrayState();
+      return res;
+    });
+    handleIpc('kiri:refresh-subscription', async () => {
+      const res = await runActionSerialized(() => refreshKiriSubscription(dataRoot));
+      void refreshTrayState();
+      return res;
+    });
     handleIpc('kiri:select-node', (_e, tag: string) =>
       runActionSerialized(() => selectKiriManualNode(dataRoot, tag)),
     );
     handleIpc('kiri:apply-auto-selection', (_e, scope: 'regions' | 'all', scanNow: boolean) =>
       runActionSerialized(() => applyKiriAutoSelection(dataRoot, scope, scanNow)),
     );
-    handleIpc('kiri:probe-node-delay', (_e, tag: string) => probeSingleNodeDelay(dataRoot, tag));
     handleIpc('kiri:probe-node-delays', (_e, tags: string[]) => probeNodeDelays(dataRoot, tags));
     handleIpc('kiri:get-node-delays', () => loadNodeDelays(dataRoot));
     handleIpc(
-      'kiri:save-rules',
-      (
-        _e,
-        directDomains: string[],
-        foreignDomains: string[],
-        domesticUpstream?: Record<string, unknown>,
-        domesticDomains?: string[],
-        defaultRoute?: DefaultRoute,
-        sakuraViaDomestic?: boolean,
-      ) =>
-        runActionSerialized(async () =>
-          saveKiriRules(
-            dataRoot,
-            directDomains,
-            foreignDomains,
-            domesticUpstream,
-            domesticDomains,
-            defaultRoute,
-            sakuraViaDomestic,
-          ),
-        ),
-    );
-    handleIpc(
       'kiri:save-and-apply-rules',
-      (
+      async (
         _e,
         directDomains: string[],
         foreignDomains: string[],
@@ -483,8 +555,8 @@ if (cli.helper) {
         domesticDomains?: string[],
         defaultRoute?: DefaultRoute,
         sakuraViaDomestic?: boolean,
-      ) =>
-        runActionSerialized(() =>
+      ) => {
+        const res = await runActionSerialized(() =>
           saveAndApplyKiriRules(
             dataRoot,
             directDomains,
@@ -494,17 +566,19 @@ if (cli.helper) {
             defaultRoute,
             sakuraViaDomestic,
           ),
-        ),
+        );
+        void refreshTrayState();
+        return res;
+      },
     );
     handleIpc('kiri:test-domestic-upstream', (_e, outbound: Record<string, unknown>) =>
       testDomesticUpstreamConnectivity(dataRoot, outbound),
     );
-    handleIpc('kiri:save-and-apply-lan', (_e, lan: VirtualLanSettings) =>
-      runActionSerialized(() => saveAndApplyVirtualLan(dataRoot, lan)),
-    );
-    handleIpc('kiri:install-helper', () => runActionSerialized(() => installKiriHelperService(dataRoot)));
-    handleIpc('kiri:uninstall-helper', () => runActionSerialized(() => uninstallKiriHelperService(dataRoot)));
-    handleIpc('kiri:restart-elevated', () => runActionSerialized(() => launchElevatedSelf()));
+    handleIpc('kiri:save-and-apply-lan', async (_e, lan: VirtualLanSettings) => {
+      const res = await runActionSerialized(() => saveAndApplyVirtualLan(dataRoot, lan));
+      void refreshTrayState();
+      return res;
+    });
     handleIpc('kiri:get-app-info', () => ({
       version: app.getVersion(),
       license: 'GPL-3.0-or-later',
@@ -513,9 +587,6 @@ if (cli.helper) {
     handleIpc('kiri:check-updates', () => appUpdater?.checkForUpdates(false));
     handleIpc('kiri:start-update', () =>
       appUpdater ? appUpdater.startUpdateAndInstall() : { ok: false, message: '更新器尚未就绪。' },
-    );
-    handleIpc('kiri:open-release-page', () =>
-      appUpdater ? appUpdater.openReleasePage() : { ok: false, message: '更新器尚未就绪。' },
     );
     ipcMain.on('kiri:hide-window', (event) => {
       try {
@@ -672,6 +743,7 @@ if (cli.helper) {
       })
       .finally(() => {
         launchStarting = false;
+        void refreshTrayState();
       });
   });
 

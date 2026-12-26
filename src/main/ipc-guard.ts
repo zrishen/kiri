@@ -92,22 +92,14 @@ export function validateRendererIpcArgs(channel: string, args: unknown[]): strin
       return args.length <= 1 && (args[0] === undefined || typeof args[0] === 'boolean')
         ? null
         : '无效的 IPC 参数。';
-    case 'kiri:start-service':
-    case 'kiri:stop-service':
-    case 'kiri:restart-service':
-    case 'kiri:restart-gateway':
     case 'kiri:enable-autostart':
     case 'kiri:disable-autostart':
     case 'kiri:refresh-subscription':
     case 'kiri:get-node-delays':
-    case 'kiri:install-helper':
-    case 'kiri:uninstall-helper':
-    case 'kiri:restart-elevated':
     case 'kiri:get-app-info':
     case 'kiri:get-update-state':
     case 'kiri:check-updates':
     case 'kiri:start-update':
-    case 'kiri:open-release-page':
     case 'kiri:hide-window':
       return validateNoArgs(args);
     case 'kiri:set-proxy-mode':
@@ -122,7 +114,6 @@ export function validateRendererIpcArgs(channel: string, args: unknown[]): strin
         ? null
         : '无效的订阅地址。';
     case 'kiri:select-node':
-    case 'kiri:probe-node-delay':
       return args.length === 1 && isShortString(args[0]) ? null : '无效的节点标识。';
     case 'kiri:apply-auto-selection':
       return args.length === 2 &&
@@ -134,7 +125,6 @@ export function validateRendererIpcArgs(channel: string, args: unknown[]): strin
       return args.length === 1 && isStringArray(args[0], 1000, 512)
         ? null
         : '无效的节点测速列表。';
-    case 'kiri:save-rules':
     case 'kiri:save-and-apply-rules':
       return validateRulesArgs(args);
     case 'kiri:test-domestic-upstream':

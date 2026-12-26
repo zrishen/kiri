@@ -24,7 +24,7 @@ Windows 10 / 11 x64.
 - **Three-way split routing**: direct domains go direct, foreign domains use subscription nodes, and everything else goes through your domestic relay; private and LAN addresses always stay direct.
 - **Independent TUN and system proxy**: TUN transparently covers the whole machine; system proxy works with standard privileges for browsers and other proxy-aware apps without overwriting other proxy tools. Existing TUN adapters are detected and avoided safely.
 - **Automatic node selection**: filter by region, search, and run read-only latency tests. Pin a node manually or let Kiri select the best one automatically, with background health checks, failover, and rollback observation.
-- **Domestic relay and virtual LAN**: route foreign nodes through your domestic line, and run an EasyTier virtual LAN over the same line without exposing extra ports.
+- **Standalone virtual LAN**: dedicated sidebar page with online peers and latency, supporting direct EasyTier (with optional P2P hole-punching and automatic relay fallback) or VLESS relay over your domestic line.
 - **Authorize once, run quietly**: grant elevation once through the background service, then toggle TUN, apply rules, and manage autostart without repeated UAC prompts. Closing the window keeps the gateway running in the tray; logon autostart stays silent.
 - **Local-first**: subscriptions, nodes, and rules stay on your machine. Subscription URLs are never shown in the UI or written to logs. No account or cloud service required.
 
@@ -42,9 +42,9 @@ In Rule mode, unmatched traffic can fall back to direct, domestic, foreign, or I
 ## Quick Start
 
 1. Download and launch the installer (or run the portable executable).
-2. Open **线路配置 (Routes)** to import a foreign subscription and optionally configure a domestic proxy.
-3. Open **节点 (Nodes)** to pin a node or enable automatic selection.
-4. Open **概览 (Overview)** to enable TUN or system proxy; enable the background service when prompted for UAC-free control.
+2. Open **系统代理 → 线路配置 (Routes)** to import a foreign subscription and optionally configure a domestic proxy.
+3. Open **系统代理 → 节点 (Nodes)** to pin a node or enable automatic selection, and toggle System Proxy or TUN from the top control area.
+4. Open **虚拟局域网 (Virtual LAN)** to configure Direct (with optional P2P) or VLESS Relay; quick toggles and proxy mode switching are also available in the system tray menu.
 
 > Turn off the Windows system proxy and any other proxy TUN before enabling TUN. Kiri does not provide public nodes or subscriptions; use your own subscription and domestic VPS.
 

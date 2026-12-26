@@ -14,7 +14,6 @@ import { HealthRecordForRefresh, reloadDecision } from './core-refresh';
 import {
   buildEasyTierPeerUri,
   getEasyTierSpawnArgs,
-  isValidProxyUuid,
   normalizeVirtualLanSettings,
   planVirtualLanRuntime,
   queryEasyTierPeers,
@@ -22,6 +21,7 @@ import {
   resolveEasyTierCoreBinary,
   validateVirtualLanSettings,
   virtualLanNeedsDomestic,
+  virtualLanUsesP2p,
   writeEasyTierConfig,
 } from './easytier';
 import { cleanStaleProbeProcesses, killProcessTree } from './isolated-probes';
@@ -301,7 +301,6 @@ export async function runSupervisor(root: string): Promise<void> {
       const lanPlan = planVirtualLanRuntime(lanCfg, {
         hasDomestic,
         elevated: isProcessElevated(),
-        coreAllowed: wantCore,
       });
       const lanDirect = lanPlan.direct;
       const wantLan = lanPlan.wantLan;
@@ -495,8 +494,6 @@ export async function runSupervisor(root: string): Promise<void> {
       if (
         wantLanRelay &&
         !lanRelayProc &&
-        coreProc &&
-        !childDead(coreProc) &&
         Date.now() >= lanRelayRetryAt
       ) {
         if (relayConfigError) {
@@ -556,13 +553,6 @@ export async function runSupervisor(root: string): Promise<void> {
         lastLanError = '虚拟局域网依赖国内代理（Reality）通道，请先配置国内代理。';
       } else if (!lanCfg.networkSecret) {
         lastLanError = '请先填写虚拟局域网密钥。';
-      } else if (
-        (lanCfg.transport === 'hysteria2' || lanCfg.transport === 'tuic') &&
-        !lanCfg.proxyPassword
-      ) {
-        lastLanError = '请填写虚拟局域网代理密码。';
-      } else if (lanCfg.transport === 'tuic' && !isValidProxyUuid(lanCfg.proxyUuid)) {
-        lastLanError = '请填写合法的 TUIC UUID。';
       } else if (!isProcessElevated()) {
         lastLanError = '虚拟局域网需要管理员权限创建虚拟网卡。';
       }
@@ -571,7 +561,7 @@ export async function runSupervisor(root: string): Promise<void> {
         try {
           let readyToStart = true;
           if (!lanDirect) {
-            if (!coreProc || childDead(coreProc)) {
+            if (!lanRelayProc || childDead(lanRelayProc)) {
               readyToStart = false;
             } else if (!(await probeTcpPort('127.0.0.1', lanCfg.relayPort, 400))) {
               readyToStart = false;
@@ -585,7 +575,8 @@ export async function runSupervisor(root: string): Promise<void> {
               throw new Error(`未找到 easytier-core.exe：${etCore}`);
             }
             const etConfigPath = writeEasyTierConfig(root, lanCfg);
-            const etArgs = getEasyTierSpawnArgs(etConfigPath, lanCfg.rpcPort);
+            const effectiveP2p = virtualLanUsesP2p(lanCfg);
+            const etArgs = getEasyTierSpawnArgs(etConfigPath, lanCfg.rpcPort, effectiveP2p);
             const staleLan = removeStaleWintunDevice(lanCfg.devName);
             if (staleLan.state === 'removed') {
               log(`Removed stale WinTun device for EasyTier interface ${lanCfg.devName}.`);
@@ -612,12 +603,8 @@ export async function runSupervisor(root: string): Promise<void> {
             lanPinned = false;
             log(
               lanDirect
-                ? `EasyTier started (PID ${lanProc.pid}) via direct ${buildEasyTierPeerUri(lanCfg)}.`
-                : lanCfg.transport === 'hysteria2'
-                  ? `EasyTier started (PID ${lanProc.pid}) via Hysteria2 relay 127.0.0.1:${lanCfg.relayPort}.`
-                  : lanCfg.transport === 'tuic'
-                    ? `EasyTier started (PID ${lanProc.pid}) via TUIC relay 127.0.0.1:${lanCfg.relayPort}.`
-                    : `EasyTier started (PID ${lanProc.pid}) via Reality relay 127.0.0.1:${lanCfg.relayPort}.`,
+                ? `EasyTier started (PID ${lanProc.pid}) via direct ${buildEasyTierPeerUri(lanCfg)}${effectiveP2p ? ' (P2P enabled)' : ''}.`
+                : `EasyTier started (PID ${lanProc.pid}) via Reality relay 127.0.0.1:${lanCfg.relayPort}.`,
             );
           }
         } catch (err) {

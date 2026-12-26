@@ -5,15 +5,12 @@ export interface VirtualLanRouteLabel {
   hint: string | null;
 }
 
-export function defaultVirtualLanProxyPort(transport: VirtualLanTransport): number {
-  return transport === 'tuic' ? 8443 : 443;
-}
-
-export function formatVirtualLanTransportLabel(transport: VirtualLanTransport): string {
-  if (transport === 'direct') return '直连';
-  if (transport === 'hysteria2') return 'Hysteria2';
-  if (transport === 'tuic') return 'TUIC';
-  return '纯中转';
+export function formatVirtualLanTransportLabel(
+  transport: VirtualLanTransport,
+  enableP2p = false,
+): string {
+  if (transport === 'direct') return enableP2p ? '直连 · P2P' : '直连';
+  return '中转（VLESS）';
 }
 
 export function virtualLanConfigEquals(
@@ -37,12 +34,7 @@ export function virtualLanConfigEquals(
     a.directAddress === b.directAddress &&
     a.directPort === b.directPort &&
     a.directProtocol === b.directProtocol &&
-    a.proxyAddress === b.proxyAddress &&
-    a.proxyPort === b.proxyPort &&
-    a.proxyPassword === b.proxyPassword &&
-    a.proxyUuid === b.proxyUuid &&
-    a.proxySni === b.proxySni &&
-    a.proxyInsecure === b.proxyInsecure
+    a.enableP2p === b.enableP2p
   );
 }
 

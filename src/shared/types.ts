@@ -1,6 +1,6 @@
 export type ProxyMode = 'Rule' | 'Direct' | 'Domestic' | 'Foreign';
 export type DefaultRoute = 'direct' | 'domestic' | 'foreign' | 'geoip';
-export type VirtualLanTransport = 'vless-relay' | 'direct' | 'hysteria2' | 'tuic';
+export type VirtualLanTransport = 'vless-relay' | 'direct';
 export type VirtualLanDirectProtocol = 'udp' | 'tcp';
 
 export interface VirtualLanSettings {
@@ -19,12 +19,7 @@ export interface VirtualLanSettings {
   directAddress: string;
   directPort: number;
   directProtocol: VirtualLanDirectProtocol;
-  proxyAddress: string;
-  proxyPort: number;
-  proxyPassword: string;
-  proxyUuid: string;
-  proxySni: string;
-  proxyInsecure: boolean;
+  enableP2p: boolean;
 }
 
 export interface VirtualLanPeer {
@@ -274,10 +269,6 @@ export interface AppUpdateState {
 
 export interface KiriApi {
   getDashboard(forceFull?: boolean): Promise<DashboardSnapshot>;
-  startService(): Promise<ActionResponse>;
-  stopService(): Promise<ActionResponse>;
-  restartService(): Promise<ActionResponse>;
-  restartGateway(): Promise<ActionResponse>;
   setProxyMode(mode: ProxyMode): Promise<ActionResponse>;
   setTunEnabled(enabled: boolean): Promise<ActionResponse>;
   setSystemProxy(enabled: boolean): Promise<ActionResponse>;
@@ -287,17 +278,8 @@ export interface KiriApi {
   refreshSubscription(): Promise<ActionResponse>;
   selectNode(tag: string): Promise<ActionResponse>;
   applyAutoSelection(scope: 'regions' | 'all', scanNow: boolean): Promise<ActionResponse>;
-  probeNodeDelay(tag: string): Promise<NodeDelayResult>;
   probeNodeDelays(tags: string[]): Promise<NodeDelayResult[]>;
   getNodeDelays(): Promise<NodeDelayCache>;
-  saveRules(
-    directDomains: string[],
-    foreignDomains: string[],
-    domesticUpstream?: Record<string, unknown>,
-    domesticDomains?: string[],
-    defaultRoute?: DefaultRoute,
-    sakuraViaDomestic?: boolean,
-  ): Promise<ActionResponse>;
   saveAndApplyRules(
     directDomains: string[],
     foreignDomains: string[],
@@ -308,15 +290,12 @@ export interface KiriApi {
   ): Promise<ActionResponse>;
   testDomesticUpstream(outbound: Record<string, unknown>): Promise<ActionResponse>;
   saveAndApplyVirtualLan(lan: VirtualLanSettings): Promise<ActionResponse>;
-  installHelperService(): Promise<ActionResponse>;
-  uninstallHelperService(): Promise<ActionResponse>;
-  restartElevated(): Promise<ActionResponse>;
   getAppInfo(): Promise<AppInfo>;
   getUpdateState(): Promise<AppUpdateState>;
   checkForUpdates(): Promise<AppUpdateState>;
   startUpdateAndInstall(): Promise<ActionResponse>;
-  openReleasePage(): Promise<ActionResponse>;
   onUpdateState(listener: (state: AppUpdateState) => void): () => void;
+  onDashboardRefresh(listener: () => void): () => void;
   hideWindow(): void;
   onCloseAttempt(listener: () => void): () => void;
 }

@@ -1,6 +1,6 @@
 # 架构
 
-**Kiri（可狸）** 是一个纯 Electron + TypeScript 实现的本地 Windows 代理网关与透明 TUN 分流控制台：所有 IP 包进入内置 `sing-box`，兼容的 Trojan 订阅提供国外节点，`DomesticUpstream` 提供国内 VPS 兜底。项目不接管系统代理，也不依赖外部 Python、.NET 或 SakuraCat 应用。
+**Kiri（可狸）** 是一个纯 Electron + TypeScript 实现的本地 Windows 代理网关、分流控制台与虚拟局域网管理工具：内置 `sing-box` 提供三路分流，内置 `EasyTier` 提供直连（含可选 P2P）与 VLESS 中转两种虚拟局域网传输，支持网关 TUN 与免管理员 Windows 系统代理两种独立入口，不依赖外部 Python、.NET 或 SakuraCat 应用。
 
 ## 数据流
 
@@ -14,15 +14,15 @@
    └─ HTTP / CONNECT / SOCKS5 → 127.0.0.1:12550 → sing-box
 ```
 
-`8799` 只提供本地代理入口和 `/__health`、`/__status` 查询；普通应用流量由 TUN 透明接管，Windows 系统代理应保持关闭。分步说明见 [PACKET-FLOW.md](PACKET-FLOW.md)。
+`8799` 提供本地 HTTP/SOCKS 代理入口（可配合可选 Windows 系统代理免管理员使用）以及 `/__health`、`/__status` 查询；开启 TUN 模式后普通应用流量由 TUN 透明接管。分步说明见 [PACKET-FLOW.md](PACKET-FLOW.md)。
 
 ## 主要组件
 
 | 路径 | 职责 |
 |---|---|
-| `src/main/index.ts` | Electron 主进程：窗口生命周期（打开即启动、关闭隐藏到托盘、托盘退出即停止）、IPC 串行调度、UAC 提权、`--snapshot` / `--supervisor` 入口 |
+| `src/main/index.ts` | Electron 主进程：窗口生命周期（打开即启动、关闭隐藏到托盘、动态托盘快捷菜单、托盘退出即停止）、IPC 串行调度、`--snapshot` / `--supervisor` / `--helper` 入口 |
 | `src/main/preload.ts` | 安全上下文桥接（`contextIsolation: true`、`sandbox: true`） |
-| `src/renderer/App.tsx` | React 19 四页控制台界面（概览、节点、订阅、规则） |
+| `src/renderer/App.tsx` | React 19 三页控制台界面（系统代理含节点/分流规则/线路配置、虚拟局域网、设置） |
 | `src/core/supervisor.ts` | 常驻守护进程：单实例锁、TUN 冲突监测、sing-box 与网关进程监督、配置定期刷新 |
 | `src/core/gateway-worker.ts` | 独立 `8799` 网关工作进程入口（加载 `gateway-server`、`status-monitor` 与 `latency-selector`） |
 | `src/core/gateway-server.ts` | 单端口 TCP 分流器：本地 `/__health` / `/__status` 与 HTTP/CONNECT/SOCKS5 透明转发 |
@@ -66,12 +66,12 @@ Kiri 复用自身的 `Kiri.exe`（便携版为 `Kiri-Portable-<version>.exe`；�
 
 `DirectDomains` 和 `ForeignDomains` 是域名后缀列表，`example.com` 匹配其子域名。直连域名默认使用物理网卡的 IPv4 DNS（缺失时退回 `china-dns`）；`ForeignDomains` 的 DNS 经 `sakura` 走 `remote-dns`；其余使用 `china-dns`。
 
-## TUN 与系统代理
+## TUN、系统代理与虚拟局域网
 
-- 生产配置包含 TUN 入站，接口名为 `tun`，地址为 `172.31.255.1/30` 和 `fdfe:dcba:9876::1/120`。
-- 默认模式为 `Rule`；在控制台切换「全部直连」会把控制器切到 `Direct`，TUN 保持运行但所有流量直连。
-- 项目不读取、不写入、不恢复 Windows 系统代理。
-- 如果检测到其他正在运行的 TUN（例如 `Meta`、`tun0` 或 `sing-tun`），守护进程拒绝启动核心并进入 `blocked` 状态，避免与宿主代理冲突。
+- 网关支持两种独立入口：TUN 模式（接口名 `tun`，地址 `172.31.255.1/30` 与 `fdfe:dcba:9876::1/120`，全机透明接管）和可选 Windows 系统代理（免管理员接管浏览器，仅操作 Kiri 自身设置的 `127.0.0.1:8799`，绝不覆盖或清除其他代理软件的系统代理，退出时自动清理）。
+- 默认模式为 `Rule`；支持在界面与托盘中热切换 `Rule` / `Direct` / `Domestic` / `Foreign` 四种模式。
+- 如果检测到其他正在运行的 TUN（例如 `Meta`、`tun0` 或 `sing-tun`），开启 TUN 时守护进程会安全避让并进入 `blocked` 状态，避免与宿主代理冲突。
+- 虚拟局域网内置 `EasyTier`，支持 **直连（EasyTier）**（默认经服务器中转，可选开启 P2P 直连，失败自动回落中转）与 **中转（VLESS）**（通过独立 `lan-relay` sing-box 进程复用 `DomesticUpstream`，不依赖海外订阅或主核心）。
 
 ## 节点与入口选择
 

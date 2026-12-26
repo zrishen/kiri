@@ -19,6 +19,7 @@ import {
   resolveEasyTierCoreBinary,
   validateVirtualLanSettings,
   virtualLanNeedsDomestic,
+  virtualLanUsesP2p,
 } from './easytier';
 import { LatencySelector, loadSelectionState, saveSelectionState } from './latency-selector';
 import { recordNodeDelayResult } from './node-delays';
@@ -1875,11 +1876,14 @@ export async function saveAndApplyVirtualLan(
     }
   }
 
-  // Only reload the main core when its TUN exclusion inputs changed; transport
-  // and server address changes only affect EasyTier and the dedicated relay.
+  // Only reload the main core when TUN is enabled and its TUN exclusion inputs
+  // changed; pure system-proxy mode has no TUN adapter, and transport/server
+  // changes only affect EasyTier and the dedicated lan-relay process.
+  const tunEnabled = settings.TunEnabled !== false;
   if (
-    previousLan.enabled !== clean.enabled ||
-    (clean.enabled && previousLan.subnetCidr !== clean.subnetCidr)
+    tunEnabled &&
+    (previousLan.enabled !== clean.enabled ||
+      (clean.enabled && previousLan.subnetCidr !== clean.subnetCidr))
   ) {
     writeTextAtomic(path.join(root, 'state', 'core-reload.request'), 'reload\n');
   }
@@ -1888,12 +1892,8 @@ export async function saveAndApplyVirtualLan(
     ok: true,
     message: clean.enabled
       ? clean.transport === 'direct'
-        ? `虚拟局域网已保存，正在直连 EasyTier ${clean.directProtocol.toUpperCase()}…`
-        : clean.transport === 'hysteria2'
-          ? '虚拟局域网已保存，正在通过 Hysteria2 连接…'
-          : clean.transport === 'tuic'
-            ? '虚拟局域网已保存，正在通过 TUIC 连接…'
-            : '虚拟局域网已保存，正在通过 Reality 通道连接…'
+        ? `虚拟局域网已保存，正在直连 EasyTier ${clean.directProtocol.toUpperCase()}${virtualLanUsesP2p(clean) ? '（已允许 P2P 直连）' : ''}…`
+        : '虚拟局域网已保存，正在通过 Reality 通道连接…'
       : '虚拟局域网已关闭。',
   };
 }

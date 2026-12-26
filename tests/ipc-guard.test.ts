@@ -25,10 +25,12 @@ describe('renderer IPC and navigation guards', () => {
   });
 
   it('validates renderer IPC argument shapes and bounds', () => {
-    expect(validateRendererIpcArgs('kiri:start-service', [])).toBeNull();
+    expect(validateRendererIpcArgs('kiri:get-dashboard', [true])).toBeNull();
+    expect(validateRendererIpcArgs('kiri:get-dashboard', [])).toBeNull();
     expect(validateRendererIpcArgs('kiri:set-proxy-mode', ['Foreign'])).toBeNull();
     expect(validateRendererIpcArgs('kiri:set-proxy-mode', ['Global'])).not.toBeNull();
     expect(validateRendererIpcArgs('kiri:set-tun-enabled', ['yes'])).not.toBeNull();
+    expect(validateRendererIpcArgs('kiri:set-system-proxy', [true])).toBeNull();
     expect(validateRendererIpcArgs('kiri:apply-auto-selection', ['all', false])).toBeNull();
     expect(validateRendererIpcArgs('kiri:apply-auto-selection', ['everything', false])).not.toBeNull();
     expect(validateRendererIpcArgs('kiri:select-node', ['sakura-000'])).toBeNull();
@@ -45,20 +47,13 @@ describe('renderer IPC and navigation guards', () => {
       ]),
     ).toBeNull();
     expect(
-      validateRendererIpcArgs('kiri:save-rules', [
+      validateRendererIpcArgs('kiri:save-and-apply-rules', [
         'not-an-array',
         ['google.com'],
       ]),
     ).not.toBeNull();
     expect(
-      validateRendererIpcArgs('kiri:save-rules', [
-        ['qq.com'],
-        ['google.com'],
-        { type: 'selector' },
-      ]),
-    ).toBeNull();
-    expect(
-      validateRendererIpcArgs('kiri:save-rules', [
+      validateRendererIpcArgs('kiri:save-and-apply-rules', [
         ['qq.com'],
         ['google.com'],
         undefined,
@@ -66,6 +61,11 @@ describe('renderer IPC and navigation guards', () => {
         'invalid-route',
       ]),
     ).not.toBeNull();
+    expect(validateRendererIpcArgs('kiri:save-and-apply-lan', [{ enabled: true }])).toBeNull();
+    // Removed legacy IPC channels are rejected.
+    expect(validateRendererIpcArgs('kiri:start-service', [])).not.toBeNull();
+    expect(validateRendererIpcArgs('kiri:save-rules', [['qq.com'], ['google.com']])).not.toBeNull();
+    expect(validateRendererIpcArgs('kiri:restart-elevated', [])).not.toBeNull();
     expect(validateRendererIpcArgs('kiri:unknown-channel', [])).not.toBeNull();
   });
 });

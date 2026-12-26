@@ -5,15 +5,12 @@ import path from 'node:path';
 import { GatewaySettings } from '../shared/types';
 import { protectSecretFile, stableStringify } from './atomic-fs';
 import {
-  isValidProxyUuid,
   normalizeVirtualLanSettings,
   virtualLanUsesRelay,
 } from './easytier';
 import { resolveSingBoxBinary } from './settings';
 
 const LAN_RELAY_DNS = '223.5.5.5';
-const HYSTERIA2_UP_MBPS = 30;
-const HYSTERIA2_DOWN_MBPS = 100;
 
 export interface LanRelayConfigWriteOptions {
   skipSingBoxCheck?: boolean;
@@ -46,72 +43,21 @@ export function buildLanRelayConfig(
     directOutbound.bind_interface = bindIface;
   }
 
-  let outboundTag = 'domestic';
-  let proxyOutbound: Record<string, unknown>;
-  if (virtualLan.transport === 'hysteria2' || virtualLan.transport === 'tuic') {
-    if (!virtualLan.proxyPassword) {
-      throw new Error('虚拟局域网代理缺少密码。');
-    }
-    outboundTag = 'lan-proxy';
-    if (virtualLan.transport === 'hysteria2') {
-      proxyOutbound = {
-        type: 'hysteria2',
-        tag: 'lan-proxy',
-        server: virtualLan.proxyAddress,
-        server_port: virtualLan.proxyPort,
-        password: virtualLan.proxyPassword,
-        up_mbps: HYSTERIA2_UP_MBPS,
-        down_mbps: HYSTERIA2_DOWN_MBPS,
-        tls: {
-          enabled: true,
-          server_name: virtualLan.proxySni,
-          insecure: virtualLan.proxyInsecure,
-          alpn: ['h3'],
-        },
-        domain_resolver: { server: 'china-dns' },
-      };
-    } else {
-      if (!isValidProxyUuid(virtualLan.proxyUuid)) {
-        throw new Error(`TUIC UUID 格式无效：${virtualLan.proxyUuid}`);
-      }
-      proxyOutbound = {
-        type: 'tuic',
-        tag: 'lan-proxy',
-        server: virtualLan.proxyAddress,
-        server_port: virtualLan.proxyPort,
-        uuid: virtualLan.proxyUuid,
-        password: virtualLan.proxyPassword,
-        congestion_control: 'bbr',
-        udp_relay_mode: 'native',
-        tls: {
-          enabled: true,
-          server_name: virtualLan.proxySni,
-          insecure: virtualLan.proxyInsecure,
-          alpn: ['h3'],
-        },
-        domain_resolver: { server: 'china-dns' },
-      };
-    }
-    if (bindIface) {
-      proxyOutbound.bind_interface = bindIface;
-    }
-  } else {
-    const domesticRaw = settings.DomesticUpstream || {};
-    const domesticType = String(domesticRaw.type || '').trim();
-    if (!domesticType) {
-      throw new Error('虚拟局域网缺少国内代理（Reality）配置。');
-    }
-    if (domesticType === 'selector' || domesticType === 'urltest') {
-      throw new Error('国内代理只支持单条服务器配置。');
-    }
-    proxyOutbound = {
-      ...structuredClone(domesticRaw),
-      tag: 'domestic',
-      domain_resolver: { server: 'china-dns' },
-    };
-    if (bindIface) {
-      proxyOutbound.bind_interface = bindIface;
-    }
+  const domesticRaw = settings.DomesticUpstream || {};
+  const domesticType = String(domesticRaw.type || '').trim();
+  if (!domesticType) {
+    throw new Error('虚拟局域网缺少国内代理（Reality）配置。');
+  }
+  if (domesticType === 'selector' || domesticType === 'urltest') {
+    throw new Error('国内代理只支持单条服务器配置。');
+  }
+  const proxyOutbound: Record<string, unknown> = {
+    ...structuredClone(domesticRaw),
+    tag: 'domestic',
+    domain_resolver: { server: 'china-dns' },
+  };
+  if (bindIface) {
+    proxyOutbound.bind_interface = bindIface;
   }
 
   return {
@@ -150,7 +96,7 @@ export function buildLanRelayConfig(
         {
           inbound: ['lan-relay-in'],
           action: 'route',
-          outbound: outboundTag,
+          outbound: 'domestic',
         },
       ],
       final: 'direct',

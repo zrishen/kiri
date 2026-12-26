@@ -4,7 +4,6 @@ import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { protectSecretFile, writeTextAtomic } from './atomic-fs';
-import { defaultVirtualLanProxyPort } from '../shared/virtual-lan-view';
 import {
   VirtualLanDirectProtocol,
   VirtualLanPeer,
@@ -28,12 +27,7 @@ export const DEFAULT_VIRTUAL_LAN: VirtualLanSettings = {
   directAddress: '106.52.205.122',
   directPort: 11010,
   directProtocol: 'udp',
-  proxyAddress: '106.52.205.122',
-  proxyPort: 443,
-  proxyPassword: '',
-  proxyUuid: '',
-  proxySni: 'www.tencent.com',
-  proxyInsecure: true,
+  enableP2p: false,
 };
 
 function sanitizePort(val: unknown, fallback: number): number {
@@ -45,9 +39,11 @@ function sanitizePort(val: unknown, fallback: number): number {
 export function normalizeVirtualLanSettings(raw?: Partial<VirtualLanSettings> | null): VirtualLanSettings {
   const src = raw && typeof raw === 'object' ? raw : {};
   const defaultHost = os.hostname() || 'kiri-win';
+  const rawTransport = (src as Record<string, unknown>).transport;
+  // Backward-compatible silent fallback: legacy hysteria2/tuic configs map to direct.
   const transport: VirtualLanTransport =
-    src.transport === 'direct' || src.transport === 'hysteria2' || src.transport === 'tuic'
-      ? src.transport
+    rawTransport === 'direct' || rawTransport === 'hysteria2' || rawTransport === 'tuic'
+      ? 'direct'
       : 'vless-relay';
   const directProtocol: VirtualLanDirectProtocol = src.directProtocol === 'tcp' ? 'tcp' : 'udp';
   return {
@@ -68,17 +64,7 @@ export function normalizeVirtualLanSettings(raw?: Partial<VirtualLanSettings> | 
       DEFAULT_VIRTUAL_LAN.directAddress,
     directPort: sanitizePort(src.directPort, DEFAULT_VIRTUAL_LAN.directPort),
     directProtocol,
-    proxyAddress:
-      String(src.proxyAddress ?? DEFAULT_VIRTUAL_LAN.proxyAddress).trim() ||
-      DEFAULT_VIRTUAL_LAN.proxyAddress,
-    proxyPort: sanitizePort(src.proxyPort, defaultVirtualLanProxyPort(transport)),
-    proxyPassword: String(src.proxyPassword ?? '').trim(),
-    proxyUuid: String(src.proxyUuid ?? '').trim(),
-    proxySni: String(src.proxySni ?? DEFAULT_VIRTUAL_LAN.proxySni).trim() || DEFAULT_VIRTUAL_LAN.proxySni,
-    proxyInsecure:
-      typeof src.proxyInsecure === 'boolean'
-        ? src.proxyInsecure
-        : DEFAULT_VIRTUAL_LAN.proxyInsecure,
+    enableP2p: Boolean(src.enableP2p),
   };
 }
 
@@ -86,7 +72,6 @@ const IPV4_OR_CIDR_RE = /^(\d{1,3}\.){3}\d{1,3}(\/([1-9]|[12]\d|3[0-2]))?$/;
 const CIDR_RE = /^(\d{1,3}\.){3}\d{1,3}\/([1-9]|[12]\d|3[0-2])$/;
 const HOSTNAME_RE =
   /^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
-const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 function getSubnetPrefix(cidr: string): number | null {
   const match = CIDR_RE.exec(String(cidr || '').trim());
@@ -108,14 +93,10 @@ function isValidServerAddress(address: string): boolean {
   return HOSTNAME_RE.test(value);
 }
 
-export function isValidProxyUuid(value: string): boolean {
-  return UUID_RE.test(String(value || '').trim());
-}
-
 export function virtualLanNeedsDomestic(
   lan: Pick<VirtualLanSettings, 'transport'> | null | undefined,
 ): boolean {
-  return lan?.transport !== 'direct' && lan?.transport !== 'hysteria2' && lan?.transport !== 'tuic';
+  return lan?.transport !== 'direct';
 }
 
 export function virtualLanUsesRelay(
@@ -124,10 +105,16 @@ export function virtualLanUsesRelay(
   return lan?.transport !== 'direct';
 }
 
+export function virtualLanUsesP2p(
+  lan: Pick<VirtualLanSettings, 'transport' | 'enableP2p'> | null | undefined,
+): boolean {
+  return lan?.transport === 'direct' && Boolean(lan.enableP2p);
+}
+
 export interface VirtualLanRuntimePlanInput {
   hasDomestic: boolean;
   elevated: boolean;
-  coreAllowed: boolean;
+  coreAllowed?: boolean;
 }
 
 export interface VirtualLanRuntimePlan {
@@ -139,8 +126,9 @@ export interface VirtualLanRuntimePlan {
 
 /**
  * Decides which Virtual LAN runtime pieces should run for the current config.
- * Direct mode only needs EasyTier itself; relay mode keeps depending on the
- * domestic Reality upstream and the main sing-box core as before.
+ * Both direct and vless-relay modes are decoupled from the main sing-box core:
+ * direct mode only needs EasyTier itself, while vless-relay runs its own
+ * dedicated lan-relay sing-box process backed by DomesticUpstream.
  */
 export function planVirtualLanRuntime(
   lan: VirtualLanSettings,
@@ -156,8 +144,8 @@ export function planVirtualLanRuntime(
   return {
     direct,
     wantLan,
-    wantEasyTier: wantLan && (direct || options.coreAllowed),
-    wantLanRelay: wantLan && !direct && options.coreAllowed,
+    wantEasyTier: wantLan,
+    wantLanRelay: wantLan && !direct,
   };
 }
 
@@ -169,11 +157,9 @@ export function validateVirtualLanSettings(raw: Partial<VirtualLanSettings>): Vi
     rawTransport !== null &&
     rawTransport !== '' &&
     rawTransport !== 'vless-relay' &&
-    rawTransport !== 'direct' &&
-    rawTransport !== 'hysteria2' &&
-    rawTransport !== 'tuic'
+    rawTransport !== 'direct'
   ) {
-    throw new Error('虚拟局域网传输模式无效（仅支持 vless-relay、direct、hysteria2 或 tuic）。');
+    throw new Error('虚拟局域网传输模式无效（仅支持 vless-relay 或 direct）。');
   }
   const rawProtocol = rawRecord.directProtocol;
   if (
@@ -214,23 +200,6 @@ export function validateVirtualLanSettings(raw: Partial<VirtualLanSettings>): Vi
   }
   if (!isValidServerAddress(cfg.directAddress)) {
     throw new Error(`直连服务器地址无效：${cfg.directAddress}`);
-  }
-  if (!isValidServerAddress(cfg.proxyAddress)) {
-    throw new Error(`代理服务器地址无效：${cfg.proxyAddress}`);
-  }
-  if (!isValidServerAddress(cfg.proxySni)) {
-    throw new Error(`代理 SNI 无效：${cfg.proxySni}`);
-  }
-  if (cfg.transport === 'hysteria2' || cfg.transport === 'tuic') {
-    if (!cfg.proxyPassword) {
-      throw new Error('请填写虚拟局域网代理密码。');
-    }
-    if (/[\u0000-\u001f\u007f]/.test(cfg.proxyPassword)) {
-      throw new Error('代理密码不能包含换行或控制字符。');
-    }
-    if (cfg.transport === 'tuic' && !isValidProxyUuid(cfg.proxyUuid)) {
-      throw new Error(`TUIC UUID 格式无效：${cfg.proxyUuid}`);
-    }
   }
   return cfg;
 }
@@ -280,11 +249,12 @@ export function buildEasyTierPeerUri(lan: VirtualLanSettings): string {
         : lan.directAddress;
     return `${lan.directProtocol}://${host}:${lan.directPort}`;
   }
-  // vless-relay, hysteria2 and tuic all terminate at the local lan-relay inbound.
+  // vless-relay terminates at the local lan-relay inbound.
   return `tcp://127.0.0.1:${lan.relayPort}`;
 }
 
 export function buildEasyTierConfigToml(lan: VirtualLanSettings): string {
+  const effectiveP2p = virtualLanUsesP2p(lan);
   const lines: string[] = [
     `instance_name = "${tomlEscape(lan.networkName)}"`,
     `hostname = "${tomlEscape(lan.hostname)}"`,
@@ -298,7 +268,7 @@ export function buildEasyTierConfigToml(lan: VirtualLanSettings): string {
     lines.push('dhcp = true');
   }
   lines.push(
-    'listeners = []',
+    effectiveP2p ? 'listeners = ["udp://0.0.0.0:0", "tcp://0.0.0.0:0"]' : 'listeners = []',
     '',
     '[[peer]]',
     `uri = "${tomlEscape(buildEasyTierPeerUri(lan))}"`,
@@ -309,9 +279,19 @@ export function buildEasyTierConfigToml(lan: VirtualLanSettings): string {
     '',
     '[flags]',
     `dev_name = "${tomlEscape(lan.devName)}"`,
-    'bind_device = false',
-    'disable_p2p = true',
-    'disable_udp_hole_punching = true',
+    ...(effectiveP2p
+      ? [
+          'bind_device = true',
+          'disable_p2p = false',
+          'disable_udp_hole_punching = false',
+          'disable_sym_hole_punching = true',
+          'disable_upnp = true',
+        ]
+      : [
+          'bind_device = false',
+          'disable_p2p = true',
+          'disable_udp_hole_punching = true',
+        ]),
     'disable_ipv6 = true',
     'private_mode = true',
     '',
@@ -326,7 +306,14 @@ export function writeEasyTierConfig(root: string, lan: VirtualLanSettings): stri
   return configPath;
 }
 
-export function getEasyTierSpawnArgs(configPath: string, rpcPort: number): string[] {
+export function getEasyTierSpawnArgs(
+  configPath: string,
+  rpcPort: number,
+  enableP2p = false,
+): string[] {
+  if (enableP2p) {
+    return ['-r', `127.0.0.1:${rpcPort}`, '-c', configPath, '--stun-servers-v6'];
+  }
   return [
     '-r',
     `127.0.0.1:${rpcPort}`,
