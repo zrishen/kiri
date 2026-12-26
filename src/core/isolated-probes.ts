@@ -99,7 +99,37 @@ export interface ProbePoolHandle {
 
 let activeProbeMutex: Promise<void> = Promise.resolve();
 
-export async function openIsolatedProbePool(root: string, candidateTags: string[]): Promise<ProbePoolHandle> {
+function createProbeAbortError(): Error {
+  const err = new Error('Isolated probe aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((r) => setTimeout(r, ms));
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export async function openIsolatedProbePool(
+  root: string,
+  candidateTags: string[],
+  signal?: AbortSignal,
+): Promise<ProbePoolHandle> {
+  if (signal?.aborted) {
+    throw createProbeAbortError();
+  }
+
   let releaseLock!: () => void;
   const prevLock = activeProbeMutex;
   activeProbeMutex = new Promise<void>((res) => {
@@ -111,6 +141,10 @@ export async function openIsolatedProbePool(root: string, candidateTags: string[
   const tempDir = path.join(root, 'work', `isolated-probes-${crypto.randomBytes(6).toString('hex')}`);
 
   try {
+    if (signal?.aborted) {
+      throw createProbeAbortError();
+    }
+
     const mainCfg = readJsonSafe<{ outbounds?: Array<Record<string, unknown>> } | null>(
       path.join(root, 'config', 'config.json'),
       null,
@@ -201,6 +235,10 @@ export async function openIsolatedProbePool(root: string, candidateTags: string[
       },
     };
 
+    if (signal?.aborted) {
+      throw createProbeAbortError();
+    }
+
     fs.mkdirSync(tempDir, { recursive: true });
     const cfgPath = path.join(tempDir, 'probe-config.json');
     writeJsonAtomic(cfgPath, probeConfig);
@@ -223,6 +261,9 @@ export async function openIsolatedProbePool(root: string, candidateTags: string[
     const portList = Object.values(ports);
     let allReady = false;
     while (Date.now() < deadline) {
+      if (signal?.aborted) {
+        throw createProbeAbortError();
+      }
       if (spawnError) {
         throw spawnError;
       }
@@ -230,11 +271,14 @@ export async function openIsolatedProbePool(root: string, candidateTags: string[
         throw new Error(`Isolated probe sing-box exited early (${proc.exitCode})`);
       }
       const checks = await Promise.all(portList.map((p) => probeTcpPort('127.0.0.1', p, 400)));
+      if (signal?.aborted) {
+        throw createProbeAbortError();
+      }
       if (checks.every(Boolean)) {
         allReady = true;
         break;
       }
-      await new Promise((r) => setTimeout(r, 150));
+      await waitAbortable(150, signal);
     }
 
     if (!allReady) {
@@ -245,6 +289,7 @@ export async function openIsolatedProbePool(root: string, candidateTags: string[
     const close = () => {
       if (closed) return;
       closed = true;
+      signal?.removeEventListener('abort', close);
       if (proc?.pid) {
         killProcessTree(proc.pid);
       }
@@ -255,6 +300,14 @@ export async function openIsolatedProbePool(root: string, candidateTags: string[
       }
       releaseLock();
     };
+
+    if (signal) {
+      if (signal.aborted) {
+        close();
+        throw createProbeAbortError();
+      }
+      signal.addEventListener('abort', close, { once: true });
+    }
 
     return { ports, close };
   } catch (err) {

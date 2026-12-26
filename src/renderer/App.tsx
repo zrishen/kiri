@@ -15,7 +15,6 @@ import {
   DomesticFormState,
   emptyDomesticForm,
   parseDomesticForm,
-  SHADOWSOCKS_METHODS,
 } from '../shared/domestic-form';
 import {
   ActionResponse,
@@ -201,6 +200,9 @@ export function App() {
   const nodeUndoTimerRef = useRef<number | null>(null);
   const cancelTestRef = useRef(false);
   const testingNodesRef = useRef(false);
+  const testRunIdRef = useRef(0);
+  const activeBatchTagsRef = useRef<string[]>([]);
+  const singleTestingTagsRef = useRef<Set<string>>(new Set());
   const actionEpochRef = useRef(0);
   const activeActionRef = useRef(false);
 
@@ -603,22 +605,50 @@ export function App() {
     return Math.max(0, Math.ceil((average * (testProgress.total - testProgress.done)) / 1000));
   }, [testProgress]);
 
+  const stopDelayTests = useCallback(() => {
+    testRunIdRef.current += 1;
+    cancelTestRef.current = true;
+    const pendingTags = [
+      ...activeBatchTagsRef.current,
+      ...Array.from(singleTestingTagsRef.current),
+    ];
+    activeBatchTagsRef.current = [];
+    singleTestingTagsRef.current.clear();
+    testingNodesRef.current = false;
+    setTestingNodes(false);
+    setTestProgress(null);
+    if (pendingTags.length > 0) {
+      setDelays((prev) => cancelPendingDelayTargets(prev, pendingTags));
+    }
+    void window.kiri.cancelNodeDelayProbe().catch(() => undefined);
+  }, []);
+
   const runDelayTests = useCallback(async (targets: Array<{ tag: string }>) => {
     if (targets.length === 0 || testingNodesRef.current) return [] as string[];
+    const hadSingleProbes = singleTestingTagsRef.current.size > 0;
+    const runId = testRunIdRef.current + 1;
+    testRunIdRef.current = runId;
     testingNodesRef.current = true;
     cancelTestRef.current = false;
+    singleTestingTagsRef.current.clear();
     setTestingNodes(true);
     const startedAt = Date.now();
     const targetTags = targets.map((item) => item.tag);
+    activeBatchTagsRef.current = targetTags;
     setTestProgress({ done: 0, total: targets.length, startedAt, lastAt: startedAt, finished: false });
     setDelays((prev) => queueDelayTargets(prev, targetTags));
+
+    if (hadSingleProbes) {
+      await window.kiri.cancelNodeDelayProbe().catch(() => undefined);
+      if (runId !== testRunIdRef.current || cancelTestRef.current) return [] as string[];
+    }
 
     let index = 0;
     let done = 0;
     const failed: string[] = [];
     const chunkSize = 8;
 
-    while (index < targets.length && !cancelTestRef.current) {
+    while (index < targets.length && !cancelTestRef.current && runId === testRunIdRef.current) {
       const chunk = targets.slice(index, index + chunkSize);
       index += chunk.length;
       setDelays((prev) => markDelayTargetsTesting(prev, chunk.map((item) => item.tag)));
@@ -634,7 +664,7 @@ export function App() {
           hint: '测试失败',
         }));
       }
-      if (cancelTestRef.current) break;
+      if (cancelTestRef.current || runId !== testRunIdRef.current) return failed;
 
       for (const result of results) {
         if (result.status !== 'ok') {
@@ -651,17 +681,46 @@ export function App() {
       setDelays((prev) => applyDelayResults(prev, results));
     }
 
-    if (cancelTestRef.current) {
-      setDelays((prev) => cancelPendingDelayTargets(prev, targetTags));
-      setTestProgress(null);
-    } else {
-      setTestProgress((prev) =>
-        prev ? { ...prev, done: prev.total, lastAt: Date.now(), finished: true } : prev,
-      );
+    if (cancelTestRef.current || runId !== testRunIdRef.current) {
+      return failed;
     }
+
+    setTestProgress((prev) =>
+      prev ? { ...prev, done: prev.total, lastAt: Date.now(), finished: true } : prev,
+    );
+    activeBatchTagsRef.current = [];
     testingNodesRef.current = false;
     setTestingNodes(false);
     return failed;
+  }, []);
+
+  const handleProbeSingleNode = useCallback(async (tag: string) => {
+    if (testingNodesRef.current || singleTestingTagsRef.current.has(tag)) return;
+    const runId = testRunIdRef.current;
+    singleTestingTagsRef.current.add(tag);
+    setDelays((prev) => markDelayTargetsTesting(prev, [tag]));
+
+    let results: NodeDelayResult[];
+    try {
+      results = await window.kiri.probeNodeDelays([tag]);
+    } catch {
+      results = [{ tag, status: 'error', delayMs: null, hint: '测试失败' }];
+    } finally {
+      singleTestingTagsRef.current.delete(tag);
+    }
+
+    if (runId !== testRunIdRef.current || testingNodesRef.current) return;
+    const normalized: NodeDelayResult[] =
+      results.length > 0
+        ? results
+        : [{ tag, status: 'error', delayMs: null, hint: '测试失败' }];
+    for (const result of normalized) {
+      if (result.status === 'ok' && result.timestamp) {
+        const testedAt = result.timestamp;
+        setLastDelayTestAt((prev) => (prev && prev > testedAt ? prev : testedAt));
+      }
+    }
+    setDelays((prev) => applyDelayResults(prev, normalized));
   }, []);
 
   useEffect(() => {
@@ -1474,7 +1533,7 @@ export function App() {
       ? `当前由其他软件接管：${snap.systemProxy.server || '未知地址'}`
       : '免管理员接管浏览器代理';
 
-  const contentNoScroll = tab === 'proxy' && (proxySubTab === 'nodes' || proxySubTab === 'rules');
+  const contentNoScroll = tab === 'proxy';
   const nodeCount = snap?.catalog.nodes.length ?? 0;
   const peerCount = snap?.virtualLan?.peers.length ?? 0;
 
@@ -1801,9 +1860,7 @@ export function App() {
                         <button
                           type="button"
                           className="btn btn-danger"
-                          onClick={() => {
-                            cancelTestRef.current = true;
-                          }}
+                          onClick={stopDelayTests}
                         >
                           停止测试
                         </button>
@@ -1882,7 +1939,9 @@ export function App() {
                           region={n.region}
                           selected={n.tag === activeNodeTag}
                           delay={delays[n.tag]}
+                          canTest={canOperate && !testingNodes}
                           onSelect={handleRowSwitch}
+                          onTestNode={handleProbeSingleNode}
                         />
                       ))
                     )}
@@ -2237,7 +2296,7 @@ export function App() {
                     {showDomesticForm && (
                       <div className="flat-section">
                         <div className="flat-row-between" style={{ marginBottom: 14 }}>
-                          <span className="card-hint">支持 VLESS / Trojan / Shadowsocks 单条服务器配置</span>
+                          <span className="card-hint">支持 VLESS / Trojan 单条服务器配置</span>
                           <div className="seg-group" role="tablist" aria-label="国内代理编辑模式">
                             <button
                               type="button"
@@ -2372,154 +2431,127 @@ export function App() {
                                   </div>
                                 )}
                               </div>
+                            </div>
 
-                              {domesticForm.protocol === 'shadowsocks' && (
+                            <div className="flat-section">
+                              <div className="flat-toggle-row">
+                                <div className="settings-copy">
+                                  <div className="settings-title">TLS</div>
+                                  <div className="settings-desc">启用 TLS，并可填写 SNI 或服务器名称</div>
+                                </div>
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={domesticForm.tlsEnabled}
+                                  aria-label="国内代理启用 TLS"
+                                  className={`toggle-switch ${domesticForm.tlsEnabled ? 'on' : ''}`}
+                                  onClick={() => updateDomesticForm({ tlsEnabled: !domesticForm.tlsEnabled })}
+                                >
+                                  <span className="toggle-knob" />
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="form-grid">
+                              {domesticForm.tlsEnabled && (
                                 <div className="field">
-                                  <label className="field-label" htmlFor="domestic-method">
-                                    加密方式
+                                  <label className="field-label" htmlFor="domestic-sni">
+                                    SNI / 服务器名称（可选）
                                   </label>
-                                  <select
-                                    id="domestic-method"
-                                    className="select"
-                                    value={domesticForm.method}
-                                    onChange={(e) => updateDomesticForm({ method: e.target.value })}
-                                  >
-                                    {SHADOWSOCKS_METHODS.map((method) => (
-                                      <option key={method} value={method}>
-                                        {method}
-                                      </option>
-                                    ))}
-                                    {!SHADOWSOCKS_METHODS.includes(domesticForm.method) && (
-                                      <option value={domesticForm.method}>{domesticForm.method}</option>
+                                  <input
+                                    id="domestic-sni"
+                                    className="input"
+                                    value={domesticForm.serverName}
+                                    onChange={(e) => updateDomesticForm({ serverName: e.target.value })}
+                                    placeholder="留空时使用服务器地址"
+                                    spellCheck={false}
+                                  />
+                                </div>
+                              )}
+
+                              <div className="field">
+                                <label className="field-label" htmlFor="domestic-transport">
+                                  传输方式
+                                </label>
+                                <select
+                                  id="domestic-transport"
+                                  className="select"
+                                  value={domesticForm.transportType}
+                                  onChange={(e) => updateDomesticForm({ transportType: e.target.value })}
+                                >
+                                  <option value="tcp">TCP（默认）</option>
+                                  <option value="ws">WebSocket</option>
+                                  <option value="grpc">gRPC</option>
+                                  <option value="http">HTTP</option>
+                                  {!['tcp', 'ws', 'grpc', 'http'].includes(domesticForm.transportType) && (
+                                    <option value={domesticForm.transportType}>
+                                      {domesticForm.transportType}
+                                    </option>
+                                  )}
+                                </select>
+                              </div>
+
+                              {(domesticForm.transportType === 'ws' ||
+                                domesticForm.transportType === 'http') && (
+                                <>
+                                  <div className="field">
+                                    <label className="field-label" htmlFor="domestic-path">
+                                      路径
+                                    </label>
+                                    <input
+                                      id="domestic-path"
+                                      className={`input ${
+                                        domesticFieldErrors.transportPath ? 'input-invalid' : ''
+                                      }`}
+                                      value={domesticForm.transportPath}
+                                      onChange={(e) => updateDomesticForm({ transportPath: e.target.value })}
+                                      placeholder="/ws"
+                                      spellCheck={false}
+                                      aria-invalid={Boolean(domesticFieldErrors.transportPath)}
+                                      aria-describedby={
+                                        domesticFieldErrors.transportPath ? 'domestic-path-error' : undefined
+                                      }
+                                    />
+                                    {domesticFieldErrors.transportPath && (
+                                      <div className="field-error" id="domestic-path-error">
+                                        {domesticFieldErrors.transportPath}
+                                      </div>
                                     )}
-                                  </select>
+                                  </div>
+                                  <div className="field">
+                                    <label className="field-label" htmlFor="domestic-host">
+                                      Host（可选）
+                                    </label>
+                                    <input
+                                      id="domestic-host"
+                                      className="input"
+                                      value={domesticForm.transportHost}
+                                      onChange={(e) => updateDomesticForm({ transportHost: e.target.value })}
+                                      placeholder="cdn.example.com"
+                                      spellCheck={false}
+                                    />
+                                  </div>
+                                </>
+                              )}
+
+                              {domesticForm.transportType === 'grpc' && (
+                                <div className="field">
+                                  <label className="field-label" htmlFor="domestic-service">
+                                    gRPC 服务名（可选）
+                                  </label>
+                                  <input
+                                    id="domestic-service"
+                                    className="input"
+                                    value={domesticForm.transportServiceName}
+                                    onChange={(e) =>
+                                      updateDomesticForm({ transportServiceName: e.target.value })
+                                    }
+                                    placeholder="grpc-service"
+                                    spellCheck={false}
+                                  />
                                 </div>
                               )}
                             </div>
-
-                            {domesticForm.protocol !== 'shadowsocks' && (
-                              <>
-                                <div className="flat-section">
-                                  <div className="flat-toggle-row">
-                                    <div className="settings-copy">
-                                      <div className="settings-title">TLS</div>
-                                      <div className="settings-desc">启用 TLS，并可填写 SNI 或服务器名称</div>
-                                    </div>
-                                    <button
-                                      type="button"
-                                      role="switch"
-                                      aria-checked={domesticForm.tlsEnabled}
-                                      aria-label="国内代理启用 TLS"
-                                      className={`toggle-switch ${domesticForm.tlsEnabled ? 'on' : ''}`}
-                                      onClick={() => updateDomesticForm({ tlsEnabled: !domesticForm.tlsEnabled })}
-                                    >
-                                      <span className="toggle-knob" />
-                                    </button>
-                                  </div>
-                                </div>
-
-                                <div className="form-grid">
-                                  {domesticForm.tlsEnabled && (
-                                    <div className="field">
-                                      <label className="field-label" htmlFor="domestic-sni">
-                                        SNI / 服务器名称（可选）
-                                      </label>
-                                      <input
-                                        id="domestic-sni"
-                                        className="input"
-                                        value={domesticForm.serverName}
-                                        onChange={(e) => updateDomesticForm({ serverName: e.target.value })}
-                                        placeholder="留空时使用服务器地址"
-                                        spellCheck={false}
-                                      />
-                                    </div>
-                                  )}
-
-                                  <div className="field">
-                                    <label className="field-label" htmlFor="domestic-transport">
-                                      传输方式
-                                    </label>
-                                    <select
-                                      id="domestic-transport"
-                                      className="select"
-                                      value={domesticForm.transportType}
-                                      onChange={(e) => updateDomesticForm({ transportType: e.target.value })}
-                                    >
-                                      <option value="tcp">TCP（默认）</option>
-                                      <option value="ws">WebSocket</option>
-                                      <option value="grpc">gRPC</option>
-                                      <option value="http">HTTP</option>
-                                      {!['tcp', 'ws', 'grpc', 'http'].includes(domesticForm.transportType) && (
-                                        <option value={domesticForm.transportType}>
-                                          {domesticForm.transportType}
-                                        </option>
-                                      )}
-                                    </select>
-                                  </div>
-
-                                  {(domesticForm.transportType === 'ws' ||
-                                    domesticForm.transportType === 'http') && (
-                                    <>
-                                      <div className="field">
-                                        <label className="field-label" htmlFor="domestic-path">
-                                          路径
-                                        </label>
-                                        <input
-                                          id="domestic-path"
-                                          className={`input ${
-                                            domesticFieldErrors.transportPath ? 'input-invalid' : ''
-                                          }`}
-                                          value={domesticForm.transportPath}
-                                          onChange={(e) => updateDomesticForm({ transportPath: e.target.value })}
-                                          placeholder="/ws"
-                                          spellCheck={false}
-                                          aria-invalid={Boolean(domesticFieldErrors.transportPath)}
-                                          aria-describedby={
-                                            domesticFieldErrors.transportPath ? 'domestic-path-error' : undefined
-                                          }
-                                        />
-                                        {domesticFieldErrors.transportPath && (
-                                          <div className="field-error" id="domestic-path-error">
-                                            {domesticFieldErrors.transportPath}
-                                          </div>
-                                        )}
-                                      </div>
-                                      <div className="field">
-                                        <label className="field-label" htmlFor="domestic-host">
-                                          Host（可选）
-                                        </label>
-                                        <input
-                                          id="domestic-host"
-                                          className="input"
-                                          value={domesticForm.transportHost}
-                                          onChange={(e) => updateDomesticForm({ transportHost: e.target.value })}
-                                          placeholder="cdn.example.com"
-                                          spellCheck={false}
-                                        />
-                                      </div>
-                                    </>
-                                  )}
-
-                                  {domesticForm.transportType === 'grpc' && (
-                                    <div className="field">
-                                      <label className="field-label" htmlFor="domestic-service">
-                                        gRPC 服务名（可选）
-                                      </label>
-                                      <input
-                                        id="domestic-service"
-                                        className="input"
-                                        value={domesticForm.transportServiceName}
-                                        onChange={(e) =>
-                                          updateDomesticForm({ transportServiceName: e.target.value })
-                                        }
-                                        placeholder="grpc-service"
-                                        spellCheck={false}
-                                      />
-                                    </div>
-                                  )}
-                                </div>
-                              </>
-                            )}
                           </div>
                         ) : (
                           <div className="domestic-json">
@@ -2540,7 +2572,7 @@ export function App() {
                                 setDomesticTest(null);
                               }}
                               placeholder={
-                                '粘贴 VLESS / Trojan / Shadowsocks 单条 JSON 配置，例如：\n{\n  "type": "vless",\n  "server": "1.2.3.4",\n  "server_port": 443,\n  "uuid": "..."\n}'
+                                '粘贴 VLESS / Trojan 单条 JSON 配置，例如：\n{\n  "type": "vless",\n  "server": "1.2.3.4",\n  "server_port": 443,\n  "uuid": "..."\n}'
                               }
                             />
                           </div>
@@ -3077,7 +3109,7 @@ export function App() {
                 <div className="about-list">
                   <div className="about-row">
                     <span>应用</span>
-                    <strong>Kiri（可狸网关）</strong>
+                    <strong>Kiri (可狸网关)</strong>
                   </div>
                   <div className="about-row">
                     <span>版本</span>
@@ -3215,21 +3247,27 @@ const NodeRow = React.memo(function NodeRow({
   region,
   selected,
   delay,
+  canTest,
   onSelect,
+  onTestNode,
 }: {
   tag: string;
   name: string;
   region: string;
   selected: boolean;
   delay: NodeDelayResult | undefined;
+  canTest: boolean;
   onSelect: (tag: string) => void;
+  onTestNode: (tag: string) => void;
 }) {
   let delayText = '—';
   let delayClass = 'delay-muted';
-  if (delay?.status === 'testing') {
+  const isTesting = delay?.status === 'testing';
+  const isQueued = isQueuedDelayResult(delay);
+  if (isTesting) {
     delayText = '测试中…';
     delayClass = 'delay-testing';
-  } else if (isQueuedDelayResult(delay)) {
+  } else if (isQueued) {
     delayText = '等待测试…';
     delayClass = 'delay-muted';
   } else if (delay?.status === 'ok' && delay.delayMs !== null) {
@@ -3245,6 +3283,16 @@ const NodeRow = React.memo(function NodeRow({
     delayText = '已取消';
     delayClass = 'delay-muted';
   }
+
+  const delayTitle = isTesting
+    ? '正在测试此节点延迟…'
+    : isQueued
+      ? '等待批量测试…'
+      : delay?.timestamp
+        ? `上次测试 ${formatTestTimestamp(delay.timestamp)} · 点击重新测速`
+        : delay?.hint
+          ? `${delay.hint} · 点击测试此节点延迟`
+          : '点击测试此节点延迟';
 
   return (
     <div
@@ -3265,15 +3313,25 @@ const NodeRow = React.memo(function NodeRow({
       <div className="node-cell-ellipsis" title={name}>{name}</div>
       <div className="node-cell-ellipsis">{region}</div>
       <div className="node-cell-ellipsis mono-cell">{tag}</div>
-      <div
-        className={delayClass}
-        title={
-          delay?.timestamp
-            ? `上次测试 ${formatTestTimestamp(delay.timestamp)}`
-            : delay?.hint || ''
-        }
-      >
-        {delayText}
+      <div className="node-delay-cell">
+        <button
+          type="button"
+          className={`delay-trigger ${delayClass}`}
+          disabled={!canTest || isTesting || isQueued}
+          aria-label={`测试 ${name} 延迟`}
+          title={delayTitle}
+          onClick={(e) => {
+            e.stopPropagation();
+            onTestNode(tag);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.stopPropagation();
+            }
+          }}
+        >
+          {delayText}
+        </button>
       </div>
     </div>
   );

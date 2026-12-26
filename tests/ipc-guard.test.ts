@@ -37,6 +37,8 @@ describe('renderer IPC and navigation guards', () => {
     expect(validateRendererIpcArgs('kiri:select-node', [''])).not.toBeNull();
     expect(validateRendererIpcArgs('kiri:probe-node-delays', [['sakura-000', 'sakura-001']])).toBeNull();
     expect(validateRendererIpcArgs('kiri:probe-node-delays', [[1, 2]])).not.toBeNull();
+    expect(validateRendererIpcArgs('kiri:cancel-node-delay-probe', [])).toBeNull();
+    expect(validateRendererIpcArgs('kiri:cancel-node-delay-probe', ['extra'])).not.toBeNull();
     expect(
       validateRendererIpcArgs('kiri:save-and-apply-rules', [
         ['qq.com'],

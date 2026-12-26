@@ -85,25 +85,55 @@ describe('国内代理表单', () => {
     expect(built).toEqual({ value: {}, errors: {} });
   });
 
-  it('Shadowsocks 只输出协议必需字段', () => {
+  it('Trojan 表单构建与解析保持字段一致', () => {
     const built = buildDomesticOutbound({
       ...emptyDomesticForm(),
-      protocol: 'shadowsocks',
+      protocol: 'trojan',
       server: '5.6.7.8',
-      serverPort: '8388',
+      serverPort: '443',
       credential: 'secret',
-      method: 'aes-256-gcm',
       tlsEnabled: true,
+      serverName: 'trojan.example.com',
       transportType: 'ws',
+      transportPath: '/t',
     });
     expect(built.errors).toEqual({});
     expect(built.value).toEqual({
+      type: 'trojan',
+      server: '5.6.7.8',
+      server_port: 443,
+      password: 'secret',
+      tls: { enabled: true, server_name: 'trojan.example.com' },
+      transport: { type: 'ws', path: '/t' },
+    });
+    const reparsed = parseDomesticForm(built.value);
+    expect(reparsed.ok).toBe(true);
+    if (!reparsed.ok) return;
+    expect(reparsed.form).toMatchObject({
+      protocol: 'trojan',
+      server: '5.6.7.8',
+      serverPort: '443',
+      credential: 'secret',
+      tlsEnabled: true,
+      serverName: 'trojan.example.com',
+      transportType: 'ws',
+      transportPath: '/t',
+    });
+  });
+
+  it('旧配置残留 Shadowsocks 时温和降级并提示改用 VLESS 或 Trojan', () => {
+    const parsed = parseDomesticForm({
       type: 'shadowsocks',
       server: '5.6.7.8',
       server_port: 8388,
-      password: 'secret',
       method: 'aes-256-gcm',
+      password: 'secret',
     });
+    expect(parsed.ok).toBe(false);
+    if (parsed.ok) return;
+    expect(parsed.error).toContain('Shadowsocks');
+    expect(parsed.error).toContain('VLESS');
+    expect(parsed.error).toContain('Trojan');
   });
 
   it('字段级校验覆盖缺 UUID、端口与服务器', () => {

@@ -130,7 +130,10 @@ export function parseDomesticUpstreamJson(rawText: string): {
 
   const typeVal = String(obj.type || '').trim();
   if (!typeVal) {
-    return { ok: false, error: '国内代理配置缺少必填字段 "type"（例如 vless / trojan / shadowsocks）。' };
+    return { ok: false, error: '国内代理配置缺少必填字段 "type"（例如 vless / trojan）。' };
+  }
+  if (typeVal.toLowerCase() === 'shadowsocks') {
+    return { ok: false, error: '国内代理已不再支持 Shadowsocks，请改用 VLESS 或 Trojan。' };
   }
   if (typeVal === 'selector' || typeVal === 'urltest') {
     return { ok: false, error: 'DomesticUpstream 必须是单条出站对象，不能为 selector 或 urltest。' };

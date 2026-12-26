@@ -962,6 +962,42 @@ button,
   padding: 10px 8px;
 }
 
+.node-list-row > .node-delay-cell {
+  display: flex;
+  align-items: center;
+  padding: 6px 8px;
+}
+
+.delay-trigger {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 4px 6px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.delay-trigger:hover:not(:disabled) {
+  background: var(--bg-card);
+  border-color: var(--border-strong);
+}
+
+.delay-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.delay-trigger:disabled {
+  cursor: default;
+}
+
 .node-cell-ellipsis {
   white-space: nowrap;
   overflow: hidden;
@@ -1157,7 +1193,14 @@ button,
   display: flex;
   flex-direction: column;
   gap: 16px;
-  flex: 1 0 auto;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 2px 6px 0;
+}
+
+.upstreams-stack > .card {
+  flex-shrink: 0;
 }
 
 .traffic-block {
@@ -1433,12 +1476,11 @@ button,
   font-size: 12px;
 }
 
-/* Settings Page (Constrained width, left-aligned) */
+/* Settings Page (Full width, consistent with Network Proxy and Virtual LAN) */
 .settings-page {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  max-width: 660px;
   width: 100%;
 }
 

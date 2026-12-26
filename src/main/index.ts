@@ -6,6 +6,7 @@ import { appendRotatingLog } from '../core/atomic-fs';
 import { normalizeVirtualLanSettings, virtualLanNeedsDomestic } from '../core/easytier';
 import {
   applyKiriAutoSelection,
+  cancelNodeDelayProbe,
   collectDashboardSnapshot,
   collectTrayStateFast,
   disableKiriAutostart,
@@ -13,7 +14,9 @@ import {
   ensureKiriServiceRunning,
   importKiriSubscription,
   probeNodeDelays,
+  recordSystemProxyRestoreBeforeUpdate,
   refreshKiriSubscription,
+  restoreSystemProxyAfterUpdateIfNeeded,
   runKiriHelperDaemon,
   saveAndApplyKiriRules,
   saveAndApplyVirtualLan,
@@ -559,6 +562,7 @@ if (cli.helper) {
       runActionSerialized(() => applyKiriAutoSelection(dataRoot, scope, scanNow)),
     );
     handleIpc('kiri:probe-node-delays', (_e, tags: string[]) => probeNodeDelays(dataRoot, tags));
+    handleIpc('kiri:cancel-node-delay-probe', () => cancelNodeDelayProbe());
     handleIpc('kiri:get-node-delays', () => loadNodeDelays(dataRoot));
     handleIpc(
       'kiri:save-and-apply-rules',
@@ -643,6 +647,7 @@ if (cli.helper) {
         installPrepared = true;
         quitRequested = true;
         skipStopOnQuit = true;
+        await recordSystemProxyRestoreBeforeUpdate(dataRoot).catch(() => false);
         const stopRes = await settleSoon(
           runSerialized(() => stopKiriService(dataRoot)),
           30_000,
@@ -694,6 +699,15 @@ if (cli.helper) {
             ? 'Action: startService (after update install failure)'
             : `Action: startService (after update install failure) failed: ${res.message}`,
         );
+        if (res.ok) {
+          const restored = await restoreSystemProxyAfterUpdateIfNeeded(dataRoot).catch(() => ({
+            restored: false,
+          }));
+          if (restored.restored) {
+            void refreshTrayState();
+            notifyRendererDashboardRefresh();
+          }
+        }
       },
     });
 
@@ -742,12 +756,21 @@ if (cli.helper) {
           return;
         }
         appendRotatingLog(path.join(dataRoot, 'logs', 'gui.log'), 'Action: startService (on launch)');
-        if (res.message === '服务已在运行。') return;
-        const deadline = Date.now() + 30_000;
-        while (Date.now() < deadline && !quitRequested) {
-          const status = readStatusFile();
-          if (status.updatedAt && status.updatedAt !== statusBeforeLaunch.updatedAt) break;
-          await new Promise((r) => setTimeout(r, 300));
+        if (res.message !== '服务已在运行。') {
+          const deadline = Date.now() + 30_000;
+          while (Date.now() < deadline && !quitRequested) {
+            const status = readStatusFile();
+            if (status.updatedAt && status.updatedAt !== statusBeforeLaunch.updatedAt) break;
+            await new Promise((r) => setTimeout(r, 300));
+          }
+        }
+        if (!quitRequested) {
+          const restored = await restoreSystemProxyAfterUpdateIfNeeded(dataRoot).catch(() => ({
+            restored: false,
+          }));
+          if (restored.restored) {
+            notifyRendererDashboardRefresh();
+          }
         }
       })
       .catch((err) => {

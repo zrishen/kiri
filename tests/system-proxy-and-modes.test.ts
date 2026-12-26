@@ -192,6 +192,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     expect(wrapped.value?.type).toBe('trojan');
 
     expect(parseDomesticUpstreamJson('{}').value).toEqual({});
+    expect(parseDomesticUpstreamJson('{"type":"shadowsocks","server":"198.51.100.4"}').ok).toBe(false);
     expect(parseDomesticUpstreamJson('{"type":"selector"}').ok).toBe(false);
     expect(parseDomesticUpstreamJson('not json').ok).toBe(false);
   });

@@ -1,4 +1,4 @@
-export type DomesticProtocol = 'vless' | 'trojan' | 'shadowsocks';
+export type DomesticProtocol = 'vless' | 'trojan';
 
 export interface DomesticFormExtra {
   top: Record<string, unknown>;
@@ -11,7 +11,6 @@ export interface DomesticFormState {
   server: string;
   serverPort: string;
   credential: string;
-  method: string;
   tlsEnabled: boolean;
   serverName: string;
   transportType: string;
@@ -21,22 +20,12 @@ export interface DomesticFormState {
   extra: DomesticFormExtra;
 }
 
-export type DomesticFormField = 'server' | 'serverPort' | 'credential' | 'method' | 'transportPath';
+export type DomesticFormField = 'server' | 'serverPort' | 'credential' | 'transportPath';
 export type DomesticFormErrors = Partial<Record<DomesticFormField, string>>;
 
 export const DOMESTIC_PROTOCOLS: Array<{ value: DomesticProtocol; label: string }> = [
   { value: 'vless', label: 'VLESS' },
   { value: 'trojan', label: 'Trojan' },
-  { value: 'shadowsocks', label: 'Shadowsocks' },
-];
-
-export const SHADOWSOCKS_METHODS = [
-  '2022-blake3-aes-128-gcm',
-  '2022-blake3-aes-256-gcm',
-  '2022-blake3-chacha20-poly1305',
-  'aes-128-gcm',
-  'aes-256-gcm',
-  'chacha20-ietf-poly1305',
 ];
 
 export const VLESS_UUID_PATTERN =
@@ -63,7 +52,6 @@ export function emptyDomesticForm(): DomesticFormState {
     server: '',
     serverPort: '',
     credential: '',
-    method: 'aes-256-gcm',
     tlsEnabled: false,
     serverName: '',
     transportType: 'tcp',
@@ -82,7 +70,13 @@ export function parseDomesticForm(
   }
 
   const rawType = String(outbound.type ?? '').trim().toLowerCase();
-  if (rawType !== 'vless' && rawType !== 'trojan' && rawType !== 'shadowsocks') {
+  if (rawType === 'shadowsocks') {
+    return {
+      ok: false,
+      error: '国内代理已不再支持 Shadowsocks，请在 JSON 模式中替换为 VLESS 或 Trojan 配置。',
+    };
+  }
+  if (rawType !== 'vless' && rawType !== 'trojan') {
     return {
       ok: false,
       error: `协议「${rawType || '未填写'}」暂不支持表单编辑，请切换到 JSON 模式。`,
@@ -104,12 +98,6 @@ export function parseDomesticForm(
   } else {
     credential = String(outbound.password ?? '');
     delete top.password;
-  }
-
-  let method = 'aes-256-gcm';
-  if (protocol === 'shadowsocks') {
-    method = String(outbound.method ?? 'aes-256-gcm');
-    delete top.method;
   }
 
   const tls = asRecord(outbound.tls);
@@ -141,7 +129,6 @@ export function parseDomesticForm(
       server: String(outbound.server ?? ''),
       serverPort: serverPort === undefined || serverPort === null ? '' : String(serverPort),
       credential,
-      method,
       tlsEnabled: tls.enabled === true || (tls.enabled === undefined && Boolean(tls.server_name)),
       serverName: String(tls.server_name ?? ''),
       transportType: String(transport.type ?? 'tcp').toLowerCase(),
@@ -181,10 +168,6 @@ export function validateDomesticForm(form: DomesticFormState): DomesticFormError
     errors.credential = 'UUID 格式应为 8-4-4-4-12。';
   }
 
-  if (form.protocol === 'shadowsocks' && !form.method.trim()) {
-    errors.method = '请选择加密方式。';
-  }
-
   const path = form.transportPath.trim();
   if ((form.transportType === 'ws' || form.transportType === 'http') && path && !path.startsWith('/')) {
     errors.transportPath = '路径需以 / 开头。';
@@ -216,45 +199,40 @@ export function buildDomesticOutbound(form: DomesticFormState): {
   } else {
     value.password = form.credential.trim();
   }
-  if (form.protocol === 'shadowsocks') {
-    value.method = form.method.trim();
+
+  if (form.tlsEnabled) {
+    const serverName = form.serverName.trim();
+    value.tls = {
+      ...form.extra.tls,
+      enabled: true,
+      ...(serverName ? { server_name: serverName } : {}),
+    };
   }
 
-  if (form.protocol !== 'shadowsocks') {
-    if (form.tlsEnabled) {
-      const serverName = form.serverName.trim();
-      value.tls = {
-        ...form.extra.tls,
-        enabled: true,
-        ...(serverName ? { server_name: serverName } : {}),
-      };
-    }
-
-    if (form.transportType && form.transportType !== 'tcp') {
-      const transport: Record<string, unknown> = {
-        ...form.extra.transport,
-        type: form.transportType,
-      };
-      if (form.transportType === 'ws' || form.transportType === 'http') {
-        delete transport.service_name;
-        const path = form.transportPath.trim();
-        if (path) transport.path = path;
-        else delete transport.path;
-        const host = form.transportHost.trim();
-        if (host) {
-          transport.headers = { ...asRecord(transport.headers), Host: host };
-        }
-      } else if (form.transportType === 'grpc') {
-        delete transport.path;
-        delete transport.headers;
-        const serviceName = form.transportServiceName.trim();
-        if (serviceName) transport.service_name = serviceName;
-        else delete transport.service_name;
+  if (form.transportType && form.transportType !== 'tcp') {
+    const transport: Record<string, unknown> = {
+      ...form.extra.transport,
+      type: form.transportType,
+    };
+    if (form.transportType === 'ws' || form.transportType === 'http') {
+      delete transport.service_name;
+      const path = form.transportPath.trim();
+      if (path) transport.path = path;
+      else delete transport.path;
+      const host = form.transportHost.trim();
+      if (host) {
+        transport.headers = { ...asRecord(transport.headers), Host: host };
       }
-      value.transport = transport;
-    } else if (form.transportType === 'tcp' && Object.keys(form.extra.transport).length > 0) {
-      value.transport = { ...form.extra.transport, type: 'tcp' };
+    } else if (form.transportType === 'grpc') {
+      delete transport.path;
+      delete transport.headers;
+      const serviceName = form.transportServiceName.trim();
+      if (serviceName) transport.service_name = serviceName;
+      else delete transport.service_name;
     }
+    value.transport = transport;
+  } else if (form.transportType === 'tcp' && Object.keys(form.extra.transport).length > 0) {
+    value.transport = { ...form.extra.transport, type: 'tcp' };
   }
 
   return { value, errors };

@@ -129,4 +129,28 @@ describe('辅助文字字号', () => {
     const searchMatch = /\.node-search-input\s*\{([^}]*)\}/.exec(css);
     expect(searchMatch?.[1]).toContain('min-width: 0');
   });
+
+  it('设置页不再硬限制 660px 窄宽，且关于行使用半角括号保持右缘视觉对齐', () => {
+    const settingsMatch = /\.settings-page\s*\{([^}]*)\}/.exec(css);
+    expect(settingsMatch).toBeTruthy();
+    expect(settingsMatch?.[1]).not.toContain('max-width: 660px');
+    expect(appSource).toContain('<strong>Kiri (可狸网关)</strong>');
+  });
+
+  it('线路配置页固定二级标签栏并在独立滚动容器内展示卡片', () => {
+    expect(appSource).toContain("const contentNoScroll = tab === 'proxy';");
+    const upstreamsMatch = /\.upstreams-stack\s*\{([^}]*)\}/.exec(css);
+    expect(upstreamsMatch?.[1]).toContain('overflow-y: auto');
+    expect(upstreamsMatch?.[1]).toContain('min-height: 0');
+    const upstreamsCardMatch = /\.upstreams-stack\s*>\s*\.card\s*\{([^}]*)\}/.exec(css);
+    expect(upstreamsCardMatch?.[1]).toContain('flex-shrink: 0');
+  });
+
+  it('节点行延迟列提供可点击单测按钮并阻止冒泡以免误切节点', () => {
+    const triggerMatch = /\.delay-trigger\s*\{([^}]*)\}/.exec(css);
+    expect(triggerMatch?.[1]).toContain('cursor: pointer');
+    expect(appSource).toContain('className={`delay-trigger ${delayClass}`}');
+    expect(appSource).toContain('e.stopPropagation();');
+    expect(appSource).toContain('onTestNode(tag);');
+  });
 });

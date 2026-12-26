@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -6,12 +7,20 @@ import { writeJsonAtomic } from '../src/core/atomic-fs';
 import {
   buildAutostartTaskScript,
   buildBackgroundTaskScript,
+  buildDomesticProbeRequestOptions,
+  cancelNodeDelayProbe,
   collectDashboardSnapshot,
   getGuiLaunchSpec,
   getSupervisorLaunchSpec,
+  getUpdateRestoreSystemProxyPath,
   isPidAlive,
   isDomesticProbeStatusOk,
+  probeDomesticHttpProxy,
+  probeNodeDelays,
+  recordSystemProxyRestoreBeforeUpdate,
+  restoreSystemProxyAfterUpdateIfNeeded,
   saveKiriRules,
+  testDomesticUpstreamConnectivity,
   writeDiagnosticSnapshot,
 } from '../src/core/service-control';
 
@@ -134,6 +143,160 @@ describe('service-control', () => {
     expect(isDomesticProbeStatusOk(403)).toBe(false);
     expect(isDomesticProbeStatusOk(407)).toBe(false);
     expect(isDomesticProbeStatusOk(500)).toBe(false);
+  });
+
+  it('sends explicit target Host header when probing domestic HTTP proxy (avoids MiFE 403)', async () => {
+    const opts = buildDomesticProbeRequestOptions(54321);
+    expect(opts.path).toBe('http://connect.rom.miui.com/generate_204');
+    expect((opts.headers as Record<string, string>)?.Host).toBe('connect.rom.miui.com');
+
+    let observedRawRequest = '';
+    const proxyServer = net.createServer((socket) => {
+      socket.once('data', (chunk) => {
+        observedRawRequest = chunk.toString('utf8');
+        const hostLine = observedRawRequest
+          .split(/\r?\n/)
+          .find((line) => line.toLowerCase().startsWith('host:'));
+        const hostVal = hostLine?.slice(hostLine.indexOf(':') + 1).trim();
+        if (hostVal === 'connect.rom.miui.com') {
+          socket.end('HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n');
+        } else {
+          socket.end('HTTP/1.1 403 Forbidden\r\nX-MiFE-Reason: miss-rule\r\nConnection: close\r\n\r\n');
+        }
+      });
+    });
+
+    const port = await new Promise<number>((resolve) => {
+      proxyServer.listen(0, '127.0.0.1', () => {
+        resolve((proxyServer.address() as net.AddressInfo).port);
+      });
+    });
+
+    try {
+      const status = await probeDomesticHttpProxy(port, 3000);
+      expect(status).toBe(204);
+      expect(isDomesticProbeStatusOk(status)).toBe(true);
+      expect(observedRawRequest).toContain('GET http://connect.rom.miui.com/generate_204 HTTP/1.1');
+      expect(observedRawRequest).toContain('Host: connect.rom.miui.com');
+      expect(observedRawRequest).not.toContain(`Host: 127.0.0.1:${port}`);
+    } finally {
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+    }
+  });
+
+  it('rejects shadowsocks for domestic proxy in save and connectivity test while keeping VLESS and Trojan', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-dom-ss-test-'));
+    try {
+      const ssOutbound = {
+        type: 'shadowsocks',
+        server: '203.0.113.20',
+        server_port: 8388,
+        method: 'aes-256-gcm',
+        password: 'secret',
+      };
+      const saveRes = saveKiriRules(tempRoot, [], [], ssOutbound);
+      expect(saveRes.ok).toBe(false);
+      expect(saveRes.message).toContain('Shadowsocks');
+
+      const testRes = await testDomesticUpstreamConnectivity(tempRoot, ssOutbound);
+      expect(testRes.ok).toBe(false);
+      expect(testRes.message).toContain('Shadowsocks');
+
+      const trojanRes = saveKiriRules(tempRoot, [], [], {
+        type: 'trojan',
+        server: '203.0.113.21',
+        server_port: 443,
+        password: 'secret',
+      });
+      expect(trojanRes.ok).toBe(true);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('records and restores Kiri-owned Windows system proxy across update without overwriting foreign proxies', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-sysproxy-restore-'));
+    try {
+      writeJsonAtomic(path.join(tempRoot, 'config', 'settings.json'), {
+        PublicPort: 58799,
+      });
+
+      // 1. Not owned by Kiri -> does not create marker
+      const recordedFalse = await recordSystemProxyRestoreBeforeUpdate(tempRoot, {
+        getSystemProxy: async () => ({ enabled: false, ownedByKiri: false, server: null }),
+      });
+      expect(recordedFalse).toBe(false);
+      expect(fs.existsSync(getUpdateRestoreSystemProxyPath(tempRoot))).toBe(false);
+
+      // 2. Owned by Kiri -> records marker, then restores once when proxy is off
+      const now = 1_700_000_000_000;
+      const recordedTrue = await recordSystemProxyRestoreBeforeUpdate(tempRoot, {
+        getSystemProxy: async () => ({ enabled: true, ownedByKiri: true, server: '127.0.0.1:58799' }),
+        now: () => now,
+      });
+      expect(recordedTrue).toBe(true);
+      expect(fs.existsSync(getUpdateRestoreSystemProxyPath(tempRoot))).toBe(true);
+
+      const enableMock = vi.fn(async () => undefined);
+      const restored = await restoreSystemProxyAfterUpdateIfNeeded(tempRoot, {
+        getSystemProxy: async () => ({ enabled: false, ownedByKiri: false, server: null }),
+        enableSystemProxy: enableMock,
+        now: () => now + 10_000,
+      });
+      expect(restored).toEqual({ restored: true });
+      expect(enableMock).toHaveBeenCalledWith(58799);
+      expect(fs.existsSync(getUpdateRestoreSystemProxyPath(tempRoot))).toBe(false);
+
+      // 3. One-shot marker already consumed
+      const second = await restoreSystemProxyAfterUpdateIfNeeded(tempRoot, {
+        getSystemProxy: async () => ({ enabled: false, ownedByKiri: false, server: null }),
+        enableSystemProxy: enableMock,
+        now: () => now + 15_000,
+      });
+      expect(second).toEqual({ restored: false, skippedReason: 'no-marker' });
+
+      // 4. Never overwrite foreign system proxy
+      await recordSystemProxyRestoreBeforeUpdate(tempRoot, {
+        getSystemProxy: async () => ({ enabled: true, ownedByKiri: true, server: '127.0.0.1:58799' }),
+        now: () => now,
+      });
+      const enableForeignMock = vi.fn(async () => undefined);
+      const skippedForeign = await restoreSystemProxyAfterUpdateIfNeeded(tempRoot, {
+        getSystemProxy: async () => ({ enabled: true, ownedByKiri: false, server: '127.0.0.1:7897' }),
+        enableSystemProxy: enableForeignMock,
+        now: () => now + 5_000,
+      });
+      expect(skippedForeign).toEqual({ restored: false, skippedReason: 'foreign-proxy' });
+      expect(enableForeignMock).not.toHaveBeenCalled();
+
+      // 5. Ignore expired marker
+      await recordSystemProxyRestoreBeforeUpdate(tempRoot, {
+        getSystemProxy: async () => ({ enabled: true, ownedByKiri: true, server: '127.0.0.1:58799' }),
+        now: () => now,
+      });
+      const expired = await restoreSystemProxyAfterUpdateIfNeeded(tempRoot, {
+        getSystemProxy: async () => ({ enabled: false, ownedByKiri: false, server: null }),
+        enableSystemProxy: enableForeignMock,
+        now: () => now + 20 * 60_000,
+      });
+      expect(expired).toEqual({ restored: false, skippedReason: 'expired' });
+      expect(enableForeignMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports immediate abort of node delay probes via cancelNodeDelayProbe and AbortSignal', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiri-cancel-probe-'));
+    try {
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const empty = await probeNodeDelays(tempRoot, ['node-a'], preAborted.signal);
+      expect(empty).toEqual([]);
+      expect(cancelNodeDelayProbe()).toEqual({ ok: true, message: '已停止测速。' });
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 
   it('validates and saves routing rules into settings.local.json', () => {

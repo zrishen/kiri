@@ -8,6 +8,7 @@ export interface WarmHttpLatencyResult {
   ok: boolean;
   delayMs: number | null;
   timedOut?: boolean;
+  aborted?: boolean;
   error?: string;
 }
 
@@ -16,11 +17,28 @@ export interface WarmHttpLatencyOptions {
   port?: number;
   path?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 function parseStatusLine(head: string): number | null {
   const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})\b/.exec(head.split('\r\n')[0] || '');
   return match ? Number(match[1]) : null;
+}
+
+function waitAbortableMs(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /**
@@ -33,6 +51,11 @@ export function measureWarmHttpLatency(
   proxyPort: number,
   options: WarmHttpLatencyOptions = {},
 ): Promise<WarmHttpLatencyResult> {
+  const signal = options.signal;
+  if (signal?.aborted) {
+    return Promise.resolve({ ok: false, delayMs: null, aborted: true, error: '已取消' });
+  }
+
   let probeUrl: URL;
   try {
     probeUrl = new URL(NODE_DELAY_PROBE_URL);
@@ -51,10 +74,15 @@ export function measureWarmHttpLatency(
     let secondStartNs = 0n;
     let settled = false;
 
+    const onAbort = () => {
+      finish({ ok: false, delayMs: null, aborted: true, error: '已取消' });
+    };
+
     const finish = (result: WarmHttpLatencyResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       try {
         socket.destroy();
       } catch {
@@ -69,6 +97,14 @@ export function measureWarmHttpLatency(
     const timer = setTimeout(() => {
       fail(`延迟探测超时（${stage}）`, true);
     }, timeoutMs);
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     socket.once('error', (err) => {
       fail(err.message || '延迟探测连接失败');
@@ -146,14 +182,25 @@ export function measureWarmHttpLatency(
 export interface ProbeNodeDelaysOptions {
   timeoutMs?: number;
   concurrency?: number;
+  signal?: AbortSignal;
 }
 
-async function measureWithRetry(proxyPort: number, timeoutMs: number): Promise<WarmHttpLatencyResult> {
-  const first = await measureWarmHttpLatency(proxyPort, { timeoutMs });
-  if (first.ok) return first;
-  await new Promise((resolve) => setTimeout(resolve, 120));
+async function measureWithRetry(
+  proxyPort: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<WarmHttpLatencyResult> {
+  if (signal?.aborted) {
+    return { ok: false, delayMs: null, aborted: true, error: '已取消' };
+  }
+  const first = await measureWarmHttpLatency(proxyPort, { timeoutMs, signal });
+  if (first.ok || first.aborted || signal?.aborted) return first;
+  await waitAbortableMs(120, signal);
+  if (signal?.aborted) {
+    return { ok: false, delayMs: null, aborted: true, error: '已取消' };
+  }
   const retryTimeout = first.timedOut ? Math.min(timeoutMs, 5000) : timeoutMs;
-  return measureWarmHttpLatency(proxyPort, { timeoutMs: retryTimeout });
+  return measureWarmHttpLatency(proxyPort, { timeoutMs: retryTimeout, signal });
 }
 
 export async function probeWarmNodeDelays(
@@ -163,15 +210,15 @@ export async function probeWarmNodeDelays(
 ): Promise<Record<string, NodeDelayResult>> {
   const unique = Array.from(new Set(tags.map((tag) => String(tag || '').trim()).filter(Boolean)));
   const results: Record<string, NodeDelayResult> = {};
-  if (unique.length === 0) return results;
+  if (unique.length === 0 || options.signal?.aborted) return results;
 
   const timeoutMs = Math.max(1000, options.timeoutMs ?? NODE_DELAY_PROBE_TIMEOUT_MS);
   const concurrency = Math.max(1, Math.floor(options.concurrency ?? 8));
-  const pool = await openIsolatedProbePool(root, unique);
+  const pool = await openIsolatedProbePool(root, unique, options.signal);
   try {
     let cursor = 0;
     const workers = Array.from({ length: Math.min(concurrency, unique.length) }, async () => {
-      while (cursor < unique.length) {
+      while (cursor < unique.length && !options.signal?.aborted) {
         const tag = unique[cursor];
         cursor += 1;
         const proxyPort = pool.ports[tag];
@@ -179,7 +226,10 @@ export async function probeWarmNodeDelays(
           results[tag] = { tag, status: 'error', delayMs: null, hint: '未找到可用探测端口' };
           continue;
         }
-        const measured = await measureWithRetry(proxyPort, timeoutMs);
+        const measured = await measureWithRetry(proxyPort, timeoutMs, options.signal);
+        if (measured.aborted || options.signal?.aborted) {
+          break;
+        }
         if (measured.ok && measured.delayMs !== null) {
           results[tag] = {
             tag,

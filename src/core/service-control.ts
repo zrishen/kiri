@@ -50,6 +50,7 @@ import {
   disableWindowsSystemProxy,
   enableWindowsSystemProxy,
   getWindowsSystemProxyAsync,
+  SystemProxyStatus,
 } from './system-proxy';
 import { validateDomainList } from '../shared/domains';
 import { NODE_DELAY_PROBE_TIMEOUT_MS, NODE_DELAY_PROBE_URL } from '../shared/probes';
@@ -1395,6 +1396,103 @@ export async function setKiriTunEnabled(root: string, enabled: boolean): Promise
   };
 }
 
+const UPDATE_RESTORE_SYSTEM_PROXY_FILE = 'update-restore-system-proxy.json';
+const UPDATE_RESTORE_SYSTEM_PROXY_MAX_AGE_MS = 15 * 60_000;
+
+export function getUpdateRestoreSystemProxyPath(root: string): string {
+  return path.join(root, 'state', UPDATE_RESTORE_SYSTEM_PROXY_FILE);
+}
+
+export async function recordSystemProxyRestoreBeforeUpdate(
+  root: string,
+  deps: {
+    getSystemProxy?: (publicPort: number) => Promise<SystemProxyStatus>;
+    now?: () => number;
+  } = {},
+): Promise<boolean> {
+  const settings = loadSettings(root, false);
+  const getProxy = deps.getSystemProxy ?? getWindowsSystemProxyAsync;
+  const status = await getProxy(settings.PublicPort);
+  const flagPath = getUpdateRestoreSystemProxyPath(root);
+  if (!status.ownedByKiri) {
+    try {
+      if (fs.existsSync(flagPath)) fs.unlinkSync(flagPath);
+    } catch {
+      // Ignore
+    }
+    return false;
+  }
+  writeJsonAtomic(flagPath, {
+    restore: true,
+    publicPort: settings.PublicPort,
+    recordedAt: (deps.now ?? Date.now)(),
+  });
+  appendRotatingLog(
+    path.join(root, 'logs', 'gui.log'),
+    `Action: recordSystemProxyRestore (before update, 127.0.0.1:${settings.PublicPort})`,
+  );
+  return true;
+}
+
+export async function restoreSystemProxyAfterUpdateIfNeeded(
+  root: string,
+  deps: {
+    getSystemProxy?: (publicPort: number) => Promise<SystemProxyStatus>;
+    enableSystemProxy?: (publicPort: number) => Promise<void>;
+    now?: () => number;
+  } = {},
+): Promise<{
+  restored: boolean;
+  skippedReason?: 'no-marker' | 'expired' | 'foreign-proxy' | 'already-enabled' | 'error';
+}> {
+  const flagPath = getUpdateRestoreSystemProxyPath(root);
+  if (!fs.existsSync(flagPath)) {
+    return { restored: false, skippedReason: 'no-marker' };
+  }
+  const data = readJsonSafe<{ restore?: boolean; recordedAt?: number } | null>(flagPath, null);
+  try {
+    fs.unlinkSync(flagPath);
+  } catch {
+    // Ignore
+  }
+  if (!data?.restore) {
+    return { restored: false, skippedReason: 'no-marker' };
+  }
+  const now = (deps.now ?? Date.now)();
+  if (typeof data.recordedAt === 'number' && now - data.recordedAt > UPDATE_RESTORE_SYSTEM_PROXY_MAX_AGE_MS) {
+    return { restored: false, skippedReason: 'expired' };
+  }
+
+  const settings = loadSettings(root, false);
+  const getProxy = deps.getSystemProxy ?? getWindowsSystemProxyAsync;
+  const enableProxy = deps.enableSystemProxy ?? enableWindowsSystemProxy;
+  try {
+    const current = await getProxy(settings.PublicPort);
+    if (current.enabled) {
+      if (current.ownedByKiri) {
+        return { restored: false, skippedReason: 'already-enabled' };
+      }
+      appendRotatingLog(
+        path.join(root, 'logs', 'gui.log'),
+        `Action: restoreSystemProxy skipped (foreign proxy: ${current.server || 'unknown'})`,
+      );
+      return { restored: false, skippedReason: 'foreign-proxy' };
+    }
+    await enableProxy(settings.PublicPort);
+    appendRotatingLog(
+      path.join(root, 'logs', 'gui.log'),
+      `Action: restoreSystemProxy (after update, 127.0.0.1:${settings.PublicPort})`,
+    );
+    return { restored: true };
+  } catch (err) {
+    appendRotatingLog(
+      path.join(root, 'logs', 'gui.log'),
+      `Action: restoreSystemProxy (after update) failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return { restored: false, skippedReason: 'error' };
+  }
+}
+
 export async function setKiriSystemProxy(root: string, enabled: boolean): Promise<ActionResponse> {
   const settings = loadSettings(root, false);
   appendRotatingLog(path.join(root, 'logs', 'gui.log'), `Action: setSystemProxy(${enabled})`);
@@ -1676,42 +1774,79 @@ export async function probeSingleNodeDelay(root: string, tag: string): Promise<N
   return cached ? { ...result, timestamp: cached.timestamp } : result;
 }
 
-export async function probeNodeDelays(root: string, tags: string[]): Promise<NodeDelayResult[]> {
-  const unique = Array.from(new Set(tags.map((tag) => String(tag || '').trim()).filter(Boolean)));
-  if (unique.length === 0) return [];
+const activeNodeProbeControllers = new Set<AbortController>();
 
-  let warmResults: Record<string, NodeDelayResult> | null = null;
-  try {
-    warmResults = await probeWarmNodeDelays(root, unique, {
-      timeoutMs: NODE_DELAY_PROBE_TIMEOUT_MS,
-      concurrency: 8,
-    });
-  } catch {
-    warmResults = null;
+export function cancelNodeDelayProbe(): ActionResponse {
+  for (const controller of activeNodeProbeControllers) {
+    controller.abort();
   }
+  activeNodeProbeControllers.clear();
+  return { ok: true, message: '已停止测速。' };
+}
 
-  const warmOkList: NodeDelayResult[] = [];
-  if (warmResults) {
-    for (const tag of unique) {
-      const warm = warmResults[tag];
-      if (warm && warm.status === 'ok' && warm.delayMs !== null) {
-        warmOkList.push(warm);
+export async function probeNodeDelays(
+  root: string,
+  tags: string[],
+  externalSignal?: AbortSignal,
+): Promise<NodeDelayResult[]> {
+  const unique = Array.from(new Set(tags.map((tag) => String(tag || '').trim()).filter(Boolean)));
+  if (unique.length === 0 || externalSignal?.aborted) return [];
+
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  activeNodeProbeControllers.add(controller);
+
+  try {
+    let warmResults: Record<string, NodeDelayResult> | null = null;
+    try {
+      warmResults = await probeWarmNodeDelays(root, unique, {
+        timeoutMs: NODE_DELAY_PROBE_TIMEOUT_MS,
+        concurrency: 8,
+        signal: controller.signal,
+      });
+    } catch {
+      warmResults = null;
+    }
+
+    const warmOkList: NodeDelayResult[] = [];
+    if (warmResults) {
+      for (const tag of unique) {
+        const warm = warmResults[tag];
+        if (warm && warm.status === 'ok' && warm.delayMs !== null) {
+          warmOkList.push(warm);
+        }
       }
     }
-  }
-  const batchCached = warmOkList.length > 0 ? recordNodeDelayResultsBatch(root, warmOkList) : {};
+    const batchCached = warmOkList.length > 0 ? recordNodeDelayResultsBatch(root, warmOkList) : {};
 
-  const results: NodeDelayResult[] = [];
-  for (const tag of unique) {
-    const warm = warmResults?.[tag];
-    if (warm) {
-      const cached = batchCached[tag];
-      results.push(cached ? { ...warm, timestamp: cached.timestamp } : warm);
-      continue;
+    if (controller.signal.aborted) {
+      return warmOkList.map((warm) => {
+        const cached = batchCached[warm.tag];
+        return cached ? { ...warm, timestamp: cached.timestamp } : warm;
+      });
     }
-    results.push(await probeSingleNodeDelay(root, tag));
+
+    const results: NodeDelayResult[] = [];
+    for (const tag of unique) {
+      if (controller.signal.aborted) break;
+      const warm = warmResults?.[tag];
+      if (warm) {
+        const cached = batchCached[tag];
+        results.push(cached ? { ...warm, timestamp: cached.timestamp } : warm);
+        continue;
+      }
+      results.push(await probeSingleNodeDelay(root, tag));
+    }
+    return results;
+  } finally {
+    activeNodeProbeControllers.delete(controller);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
-  return results;
 }
 
 export function saveKiriRules(
@@ -1752,6 +1887,9 @@ export function saveKiriRules(
         throw new Error('国内代理配置格式无效。');
       }
       const typeVal = String(domesticUpstream.type || '').trim();
+      if (typeVal.toLowerCase() === 'shadowsocks') {
+        throw new Error('国内代理已不再支持 Shadowsocks，请改用 VLESS 或 Trojan。');
+      }
       if (typeVal === 'selector' || typeVal === 'urltest') {
         throw new Error('国内代理只支持单条服务器配置。');
       }
@@ -1959,8 +2097,38 @@ export async function saveAndApplyVirtualLan(
   };
 }
 
+const DOMESTIC_PROBE_URL = 'http://connect.rom.miui.com/generate_204';
+const DOMESTIC_PROBE_HOST = new URL(DOMESTIC_PROBE_URL).host;
+
 export function isDomesticProbeStatusOk(statusCode: number): boolean {
   return statusCode >= 200 && statusCode < 400;
+}
+
+export function buildDomesticProbeRequestOptions(port: number, timeoutMs = 8000): http.RequestOptions {
+  return {
+    host: '127.0.0.1',
+    port,
+    family: 4,
+    method: 'GET',
+    path: DOMESTIC_PROBE_URL,
+    headers: {
+      Host: DOMESTIC_PROBE_HOST,
+    },
+    agent: false,
+    timeout: timeoutMs,
+  };
+}
+
+export function probeDomesticHttpProxy(port: number, timeoutMs = 8000): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const req = http.request(buildDomesticProbeRequestOptions(port, timeoutMs), (res) => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
+    req.on('timeout', () => req.destroy(new Error('连接国内代理超时（8 秒）')));
+    req.on('error', reject);
+    req.end();
+  });
 }
 
 function getEphemeralLoopbackPort(): Promise<number> {
@@ -1985,6 +2153,9 @@ export async function testDomesticUpstreamConnectivity(
   if (!typeVal) {
     return { ok: false, message: '请先填写国内代理配置后再测试。' };
   }
+  if (typeVal.toLowerCase() === 'shadowsocks') {
+    return { ok: false, message: '国内代理已不再支持 Shadowsocks，请改用 VLESS 或 Trojan。' };
+  }
   if (typeVal === 'selector' || typeVal === 'urltest') {
     return { ok: false, message: '国内代理只支持单条服务器配置。' };
   }
@@ -2006,9 +2177,17 @@ export async function testDomesticUpstreamConnectivity(
     };
     const testConfig = {
       log: { level: 'error' },
+      dns: {
+        servers: [{ type: 'udp', tag: 'china-dns', server: '223.5.5.5', server_port: 53, detour: 'direct' }],
+        final: 'china-dns',
+        strategy: 'ipv4_only',
+      },
       inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: port }],
-      outbounds: [probeOutbound],
-      route: { final: 'domestic' },
+      outbounds: [probeOutbound, { type: 'direct', tag: 'direct' }],
+      route: {
+        final: 'domestic',
+        default_domain_resolver: { server: 'china-dns' },
+      },
     };
     fs.writeFileSync(cfgPath, JSON.stringify(testConfig, null, 2), 'utf-8');
 
@@ -2048,26 +2227,7 @@ export async function testDomesticUpstreamConnectivity(
     }
 
     const started = Date.now();
-    const statusCode = await new Promise<number>((resolve, reject) => {
-      const req = http.request(
-        {
-          host: '127.0.0.1',
-          port,
-          family: 4,
-          method: 'GET',
-          path: 'http://connect.rom.miui.com/generate_204',
-          agent: false,
-          timeout: 8000,
-        },
-        (res) => {
-          res.resume();
-          resolve(res.statusCode ?? 0);
-        },
-      );
-      req.on('timeout', () => req.destroy(new Error('连接国内代理超时（8 秒）')));
-      req.on('error', reject);
-      req.end();
-    });
+    const statusCode = await probeDomesticHttpProxy(port, 8000);
     const elapsedMs = Date.now() - started;
 
     if (isDomesticProbeStatusOk(statusCode)) {
@@ -2078,7 +2238,7 @@ export async function testDomesticUpstreamConnectivity(
     }
     return {
       ok: false,
-      message: '国内代理返回异常响应，请检查服务端配置。',
+      message: `国内代理返回异常响应（HTTP ${statusCode}），请检查服务端配置。`,
     };
   } catch (err) {
     return {

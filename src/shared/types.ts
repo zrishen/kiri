@@ -279,6 +279,7 @@ export interface KiriApi {
   selectNode(tag: string): Promise<ActionResponse>;
   applyAutoSelection(scope: 'regions' | 'all', scanNow: boolean): Promise<ActionResponse>;
   probeNodeDelays(tags: string[]): Promise<NodeDelayResult[]>;
+  cancelNodeDelayProbe(): Promise<ActionResponse>;
   getNodeDelays(): Promise<NodeDelayCache>;
   saveAndApplyRules(
     directDomains: string[],

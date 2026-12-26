@@ -95,6 +95,7 @@ export function validateRendererIpcArgs(channel: string, args: unknown[]): strin
     case 'kiri:enable-autostart':
     case 'kiri:disable-autostart':
     case 'kiri:refresh-subscription':
+    case 'kiri:cancel-node-delay-probe':
     case 'kiri:get-node-delays':
     case 'kiri:get-app-info':
     case 'kiri:get-update-state':

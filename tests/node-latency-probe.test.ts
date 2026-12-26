@@ -99,4 +99,24 @@ describe('warm node latency probe', () => {
     expect(result.timedOut).toBeFalsy();
     expect(result.error).toContain('407');
   });
+
+  it('aborts an in-flight probe immediately when AbortSignal fires', async () => {
+    const port = await startProxy(() => {
+      // Keep connection open without replying.
+    });
+    const controller = new AbortController();
+    const started = Date.now();
+    setTimeout(() => controller.abort(), 40);
+
+    const result = await measureWarmHttpLatency(port, {
+      timeoutMs: 10_000,
+      signal: controller.signal,
+    });
+    const elapsed = Date.now() - started;
+
+    expect(result.ok).toBe(false);
+    expect(result.aborted).toBe(true);
+    expect(result.timedOut).toBeFalsy();
+    expect(elapsed).toBeLessThan(1000);
+  });
 });

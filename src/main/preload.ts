@@ -13,6 +13,7 @@ const api: KiriApi = {
   selectNode: (tag) => ipcRenderer.invoke('kiri:select-node', tag),
   applyAutoSelection: (scope, scanNow) => ipcRenderer.invoke('kiri:apply-auto-selection', scope, scanNow),
   probeNodeDelays: (tags) => ipcRenderer.invoke('kiri:probe-node-delays', tags),
+  cancelNodeDelayProbe: () => ipcRenderer.invoke('kiri:cancel-node-delay-probe'),
   getNodeDelays: () => ipcRenderer.invoke('kiri:get-node-delays'),
   saveAndApplyRules: (
     directDomains,
