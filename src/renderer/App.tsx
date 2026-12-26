@@ -53,12 +53,6 @@ declare global {
 type TabKey = 'proxy' | 'vlan' | 'settings';
 type ProxySubTab = 'nodes' | 'rules' | 'upstreams';
 
-const PAGE_META: Record<TabKey, { title: string }> = {
-  proxy: { title: '系统代理' },
-  vlan: { title: '虚拟局域网' },
-  settings: { title: '设置' },
-};
-
 function formatPhase(phase: string): string {
   switch (phase.toLowerCase()) {
     case 'running':
@@ -92,17 +86,17 @@ function formatTestTimestamp(value: string): string {
   );
 }
 
-function formatProxyMode(mode: string): string {
+function formatProxyModeShort(mode: string): string {
   switch (mode.toLowerCase()) {
     case 'rule':
       return '规则';
     case 'direct':
       return '直连';
     case 'domestic':
-      return '国内代理';
+      return '国内';
     case 'foreign':
     case 'global':
-      return '海外代理';
+      return '海外';
     case '':
       return '规则';
     default:
@@ -170,7 +164,6 @@ export function App() {
   const [tab, setTab] = useState<TabKey>('proxy');
   const [proxySubTab, setProxySubTab] = useState<ProxySubTab>('nodes');
   const [snap, setSnap] = useState<DashboardSnapshot | null>(null);
-  const [lastUpdated, setLastUpdated] = useState('尚未刷新');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState('');
   const [statusIsError, setStatusIsError] = useState(false);
@@ -378,9 +371,6 @@ export function App() {
         prev === null || next.systemProxy.ownedByKiri === prev ? null : prev,
       );
       setOptimisticTun((prev) => (prev === null || next.network.tunEnabled === prev ? null : prev));
-      const now = new Date();
-      const pad = (n: number) => String(n).padStart(2, '0');
-      setLastUpdated(`更新于 ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`);
 
       setNodeMode(next.node.selectionMode);
       setAutoScope(next.node.selectionScope);
@@ -697,22 +687,6 @@ export function App() {
   }, [tab, proxySubTab]);
 
   const activeNodeTag = pendingTag || snap?.node.tag || null;
-  const activeNodeName = useMemo(() => {
-    if (pendingTag) {
-      return snap?.catalog.nodes.find((n) => n.tag === pendingTag)?.name || pendingTag;
-    }
-    return snap?.node.name || '未选择节点';
-  }, [pendingTag, snap]);
-
-  const nodeDotClass = useMemo(() => {
-    if (!snap?.node.tag) return 'muted';
-    if (!isServiceRunning) return 'muted';
-    const health = String(snap.node.health || '').toLowerCase();
-    if (!health) return 'muted';
-    if (health === 'healthy' || health === 'ok') return 'ok';
-    if (health === 'degraded' || health === 'low') return 'warn';
-    return 'danger';
-  }, [snap?.node.tag, snap?.node.health, isServiceRunning]);
 
   const domesticSummary = useMemo(() => {
     const dom = snap?.rules.domesticUpstream;
@@ -1043,7 +1017,7 @@ export function App() {
   const handleToggleSakuraViaDomestic = () => {
     if (!canOperate) return;
     if (!snap?.mode.domesticConfigured) {
-      showTransientStatus('请先配置国内代理，再开启「节点经国内代理拨号」。', true);
+      showTransientStatus('请先配置国内代理，再开启「国外节点经国内代理拨号」。', true);
       return;
     }
     const next = !sakuraViaDomestic;
@@ -1134,7 +1108,7 @@ export function App() {
         return;
       }
       if (!lan.enabled) {
-        setLanTest({ status: 'error', message: '虚拟局域网未启用，请先打开上方开关。' });
+        setLanTest({ status: 'error', message: '虚拟局域网未启用，请先打开右上角开关。' });
         return;
       }
       if (directMode) {
@@ -1305,6 +1279,54 @@ export function App() {
       });
   };
 
+  const handleToggleSystemProxy = () => {
+    if (!canOperate) return;
+    const next = !systemProxyOn;
+    const apply = () => {
+      setOptimisticSystemProxy(next);
+      void runActionFast(() => window.kiri.setSystemProxy(next)).then((res) => {
+        if (!res.ok) setOptimisticSystemProxy(null);
+      });
+    };
+    if (next && snap?.systemProxy.enabled && !snap.systemProxy.ownedByKiri) {
+      askConfirm(
+        `当前系统代理由其他软件设置为 ${snap.systemProxy.server || '未知地址'}，开启 Kiri 系统代理会覆盖它。继续？`,
+        apply,
+      );
+    } else {
+      apply();
+    }
+  };
+
+  const handleToggleTun = () => {
+    if (!canOperate || tunSwitching) return;
+    const next = !tunEnabled;
+    setOptimisticTun(next);
+    tunSwitchTargetRef.current = next;
+    setTunSwitching(true);
+    if (tunSwitchTimerRef.current !== null) {
+      window.clearTimeout(tunSwitchTimerRef.current);
+    }
+    tunSwitchTimerRef.current = window.setTimeout(() => {
+      tunSwitchTimerRef.current = null;
+      tunSwitchTargetRef.current = null;
+      setTunSwitching(false);
+      setOptimisticTun(null);
+      showTransientStatus('TUN 切换超时，请稍后重试。', true);
+      void refresh(true);
+    }, 60000);
+    void runActionFast(() => window.kiri.setTunEnabled(next)).then((res) => {
+      if (res.ok) return;
+      tunSwitchTargetRef.current = null;
+      if (tunSwitchTimerRef.current !== null) {
+        window.clearTimeout(tunSwitchTimerRef.current);
+        tunSwitchTimerRef.current = null;
+      }
+      setOptimisticTun(null);
+      setTunSwitching(false);
+    });
+  };
+
   const domesticEmpty = domesticText.trim() === '' || domesticText.trim() === '{}';
 
   const handleToggleLan = async () => {
@@ -1378,25 +1400,29 @@ export function App() {
   };
 
   const showToast = statusVisible && Boolean(statusMessage);
-  const proxyEntryLabel = tunEnabled
-    ? 'TUN 模式'
-    : systemProxyOn
-      ? '系统代理'
-      : '仅本地端口';
+
+  // Unified sidebar status derived values
+  const proxyActive = isServiceRunning && (systemProxyOn || tunEnabled);
   const proxyDotClass = tunSwitching
     ? 'warn'
-    : isServiceRunning
+    : proxyActive
       ? 'ok'
       : snap?.service.phase === 'blocked' || serviceInTransition
         ? 'warn'
-        : 'danger';
-  const proxyStatusLabel = tunSwitching
-    ? '切换中'
-    : isServiceRunning
-      ? `运行中 · ${formatProxyMode(currentProxyMode)}`
-      : serviceInTransition
-        ? startupLabel
-        : formatPhase(snap?.service.phase || '');
+        : isServiceRunning
+          ? 'muted'
+          : 'danger';
+  const proxyNavSub = tunSwitching
+    ? 'TUN 切换中'
+    : serviceInTransition
+      ? startupLabel
+      : !isServiceRunning
+        ? formatPhase(snap?.service.phase || '')
+        : tunEnabled
+          ? `${formatProxyModeShort(currentProxyMode)} · TUN`
+          : systemProxyOn
+            ? `${formatProxyModeShort(currentProxyMode)} · 已接管`
+            : `${formatProxyModeShort(currentProxyMode)} · 未接管`;
 
   const vlanDotClass =
     lanEnabled && snap?.virtualLan?.running
@@ -1404,16 +1430,44 @@ export function App() {
       : lanEnabled
         ? 'warn'
         : 'muted';
-  const vlanSidebarStatus =
+  const vlanNavSub =
     lanEnabled && snap?.virtualLan?.running
-      ? snap.virtualLan.ipv4 || '已连接'
+      ? `${snap.virtualLan.ipv4 || '已连接'} · ${snap.virtualLan.peers.length} 台`
       : lanEnabled && snap?.virtualLan?.error
         ? '异常'
         : lanEnabled
           ? '连接中'
           : '未开启';
 
+  const vlanTransportShort =
+    lanAppliedTransport === 'direct'
+      ? lanAppliedP2p
+        ? '直连 P2P'
+        : '直连'
+      : '中转';
+  const vlanHeaderPill =
+    lanEnabled && snap?.virtualLan?.running
+      ? { tone: 'ok', text: `已连接 · ${vlanTransportShort}` }
+      : lanEnabled && snap?.virtualLan?.error
+        ? { tone: 'warn', text: '未就绪' }
+        : lanEnabled
+          ? { tone: 'warn', text: `连接中 · ${vlanTransportShort}` }
+          : { tone: '', text: '未启用' };
+
+  const tunTooltip =
+    tunEnabled && snap?.network.otherTun
+      ? `检测到冲突 TUN：${snap.network.otherTun}`
+      : tunSwitching
+        ? '正在切换 TUN 模式…'
+        : '全机虚拟网卡透明接管';
+  const sysProxyTooltip =
+    !systemProxyOn && snap?.systemProxy.enabled
+      ? `当前由其他软件接管：${snap.systemProxy.server || '未知地址'}`
+      : '免管理员接管浏览器代理';
+
   const contentNoScroll = tab === 'proxy' && (proxySubTab === 'nodes' || proxySubTab === 'rules');
+  const nodeCount = snap?.catalog.nodes.length ?? 0;
+  const peerCount = snap?.virtualLan?.peers.length ?? 0;
 
   return (
     <div className="app-shell">
@@ -1430,102 +1484,200 @@ export function App() {
         </div>
 
         <div className="nav-section-label">工作区</div>
-        <nav className="nav-list">
-          {(
-            [
-              ['proxy', '系统代理', isDomesticDirty || isRulesDirty ? '•' : null],
-              ['vlan', '虚拟局域网', isLanDirty ? '•' : null],
-              ['settings', '设置', hasAvailableUpdate ? '新' : null],
-            ] as Array<[TabKey, string, string | null]>
-          ).map(([key, label, badge]) => (
-            <button
-              key={key}
-              type="button"
-              className={`nav-item ${tab === key ? 'active' : ''}`}
-              onClick={() => setTab(key)}
-            >
-              <NavIcon tab={key} />
-              <span>{label}</span>
-              {badge && <span className="nav-badge">{badge}</span>}
-            </button>
-          ))}
-        </nav>
-
-        <div className="sidebar-footer">
+        <nav className="nav-list" aria-label="主导航">
           <button
             type="button"
-            className="sidebar-status-card"
+            className={`nav-item nav-item-status ${tab === 'proxy' ? 'active' : ''}`}
             onClick={() => setTab('proxy')}
-            title="前往系统代理"
           >
-            <div className="sidebar-status-row">
-              <div className="service-pill">
-                <span className={`dot ${proxyDotClass}`} />
-                <span>系统代理</span>
-              </div>
-              <span className="sidebar-status-meta">{proxyEntryLabel}</span>
+            <div className="nav-item-top">
+              <NavIcon tab="proxy" />
+              <span className="nav-item-label">系统代理</span>
+              {(isDomesticDirty || isRulesDirty) && (
+                <span className="nav-dirty-dot" title="有未保存修改" aria-label="有未保存修改" />
+              )}
+              <span className={`dot nav-status-dot ${proxyDotClass}`} />
             </div>
-            <div className="sidebar-status-sub">{proxyStatusLabel}</div>
+            <div className="nav-item-sub">{proxyNavSub}</div>
           </button>
 
           <button
             type="button"
-            className="sidebar-status-card"
+            className={`nav-item nav-item-status ${tab === 'vlan' ? 'active' : ''}`}
             onClick={() => setTab('vlan')}
-            title="前往虚拟局域网"
           >
-            <div className="sidebar-status-row">
-              <div className="service-pill">
-                <span className={`dot ${vlanDotClass}`} />
-                <span>虚拟局域网</span>
-              </div>
-              <span className="sidebar-status-meta">
-                {lanEnabled && snap?.virtualLan?.running
-                  ? `${snap.virtualLan.peers.length} 台`
-                  : formatVirtualLanTransportLabel(lanAppliedTransport, lanAppliedP2p)}
-              </span>
+            <div className="nav-item-top">
+              <NavIcon tab="vlan" />
+              <span className="nav-item-label">虚拟局域网</span>
+              {isLanDirty && (
+                <span className="nav-dirty-dot" title="有未保存修改" aria-label="有未保存修改" />
+              )}
+              <span className={`dot nav-status-dot ${vlanDotClass}`} />
             </div>
-            <div className="sidebar-status-sub">{vlanSidebarStatus}</div>
+            <div className="nav-item-sub">{vlanNavSub}</div>
           </button>
-        </div>
+
+          <button
+            type="button"
+            className={`nav-item ${tab === 'settings' ? 'active' : ''}`}
+            onClick={() => setTab('settings')}
+          >
+            <NavIcon tab="settings" />
+            <span className="nav-item-label">设置</span>
+            {hasAvailableUpdate && <span className="nav-update-dot" title="发现新版本" aria-label="发现新版本" />}
+          </button>
+        </nav>
       </aside>
 
       <main className="main-col">
         <div className="window-drag-strip" aria-hidden="true" />
-        <header className="top-bar">
-          <div>
-            <div className="page-title">{PAGE_META[tab].title}</div>
-          </div>
-          <div className="top-actions">
-            {updateState &&
-              (updateState.phase === 'available' ||
-                updateState.phase === 'downloading' ||
-                updateState.phase === 'downloaded' ||
-                updateState.phase === 'installing') && (
+
+        {/* Isomorphic single-row top bar across all 3 pages */}
+        <header className="page-topbar">
+          {tab === 'proxy' && (
+            <>
+              <div className="topbar-left">
+                <h1 className="page-title">系统代理</h1>
+                <div className="seg-group mode-seg" role="radiogroup" aria-label="代理模式">
+                  {(
+                    [
+                      ['Rule', '规则', false, '按域名规则自动分流'],
+                      ['Direct', '直连', false, '全部流量直连'],
+                      [
+                        'Domestic',
+                        '国内',
+                        !domesticConfigured,
+                        domesticConfigured ? '全部走国内代理' : '请先在「线路配置」填写国内代理',
+                      ],
+                      [
+                        'Foreign',
+                        '海外',
+                        (snap?.subscription.count ?? 0) === 0,
+                        (snap?.subscription.count ?? 0) > 0 ? '全部走海外订阅节点' : '请先在「线路配置」导入订阅',
+                      ],
+                    ] as Array<[ProxyMode, string, boolean, string]>
+                  ).map(([modeKey, label, disabled, tip]) => (
+                    <button
+                      key={modeKey}
+                      type="button"
+                      role="radio"
+                      aria-checked={currentProxyMode === modeKey}
+                      className={`seg-btn ${currentProxyMode === modeKey ? 'active' : ''}`}
+                      disabled={!canOperate || disabled}
+                      title={tip}
+                      onClick={() => {
+                        setOptimisticProxyMode(modeKey);
+                        void runActionFast(() => window.kiri.setProxyMode(modeKey)).then((res) => {
+                          if (!res.ok) setOptimisticProxyMode(null);
+                        });
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="topbar-right">
+                <div
+                  className={`topbar-toggle ${
+                    systemProxyOn ? 'is-on' : snap?.systemProxy.enabled ? 'is-warn' : ''
+                  }`}
+                  title={sysProxyTooltip}
+                >
+                  <span className="topbar-toggle-label">系统代理</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={systemProxyOn}
+                    aria-label="系统代理"
+                    className={`toggle-switch sm ${systemProxyOn ? 'on' : ''}`}
+                    disabled={!canOperate}
+                    onClick={handleToggleSystemProxy}
+                  >
+                    <span className="toggle-knob" />
+                  </button>
+                </div>
+
+                <div
+                  className={`topbar-toggle ${
+                    tunEnabled && snap?.network.tunUp
+                      ? 'is-on'
+                      : tunSwitching || (tunEnabled && snap?.network.otherTun)
+                        ? 'is-warn'
+                        : ''
+                  }`}
+                  title={tunTooltip}
+                >
+                  <span className="topbar-toggle-label">TUN</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={tunEnabled}
+                    aria-label="TUN 模式"
+                    className={`toggle-switch sm ${tunEnabled ? 'on' : ''}`}
+                    disabled={!canOperate || tunSwitching}
+                    onClick={handleToggleTun}
+                  >
+                    <span className="toggle-knob" />
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {tab === 'vlan' && (
+            <>
+              <div className="topbar-left">
+                <h1 className="page-title">虚拟局域网</h1>
+                <span className={`pill ${vlanHeaderPill.tone}`.trim()}>{vlanHeaderPill.text}</span>
+              </div>
+
+              <div className="topbar-right">
                 <button
                   type="button"
-                  className="pill accent clickable"
-                  disabled={updateState.phase === 'downloading' || updateState.phase === 'installing'}
-                  onClick={handleOneClickUpdate}
-                  title={updateState.message}
+                  className="btn btn-secondary test-action-btn"
+                  disabled={!canOperate || lanTest?.status === 'testing'}
+                  onClick={() => void handleTestLan()}
                 >
-                  {updateState.phase === 'downloading'
-                    ? `下载 ${updateState.progressPercent ?? 0}%`
-                    : updateState.phase === 'installing'
-                      ? '安装中'
-                      : updateState.phase === 'downloaded'
-                        ? '立即安装'
-                        : updateState.canAutoUpdate
-                          ? updateState.availableVersion
-                            ? `更新至 v${updateState.availableVersion}`
-                            : '立即更新'
-                          : updateState.availableVersion
-                            ? `下载 v${updateState.availableVersion}`
-                            : '前往下载'}
+                  {lanTest?.status === 'testing' ? '测试中…' : '测试连通性'}
                 </button>
-              )}
-            <span className="updated-text">{isBusy ? `${busyAction}…` : lastUpdated}</span>
-          </div>
+                <div className={`topbar-toggle ${lanEnabled ? 'is-on' : ''}`}>
+                  <span className="topbar-toggle-label">{lanEnabled ? '已开启' : '未开启'}</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={lanEnabled}
+                    aria-label="虚拟局域网总开关"
+                    className={`toggle-switch sm ${lanEnabled ? 'on' : ''}`}
+                    disabled={
+                      !canOperate ||
+                      (!lanEnabled && lanAppliedNeedsDomestic && !domesticConfigured)
+                    }
+                    title={
+                      !lanEnabled && lanAppliedNeedsDomestic && !domesticConfigured
+                        ? '请先配置国内代理或切换到直连模式'
+                        : undefined
+                    }
+                    onClick={() => void handleToggleLan()}
+                  >
+                    <span className="toggle-knob" />
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {tab === 'settings' && (
+            <>
+              <div className="topbar-left">
+                <h1 className="page-title">设置</h1>
+              </div>
+              <div className="topbar-right">
+                {isBusy && <span className="pill">{busyAction}…</span>}
+              </div>
+            </>
+          )}
         </header>
 
         {showToast && statusMessage && (
@@ -1554,224 +1706,51 @@ export function App() {
         <div className={`content-wrap ${contentNoScroll ? 'no-scroll' : ''}`}>
           {tab === 'proxy' && (
             <div className="proxy-page">
-              {/* Top persistent compact control area */}
-              <section className="card proxy-control-card">
-                <div className="proxy-control-top">
-                  <div className="mode-grid mode-grid-compact" role="radiogroup" aria-label="代理模式">
-                    {(
-                      [
-                        ['Rule', '规则', '按域名分流', false, undefined],
-                        ['Direct', '直连', '全部直连', false, undefined],
-                        [
-                          'Domestic',
-                          '国内代理',
-                          snap?.mode.domesticConfigured ? '全部走国内' : '需先配置',
-                          !snap?.mode.domesticConfigured,
-                          !snap?.mode.domesticConfigured ? '请先在「线路配置」中配置国内代理' : undefined,
-                        ],
-                        [
-                          'Foreign',
-                          '海外代理',
-                          (snap?.subscription.count ?? 0) > 0 ? '全部走海外' : '需先导入',
-                          (snap?.subscription.count ?? 0) === 0,
-                          (snap?.subscription.count ?? 0) === 0 ? '请先在「线路配置」中导入订阅' : undefined,
-                        ],
-                      ] as Array<[ProxyMode, string, string, boolean, string | undefined]>
-                    ).map(([modeKey, label, desc, disabled, tip]) => (
-                      <button
-                        key={modeKey}
-                        type="button"
-                        role="radio"
-                        aria-checked={currentProxyMode === modeKey}
-                        className={`mode-card-btn mode-card-compact ${currentProxyMode === modeKey ? 'active' : ''}`}
-                        disabled={!canOperate || disabled}
-                        title={tip}
-                        onClick={() => {
-                          setOptimisticProxyMode(modeKey);
-                          void runActionFast(() => window.kiri.setProxyMode(modeKey)).then((res) => {
-                            if (!res.ok) setOptimisticProxyMode(null);
-                          });
-                        }}
-                      >
-                        <div className="mode-card-top">
-                          <span>{label}</span>
-                          {currentProxyMode === modeKey && (
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-                              <path
-                                d="M5 13l4 4L19 7"
-                                stroke="currentColor"
-                                strokeWidth="2.5"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                              />
-                            </svg>
-                          )}
-                        </div>
-                        <span className="mode-card-desc">{desc}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="proxy-entry-row">
-                  <div className="switch-row-tile compact">
-                    <div className="switch-row-copy">
-                      <div className="switch-title">
-                        <span>系统代理</span>
-                        {systemProxyOn ? (
-                          <span className="pill ok">已接管</span>
-                        ) : snap?.systemProxy.enabled ? (
-                          <span className="pill warn">其他代理</span>
-                        ) : (
-                          <span className="pill">未开启</span>
-                        )}
-                      </div>
-                      <div className="switch-desc">
-                        {systemProxyOn
-                          ? '浏览器走本地代理'
-                          : snap?.systemProxy.enabled
-                            ? `当前为 ${snap.systemProxy.server || '其他软件'}`
-                            : '免管理员接管浏览器'}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={systemProxyOn}
-                      aria-label="系统代理"
-                      className={`toggle-switch ${systemProxyOn ? 'on' : ''}`}
-                      disabled={!canOperate}
-                      onClick={() => {
-                        const next = !systemProxyOn;
-                        const apply = () => {
-                          setOptimisticSystemProxy(next);
-                          void runActionFast(() => window.kiri.setSystemProxy(next)).then((res) => {
-                            if (!res.ok) setOptimisticSystemProxy(null);
-                          });
-                        };
-                        if (next && snap?.systemProxy.enabled && !snap.systemProxy.ownedByKiri) {
-                          askConfirm(
-                            `当前系统代理由其他软件设置为 ${snap.systemProxy.server || '未知地址'}，开启 Kiri 系统代理会覆盖它。继续？`,
-                            apply,
-                          );
-                        } else {
-                          apply();
-                        }
-                      }}
-                    >
-                      <span className="toggle-knob" />
-                    </button>
-                  </div>
-
-                  <div className="switch-row-tile compact">
-                    <div className="switch-row-copy">
-                      <div className="switch-title">
-                        <span>TUN 模式</span>
-                        {tunEnabled && snap?.network.tunUp ? (
-                          <span className="pill ok">运行中</span>
-                        ) : tunEnabled && snap?.network.otherTun ? (
-                          <span className="pill warn">冲突：{snap.network.otherTun}</span>
-                        ) : tunSwitching ? (
-                          <span className="pill warn">切换中</span>
-                        ) : tunEnabled && (serviceInTransition || isServiceRunning) ? (
-                          <span className="pill warn">{isServiceRunning ? '启动中' : startupLabel}</span>
-                        ) : tunEnabled ? (
-                          <span className="pill">待启动</span>
-                        ) : (
-                          <span className="pill">未开启</span>
-                        )}
-                      </div>
-                      <div className="switch-desc">全机虚拟网卡透明接管</div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={tunEnabled}
-                      aria-label="TUN 模式"
-                      className={`toggle-switch ${tunEnabled ? 'on' : ''}`}
-                      disabled={!canOperate || tunSwitching}
-                      onClick={() => {
-                        const next = !tunEnabled;
-                        setOptimisticTun(next);
-                        tunSwitchTargetRef.current = next;
-                        setTunSwitching(true);
-                        if (tunSwitchTimerRef.current !== null) {
-                          window.clearTimeout(tunSwitchTimerRef.current);
-                        }
-                        tunSwitchTimerRef.current = window.setTimeout(() => {
-                          tunSwitchTimerRef.current = null;
-                          tunSwitchTargetRef.current = null;
-                          setTunSwitching(false);
-                          setOptimisticTun(null);
-                          showTransientStatus('TUN 切换超时，请稍后重试。', true);
-                          void refresh(true);
-                        }, 60000);
-                        void runActionFast(() => window.kiri.setTunEnabled(next)).then((res) => {
-                          if (res.ok) return;
-                          tunSwitchTargetRef.current = null;
-                          if (tunSwitchTimerRef.current !== null) {
-                            window.clearTimeout(tunSwitchTimerRef.current);
-                            tunSwitchTimerRef.current = null;
-                          }
-                          setOptimisticTun(null);
-                          setTunSwitching(false);
-                        });
-                      }}
-                    >
-                      <span className="toggle-knob" />
-                    </button>
-                  </div>
-                </div>
-              </section>
-
-              {/* In-page secondary tabs + active node capsule */}
-              <div className="subtab-bar">
-                <div className="seg-group subtab-group" role="tablist" aria-label="系统代理子页面">
-                  {(
-                    [
-                      ['nodes', '节点', snap?.catalog.nodes.length ? String(snap.catalog.nodes.length) : null],
-                      ['rules', '分流规则', isRulesDirty ? '•' : null],
-                      ['upstreams', '线路配置', isDomesticDirty ? '•' : null],
-                    ] as Array<[ProxySubTab, string, string | null]>
-                  ).map(([key, label, badge]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      role="tab"
-                      aria-selected={proxySubTab === key}
-                      className={`seg-btn subtab-btn ${proxySubTab === key ? 'active' : ''}`}
-                      onClick={() => setProxySubTab(key)}
-                    >
-                      <span>{label}</span>
-                      {badge && <span className="subtab-badge">{badge}</span>}
-                    </button>
-                  ))}
-                </div>
-
+              {/* Clean underline secondary tabs */}
+              <div className="underline-tabs" role="tablist" aria-label="系统代理子页面">
                 <button
                   type="button"
-                  className="pill accent clickable node-pill"
+                  role="tab"
+                  aria-selected={proxySubTab === 'nodes'}
+                  className={`underline-tab ${proxySubTab === 'nodes' ? 'active' : ''}`}
                   onClick={() => setProxySubTab('nodes')}
-                  title="查看并切换当前节点"
-                  aria-label={`当前节点：${activeNodeName}`}
                 >
-                  <span className={`dot ${nodeDotClass}`} />
-                  <span className="node-pill-text">当前节点：{activeNodeName}</span>
+                  <span>{nodeCount > 0 ? `节点 (${nodeCount})` : '节点'}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={proxySubTab === 'rules'}
+                  className={`underline-tab ${proxySubTab === 'rules' ? 'active' : ''}`}
+                  onClick={() => setProxySubTab('rules')}
+                >
+                  <span>分流规则</span>
+                  {isRulesDirty && <span className="tab-dirty-dot" aria-label="有未保存修改" />}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={proxySubTab === 'upstreams'}
+                  className={`underline-tab ${proxySubTab === 'upstreams' ? 'active' : ''}`}
+                  onClick={() => setProxySubTab('upstreams')}
+                >
+                  <span>线路配置</span>
+                  {isDomesticDirty && <span className="tab-dirty-dot" aria-label="有未保存修改" />}
                 </button>
               </div>
 
               {proxySubTab === 'nodes' && (
-                <div className="nodes-page">
-                  <div className="toolbar-row">
+                <section className="card nodes-card">
+                  <div className="card-toolbar">
                     <div className="row-gap toolbar-filters">
                       <select
                         className="select"
-                        style={{ width: 176, flexShrink: 0 }}
+                        style={{ width: 170, flexShrink: 0 }}
                         aria-label="地区筛选"
                         value={regionFilter}
                         onChange={(e) => setRegionFilter(e.target.value)}
                       >
-                        <option value="__ALL__">全部地区 ({snap?.catalog.nodes.length ?? 0})</option>
+                        <option value="__ALL__">全部地区 ({nodeCount})</option>
                         {(snap?.catalog.regions ?? []).map((r) => (
                           <option key={r.name} value={r.name}>
                             {r.name} ({r.count})
@@ -1805,7 +1784,7 @@ export function App() {
                       )}
                       <button
                         type="button"
-                        className="btn btn-secondary sm"
+                        className="btn btn-secondary"
                         disabled={!canOperate || testingNodes || visibleNodes.length === 0}
                         onClick={() => void runDelayTests(visibleNodes)}
                       >
@@ -1814,7 +1793,7 @@ export function App() {
                       {testingNodes && (
                         <button
                           type="button"
-                          className="btn btn-danger sm"
+                          className="btn btn-danger"
                           onClick={() => {
                             cancelTestRef.current = true;
                           }}
@@ -1825,134 +1804,131 @@ export function App() {
                     </div>
                   </div>
 
-                  <div className="table-wrap">
-                    <div className="node-list-head">
-                      <div className="node-head-center">状态</div>
-                      <div>节点名称</div>
-                      <div>地区</div>
-                      <div>标签</div>
-                      <div>
-                        <button
-                          type="button"
-                          className="head-sort"
-                          aria-label="按延迟排序"
-                          onClick={() =>
-                            setDelaySort((prev) => (prev === 'none' ? 'asc' : prev === 'asc' ? 'desc' : 'none'))
-                          }
+                  <div className="node-list-head">
+                    <div className="node-head-center">状态</div>
+                    <div>节点名称</div>
+                    <div>地区</div>
+                    <div>标签</div>
+                    <div>
+                      <button
+                        type="button"
+                        className="head-sort"
+                        aria-label="按延迟排序"
+                        onClick={() =>
+                          setDelaySort((prev) => (prev === 'none' ? 'asc' : prev === 'asc' ? 'desc' : 'none'))
+                        }
+                      >
+                        <span>延迟</span>
+                        <svg
+                          className="sort-icon"
+                          width="12"
+                          height="12"
+                          viewBox="0 0 12 12"
+                          fill="none"
+                          aria-hidden="true"
                         >
-                          <span>延迟</span>
-                          <svg
-                            className="sort-icon"
-                            width="12"
-                            height="12"
-                            viewBox="0 0 12 12"
-                            fill="none"
-                            aria-hidden="true"
-                          >
-                            <path
-                              d="M3.5 4.8L6 2.3L8.5 4.8"
-                              stroke={delaySort === 'asc' ? 'var(--accent)' : 'currentColor'}
-                              strokeWidth="1.5"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              opacity={delaySort === 'desc' ? 0.35 : delaySort === 'asc' ? 1 : 0.75}
-                            />
-                            <path
-                              d="M3.5 7.2L6 9.7L8.5 7.2"
-                              stroke={delaySort === 'desc' ? 'var(--accent)' : 'currentColor'}
-                              strokeWidth="1.5"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              opacity={delaySort === 'asc' ? 0.35 : delaySort === 'desc' ? 1 : 0.75}
-                            />
-                          </svg>
-                        </button>
-                      </div>
-                    </div>
-                    <div className="node-list-body">
-                      {visibleNodes.length === 0 ? (
-                        <div className="node-empty">
-                          {(snap?.catalog.nodes.length ?? 0) === 0 ? (
-                            <>
-                              <span>暂无可展示节点，请先前往「线路配置」导入订阅</span>
-                              <button
-                                type="button"
-                                className="link-btn"
-                                onClick={() => setProxySubTab('upstreams')}
-                              >
-                                前往线路配置
-                              </button>
-                            </>
-                          ) : (
-                            <span>没有匹配的节点，请调整地区筛选或搜索关键词。</span>
-                          )}
-                        </div>
-                      ) : (
-                        sortedNodes.map((n) => {
-                          const isCurr = n.tag === activeNodeTag;
-                          const d = delays[n.tag];
-                          let delayText = '—';
-                          let delayClass = 'delay-muted';
-                          if (d?.status === 'testing') {
-                            delayText = '测试中…';
-                            delayClass = 'delay-testing';
-                          } else if (isQueuedDelayResult(d)) {
-                            delayText = '等待测试…';
-                            delayClass = 'delay-muted';
-                          } else if (d?.status === 'ok' && d.delayMs !== null) {
-                            delayText = `${d.delayMs} ms`;
-                            delayClass = d.delayMs <= 160 ? 'delay-fast' : d.delayMs <= 360 ? 'delay-mid' : 'delay-err';
-                          } else if (d?.status === 'timeout') {
-                            delayText = '超时';
-                            delayClass = 'delay-err';
-                          } else if (d?.status === 'error') {
-                            delayText = '失败';
-                            delayClass = 'delay-err';
-                          } else if (d?.status === 'untested' && d.hint === '已取消') {
-                            delayText = '已取消';
-                            delayClass = 'delay-muted';
-                          }
-
-                          return (
-                            <div
-                              key={n.tag}
-                              className={`node-list-row ${isCurr ? 'selected' : ''}`}
-                              role="button"
-                              tabIndex={0}
-                              aria-pressed={isCurr}
-                              aria-label={isCurr ? `当前节点 ${n.name}` : `切换到 ${n.name}`}
-                              onClick={() => void handleRowSwitch(n.tag)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.preventDefault();
-                                  void handleRowSwitch(n.tag);
-                                }
-                              }}
-                            >
-                              <div style={{ textAlign: 'center' }}>{isCurr && <span className="dot accent" />}</div>
-                              <div className="node-cell-ellipsis" title={n.name}>{n.name}</div>
-                              <div className="node-cell-ellipsis">{n.region}</div>
-                              <div className="node-cell-ellipsis" style={{ fontFamily: 'Consolas, monospace', fontSize: 12 }}>
-                                {n.tag}
-                              </div>
-                              <div
-                                className={delayClass}
-                                title={
-                                  d?.timestamp
-                                    ? `上次测试 ${formatTestTimestamp(d.timestamp)}`
-                                    : d?.hint || ''
-                                }
-                              >
-                                {delayText}
-                              </div>
-                            </div>
-                          );
-                        })
-                      )}
+                          <path
+                            d="M3.5 4.8L6 2.3L8.5 4.8"
+                            stroke={delaySort === 'asc' ? 'var(--accent)' : 'currentColor'}
+                            strokeWidth="1.5"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            opacity={delaySort === 'desc' ? 0.35 : delaySort === 'asc' ? 1 : 0.75}
+                          />
+                          <path
+                            d="M3.5 7.2L6 9.7L8.5 7.2"
+                            stroke={delaySort === 'desc' ? 'var(--accent)' : 'currentColor'}
+                            strokeWidth="1.5"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            opacity={delaySort === 'asc' ? 0.35 : delaySort === 'desc' ? 1 : 0.75}
+                          />
+                        </svg>
+                      </button>
                     </div>
                   </div>
 
-                  <div className="bottom-bar-card">
+                  <div className="node-list-body">
+                    {visibleNodes.length === 0 ? (
+                      <div className="node-empty">
+                        {nodeCount === 0 ? (
+                          <>
+                            <span>暂无可展示节点，请先前往「线路配置」导入订阅</span>
+                            <button
+                              type="button"
+                              className="link-btn"
+                              onClick={() => setProxySubTab('upstreams')}
+                            >
+                              前往线路配置
+                            </button>
+                          </>
+                        ) : (
+                          <span>没有匹配的节点，请调整地区筛选或搜索关键词。</span>
+                        )}
+                      </div>
+                    ) : (
+                      sortedNodes.map((n) => {
+                        const isCurr = n.tag === activeNodeTag;
+                        const d = delays[n.tag];
+                        let delayText = '—';
+                        let delayClass = 'delay-muted';
+                        if (d?.status === 'testing') {
+                          delayText = '测试中…';
+                          delayClass = 'delay-testing';
+                        } else if (isQueuedDelayResult(d)) {
+                          delayText = '等待测试…';
+                          delayClass = 'delay-muted';
+                        } else if (d?.status === 'ok' && d.delayMs !== null) {
+                          delayText = `${d.delayMs} ms`;
+                          delayClass = d.delayMs <= 160 ? 'delay-fast' : d.delayMs <= 360 ? 'delay-mid' : 'delay-err';
+                        } else if (d?.status === 'timeout') {
+                          delayText = '超时';
+                          delayClass = 'delay-err';
+                        } else if (d?.status === 'error') {
+                          delayText = '失败';
+                          delayClass = 'delay-err';
+                        } else if (d?.status === 'untested' && d.hint === '已取消') {
+                          delayText = '已取消';
+                          delayClass = 'delay-muted';
+                        }
+
+                        return (
+                          <div
+                            key={n.tag}
+                            className={`node-list-row ${isCurr ? 'selected' : ''}`}
+                            role="button"
+                            tabIndex={0}
+                            aria-pressed={isCurr}
+                            aria-label={isCurr ? `当前节点 ${n.name}` : `切换到 ${n.name}`}
+                            onClick={() => void handleRowSwitch(n.tag)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                void handleRowSwitch(n.tag);
+                              }
+                            }}
+                          >
+                            <div className="node-cell-center">{isCurr && <span className="dot accent" />}</div>
+                            <div className="node-cell-ellipsis" title={n.name}>{n.name}</div>
+                            <div className="node-cell-ellipsis">{n.region}</div>
+                            <div className="node-cell-ellipsis mono-cell">{n.tag}</div>
+                            <div
+                              className={delayClass}
+                              title={
+                                d?.timestamp
+                                  ? `上次测试 ${formatTestTimestamp(d.timestamp)}`
+                                  : d?.hint || ''
+                              }
+                            >
+                              {delayText}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="card-footer">
                     <div className="row-gap">
                       <div className="seg-group" role="tablist" aria-label="选线方式">
                         <button
@@ -1970,7 +1946,7 @@ export function App() {
                           role="tab"
                           aria-selected={nodeMode === 'manual'}
                           className={`seg-btn ${nodeMode === 'manual' ? 'active' : ''}`}
-                          disabled={!canOperate || (snap?.catalog.nodes.length ?? 0) === 0}
+                          disabled={!canOperate || nodeCount === 0}
                           onClick={handleSwitchToManual}
                         >
                           手动固定
@@ -2006,22 +1982,22 @@ export function App() {
                     {nodeMode === 'auto' && (
                       <button
                         type="button"
-                        className="btn btn-primary sm"
-                        disabled={!canOperate || (snap?.catalog.nodes.length ?? 0) === 0}
+                        className="btn btn-primary"
+                        disabled={!canOperate || nodeCount === 0}
                         onClick={() => handleSwitchToAuto(autoScope, true)}
                       >
                         立即优选
                       </button>
                     )}
                   </div>
-                </div>
+                </section>
               )}
 
               {proxySubTab === 'rules' && (
                 <div className="rules-page">
-                  <div className="flow-strip">
+                  <div className="rules-toolbar">
                     <div className="row-gap" style={{ flexShrink: 0 }}>
-                      <strong style={{ color: 'var(--text-primary)' }}>未命中兜底</strong>
+                      <span className="toolbar-label">未命中兜底</span>
                       <div className="seg-group" role="tablist" aria-label="默认兜底路由">
                         {(
                           [
@@ -2029,15 +2005,15 @@ export function App() {
                             [
                               'domestic',
                               '国内代理',
-                              !snap?.mode.domesticConfigured,
-                              !snap?.mode.domesticConfigured ? '请先在「线路配置」填写国内代理' : undefined,
+                              !domesticConfigured,
+                              !domesticConfigured ? '请先在「线路配置」填写国内代理' : undefined,
                             ],
                             ['foreign', '海外代理', false, undefined],
                             [
                               'geoip',
                               'GeoIP',
-                              !snap?.mode.domesticConfigured,
-                              !snap?.mode.domesticConfigured
+                              !domesticConfigured,
+                              !domesticConfigured
                                 ? '请先在「线路配置」填写国内代理'
                                 : '内置离线 GeoIP 库：国内 IP 走国内代理，其余走海外代理',
                             ],
@@ -2058,6 +2034,7 @@ export function App() {
                         ))}
                       </div>
                     </div>
+
                     <div className="rules-tools">
                       <div className="rule-search-wrap">
                         <input
@@ -2081,14 +2058,14 @@ export function App() {
                       </div>
                       <button
                         type="button"
-                        className="btn btn-secondary sm rule-tool-btn"
+                        className="btn btn-secondary"
                         onClick={() => ruleFileInputRef.current?.click()}
                       >
                         导入
                       </button>
                       <button
                         type="button"
-                        className="btn btn-secondary sm rule-tool-btn"
+                        className="btn btn-secondary"
                         onClick={handleExportAllRules}
                       >
                         导出
@@ -2155,7 +2132,7 @@ export function App() {
 
               {proxySubTab === 'upstreams' && (
                 <div className="upstreams-stack">
-                  {/* Card 1: Foreign Subscription */}
+                  {/* Card 1: Foreign Subscription (single flat white card with thin dividers) */}
                   <section className="card">
                     <div className="card-head">
                       <div className="row-gap">
@@ -2164,6 +2141,16 @@ export function App() {
                           {(snap?.subscription.count ?? 0) > 0 ? `${snap!.subscription.count} 个节点` : '未导入'}
                         </span>
                       </div>
+                      {snap?.subscription.urlConfigured && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={!canOperate}
+                          onClick={() => void runAction('刷新订阅', () => window.kiri.refreshSubscription())}
+                        >
+                          强制刷新
+                        </button>
+                      )}
                     </div>
 
                     <div className="row-gap">
@@ -2194,28 +2181,18 @@ export function App() {
                     )}
 
                     {snap?.subscription.urlConfigured && (
-                      <div className="sub-summary">
-                        <div className="row-gap" style={{ justifyContent: 'space-between' }}>
-                          <div>
-                            <div style={{ fontSize: 14, fontWeight: 600 }}>{snap.subscription.name}</div>
-                            <div className="card-hint" style={{ marginTop: 3 }}>
-                              可用节点：{snap.subscription.count} 个
-                              {snap.subscription.updatedAt ? ` · 更新于 ${formatTimeShort(snap.subscription.updatedAt)}` : ''}
-                            </div>
+                      <div className="flat-section">
+                        <div className="flat-row-between">
+                          <div className="flat-meta-title">{snap.subscription.name}</div>
+                          <div className="card-hint">
+                            可用节点 {snap.subscription.count} 个
+                            {snap.subscription.updatedAt ? ` · 更新于 ${formatTimeShort(snap.subscription.updatedAt)}` : ''}
                           </div>
-                          <button
-                            type="button"
-                            className="btn btn-secondary sm"
-                            disabled={!canOperate}
-                            onClick={() => void runAction('刷新订阅', () => window.kiri.refreshSubscription())}
-                          >
-                            强制刷新
-                          </button>
                         </div>
 
                         {snap.subscription.totalBytes !== null && (
-                          <div style={{ marginTop: 12 }}>
-                            <div className="row-gap" style={{ justifyContent: 'space-between', fontSize: 12 }}>
+                          <div className="traffic-block">
+                            <div className="flat-row-between" style={{ fontSize: 12 }}>
                               <span style={{ color: 'var(--text-secondary)' }}>
                                 已用 {formatBytes(snap.subscription.usedBytes)} / 总量 {formatBytes(snap.subscription.totalBytes)}
                               </span>
@@ -2228,7 +2205,7 @@ export function App() {
                         )}
 
                         {snap.subscription.ok === false && (
-                          <div style={{ marginTop: 10, color: 'var(--rose)', fontSize: 12 }}>
+                          <div className="field-error" style={{ marginTop: 8 }}>
                             上次刷新失败：{snap.subscription.error || '请点击「强制刷新」重试'}
                           </div>
                         )}
@@ -2236,8 +2213,8 @@ export function App() {
                     )}
                   </section>
 
-                  {/* Card 2: Domestic VPS Upstream (collapsible when already configured) */}
-                  <section className="card domestic-card">
+                  {/* Card 2: Domestic VPS Upstream (single flat white card with thin dividers) */}
+                  <section className="card">
                     <div className="card-head">
                       <div className="row-gap" style={{ minWidth: 0, flexWrap: 'wrap' }}>
                         <div className="card-title">国内代理</div>
@@ -2251,7 +2228,7 @@ export function App() {
                       <div className="row-gap">
                         <button
                           type="button"
-                          className="btn btn-secondary sm test-action-btn"
+                          className="btn btn-secondary test-action-btn"
                           disabled={!canOperate || domesticTest?.status === 'testing'}
                           onClick={() => void handleTestDomestic()}
                         >
@@ -2260,7 +2237,7 @@ export function App() {
                         {domesticConfigured && (
                           <button
                             type="button"
-                            className="btn btn-secondary sm"
+                            className="btn btn-secondary"
                             disabled={isDomesticDirty}
                             title={isDomesticDirty ? '请先应用或清空未保存的修改' : undefined}
                             onClick={() => setDomesticExpanded((prev) => !prev)}
@@ -2271,34 +2248,35 @@ export function App() {
                       </div>
                     </div>
 
-                    {/* Foreign node dial via domestic relay (moved from Overview) */}
-                    <div className="form-toggle-row" style={{ marginBottom: showDomesticForm ? 14 : 0 }}>
-                      <div>
-                        <div className="settings-title">国外节点经国内代理拨号</div>
-                        <div className="card-hint">
-                          {sakuraViaDomestic
-                            ? '海外订阅节点当前经国内代理线路中转拨号'
-                            : domesticConfigured
-                              ? '海外订阅节点当前直接连接，可开启中转拨号'
-                              : '配置国内代理后可开启海外节点中转拨号'}
+                    <div className="flat-section">
+                      <div className="flat-toggle-row">
+                        <div className="settings-copy">
+                          <div className="settings-title">国外节点经国内代理拨号</div>
+                          <div className="settings-desc">
+                            {sakuraViaDomestic
+                              ? '海外订阅节点当前经国内代理线路中转拨号'
+                              : domesticConfigured
+                                ? '海外订阅节点当前直接连接，可开启中转拨号'
+                                : '配置国内代理后可开启海外节点中转拨号'}
+                          </div>
                         </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={sakuraViaDomestic}
+                          aria-label="国外节点经国内代理拨号"
+                          className={`toggle-switch ${sakuraViaDomestic ? 'on' : ''}`}
+                          disabled={!canOperate || !domesticConfigured}
+                          onClick={handleToggleSakuraViaDomestic}
+                        >
+                          <span className="toggle-knob" />
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={sakuraViaDomestic}
-                        aria-label="国外节点经国内代理拨号"
-                        className={`toggle-switch ${sakuraViaDomestic ? 'on' : ''}`}
-                        disabled={!canOperate || !domesticConfigured}
-                        onClick={handleToggleSakuraViaDomestic}
-                      >
-                        <span className="toggle-knob" />
-                      </button>
                     </div>
 
                     {showDomesticForm && (
-                      <>
-                        <div className="row-gap" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
+                      <div className="flat-section">
+                        <div className="flat-row-between" style={{ marginBottom: 14 }}>
                           <span className="card-hint">支持 VLESS / Trojan / Shadowsocks 单条服务器配置</span>
                           <div className="seg-group" role="tablist" aria-label="国内代理编辑模式">
                             <button
@@ -2461,21 +2439,23 @@ export function App() {
 
                             {domesticForm.protocol !== 'shadowsocks' && (
                               <>
-                                <div className="form-toggle-row">
-                                  <div>
-                                    <div className="settings-title">TLS</div>
-                                    <div className="card-hint">启用 TLS，并可填写 SNI 或服务器名称。</div>
+                                <div className="flat-section">
+                                  <div className="flat-toggle-row">
+                                    <div className="settings-copy">
+                                      <div className="settings-title">TLS</div>
+                                      <div className="settings-desc">启用 TLS，并可填写 SNI 或服务器名称</div>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      role="switch"
+                                      aria-checked={domesticForm.tlsEnabled}
+                                      aria-label="国内代理启用 TLS"
+                                      className={`toggle-switch ${domesticForm.tlsEnabled ? 'on' : ''}`}
+                                      onClick={() => updateDomesticForm({ tlsEnabled: !domesticForm.tlsEnabled })}
+                                    >
+                                      <span className="toggle-knob" />
+                                    </button>
                                   </div>
-                                  <button
-                                    type="button"
-                                    role="switch"
-                                    aria-checked={domesticForm.tlsEnabled}
-                                    aria-label="国内代理启用 TLS"
-                                    className={`toggle-switch ${domesticForm.tlsEnabled ? 'on' : ''}`}
-                                    onClick={() => updateDomesticForm({ tlsEnabled: !domesticForm.tlsEnabled })}
-                                  >
-                                    <span className="toggle-knob" />
-                                  </button>
                                 </div>
 
                                 <div className="form-grid">
@@ -2612,7 +2592,7 @@ export function App() {
                           </div>
                         )}
 
-                        <div className="domestic-actions">
+                        <div className="form-actions-bar">
                           <span
                             style={{
                               fontSize: 12,
@@ -2650,7 +2630,7 @@ export function App() {
                             </button>
                           </div>
                         </div>
-                      </>
+                      </div>
                     )}
 
                     {domesticTest && (
@@ -2684,126 +2664,60 @@ export function App() {
 
           {tab === 'vlan' && (
             <div className="vlan-stack">
-              {/* Top persistent status bar */}
-              <section className="card vlan-status-card">
-                <div className="vlan-status-top">
-                  <div className="vlan-status-info">
-                    <div className="row-gap" style={{ flexWrap: 'wrap' }}>
-                      <div className="card-title">虚拟局域网</div>
-                      {lanEnabled && snap?.virtualLan?.running ? (
-                        <span className="pill ok">已连接</span>
-                      ) : lanEnabled && snap?.virtualLan?.error ? (
-                        <span className="pill warn">未就绪</span>
-                      ) : lanEnabled ? (
-                        <span className="pill warn">连接中</span>
-                      ) : (
-                        <span className="pill">未开启</span>
-                      )}
-                      <span className="pill accent">
-                        {formatVirtualLanTransportLabel(lanAppliedTransport, lanAppliedP2p)}
-                      </span>
-                    </div>
-
-                    <div className="vlan-ip-row">
-                      {snap?.virtualLan?.ipv4 ? (
-                        <>
-                          <span className="vlan-ip-label">本机虚拟 IP</span>
-                          <code className="vlan-ip-code">{snap.virtualLan.ipv4}</code>
-                          <button
-                            type="button"
-                            className="btn btn-ghost sm vlan-copy-btn"
-                            onClick={() =>
-                              void copyText(snap.virtualLan.ipv4!, `已复制本机 IP ${snap.virtualLan.ipv4}。`)
-                            }
-                          >
-                            复制
-                          </button>
-                        </>
-                      ) : (
-                        <span className="card-hint">
-                          {lanEnabled
-                            ? '等待分配本机虚拟 IP…'
-                            : lanConfigured
-                              ? '打开右侧开关即可加入虚拟局域网'
-                              : '请在下方连接参数中填写网络密钥后开启'}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="row-gap">
-                    <button
-                      type="button"
-                      className="btn btn-secondary sm test-action-btn"
-                      disabled={!canOperate || lanTest?.status === 'testing'}
-                      onClick={() => void handleTestLan()}
-                    >
-                      {lanTest?.status === 'testing' ? '测试中…' : '测试连通性'}
-                    </button>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={lanEnabled}
-                      aria-label="虚拟局域网总开关"
-                      className={`toggle-switch ${lanEnabled ? 'on' : ''}`}
-                      disabled={
-                        !canOperate ||
-                        (!lanEnabled && lanAppliedNeedsDomestic && !snap?.mode.domesticConfigured)
-                      }
-                      title={
-                        !lanEnabled && lanAppliedNeedsDomestic && !snap?.mode.domesticConfigured
-                          ? '请先配置国内代理或切换到直连模式'
-                          : undefined
-                      }
-                      onClick={() => void handleToggleLan()}
-                    >
-                      <span className="toggle-knob" />
-                    </button>
-                  </div>
-                </div>
-
-                {lanTest && (
-                  <div
-                    className={`test-result ${
-                      lanTest.status === 'ok' ? 'ok' : lanTest.status === 'error' ? 'error' : ''
+              {lanTest && (
+                <div
+                  className={`test-result vlan-banner ${
+                    lanTest.status === 'ok' ? 'ok' : lanTest.status === 'error' ? 'error' : ''
+                  }`}
+                  role="status"
+                >
+                  <span
+                    className={`dot ${
+                      lanTest.status === 'ok' ? 'ok' : lanTest.status === 'error' ? 'danger' : 'warn'
                     }`}
-                    role="status"
-                  >
-                    <span
-                      className={`dot ${
-                        lanTest.status === 'ok' ? 'ok' : lanTest.status === 'error' ? 'danger' : 'warn'
-                      }`}
-                    />
-                    <span>{lanTest.message}</span>
-                  </div>
-                )}
+                  />
+                  <span>{lanTest.message}</span>
+                </div>
+              )}
 
-                {snap?.virtualLan?.error && (
-                  <div className="field-error persistent" role="alert">
-                    {snap.virtualLan.error}
-                  </div>
-                )}
-              </section>
+              {snap?.virtualLan?.error && (
+                <div className="field-error persistent vlan-banner" role="alert">
+                  {snap.virtualLan.error}
+                </div>
+              )}
 
-              {/* Primary always-expanded Online Peers card */}
-              <section className="card">
-                <div className="card-head">
+              {/* Card 1: Online Peers (single flat white card, local IP in header) */}
+              <section className="card vlan-peers-card">
+                <div className="vlan-peers-head">
                   <div className="row-gap">
-                    <div className="card-title">在线设备</div>
-                    <span className={`pill ${(snap?.virtualLan?.peers.length ?? 0) > 0 ? 'ok' : ''}`}>
-                      {snap?.virtualLan?.peers.length ?? 0} 台
-                    </span>
+                    <div className="card-title">在线设备 ({peerCount} 台)</div>
                   </div>
+                  {snap?.virtualLan?.ipv4 && (
+                    <div className="row-gap">
+                      <span className="vlan-local-ip-label">
+                        本机 <code className="vlan-local-ip-text">{snap.virtualLan.ipv4}</code>
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-inline"
+                        onClick={() =>
+                          void copyText(snap.virtualLan.ipv4!, `已复制本机 IP ${snap.virtualLan.ipv4}。`)
+                        }
+                      >
+                        复制
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {snap?.virtualLan?.peers && snap.virtualLan.peers.length > 0 ? (
-                  <div className="vlan-peers-table">
+                  <div className="vlan-peers-list">
                     <div className="vlan-peer-head">
                       <div>虚拟 IP</div>
                       <div>设备名称</div>
                       <div>连接方式</div>
                       <div>延迟</div>
-                      <div />
+                      <div className="vlan-peer-actions-head">操作</div>
                     </div>
                     {snap.virtualLan.peers.map((peer, idx) => {
                       const route = formatVirtualLanRoute(peer.cost);
@@ -2835,7 +2749,7 @@ export function App() {
                             {canCopyIp && (
                               <button
                                 type="button"
-                                className="btn btn-ghost sm vlan-copy-btn"
+                                className="btn btn-inline"
                                 onClick={() =>
                                   void copyText(peer.ipv4, `已复制 ${peer.hostname} 的 IP。`)
                                 }
@@ -2854,28 +2768,28 @@ export function App() {
                       ? snap?.virtualLan?.running
                         ? '已连接网络，暂未发现其他在线设备。'
                         : '正在建立虚拟局域网连接，连接成功后将显示在线设备。'
-                      : '虚拟局域网未开启。打开上方开关后，同一网络的设备将显示在此处。'}
+                      : '虚拟局域网未开启。打开右上角开关后，同一网络的设备将显示在此处。'}
                   </div>
                 )}
               </section>
 
-              {/* Bottom collapsible Connection Parameters card */}
+              {/* Card 2: Connection Parameters (collapsed single row by default when configured) */}
               {lanConfig && (
                 <section className="card">
-                  <div className="card-head" style={{ marginBottom: showLanParams ? 12 : 0 }}>
+                  <div className="card-head" style={{ marginBottom: 0 }}>
                     <div className="vlan-params-head-copy">
                       <div className="row-gap" style={{ flexWrap: 'wrap' }}>
                         <div className="card-title">连接参数</div>
+                        {!showLanParams && (
+                          <span className="vlan-params-inline-summary">{lanParamsSummary}</span>
+                        )}
                         {isLanDirty && <span className="pill warn">有未保存修改</span>}
                       </div>
-                      {!showLanParams && (
-                        <div className="card-hint">{lanParamsSummary}</div>
-                      )}
                     </div>
                     {lanConfigured && (
                       <button
                         type="button"
-                        className="btn btn-secondary sm"
+                        className="btn btn-secondary"
                         disabled={isLanDirty}
                         title={isLanDirty ? '请先应用或撤销未保存的修改' : undefined}
                         onClick={() => setLanParamsExpanded((prev) => !prev)}
@@ -2886,37 +2800,39 @@ export function App() {
                   </div>
 
                   {showLanParams && (
-                    <>
+                    <div className="flat-section">
                       <div className="form-grid">
                         <div className="field" style={{ gridColumn: '1 / -1' }}>
                           <span className="field-label" id="lan-transport-label">
                             传输方式
                           </span>
-                          <div
-                            className="seg-group"
-                            role="tablist"
-                            aria-labelledby="lan-transport-label"
-                          >
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={lanFormDirect}
-                              className={`seg-btn ${lanFormDirect ? 'active' : ''}`}
-                              onClick={() => handleSelectLanTransport('direct')}
+                          <div className="row-gap" style={{ flexWrap: 'wrap' }}>
+                            <div
+                              className="seg-group"
+                              role="tablist"
+                              aria-labelledby="lan-transport-label"
                             >
-                              直连（EasyTier）
-                            </button>
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={lanConfig.transport === 'vless-relay'}
-                              className={`seg-btn ${lanConfig.transport === 'vless-relay' ? 'active' : ''}`}
-                              onClick={() => handleSelectLanTransport('vless-relay')}
-                            >
-                              中转（VLESS）
-                            </button>
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={lanFormDirect}
+                                className={`seg-btn ${lanFormDirect ? 'active' : ''}`}
+                                onClick={() => handleSelectLanTransport('direct')}
+                              >
+                                直连（EasyTier）
+                              </button>
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={lanConfig.transport === 'vless-relay'}
+                                className={`seg-btn ${lanConfig.transport === 'vless-relay' ? 'active' : ''}`}
+                                onClick={() => handleSelectLanTransport('vless-relay')}
+                              >
+                                中转（VLESS）
+                              </button>
+                            </div>
                           </div>
-                          <div className="card-hint" style={{ marginTop: 4 }}>
+                          <div className="card-hint">
                             {lanFormDirect
                               ? `EasyTier 直连服务器 ${lanConfig.directProtocol.toUpperCase()} 端口，不依赖国内代理与海外订阅。`
                               : '复用国内代理（VLESS Reality）独立中转，不暴露额外直连端口；此模式不适用 P2P 直连。'}
@@ -2928,7 +2844,7 @@ export function App() {
                             <span>当前尚未配置国内代理，中转（VLESS）模式需要国内代理线路。</span>
                             <button
                               type="button"
-                              className="btn btn-secondary sm"
+                              className="btn btn-inline"
                               onClick={openDomesticConfig}
                             >
                               前往配置国内代理
@@ -2976,25 +2892,27 @@ export function App() {
                               />
                             </div>
 
-                            <div className="form-toggle-row" style={{ gridColumn: '1 / -1' }}>
-                              <div>
-                                <div className="settings-title">允许 P2P 直连</div>
-                                <div className="card-hint">
-                                  尝试与对端设备直接打洞互联；需通信双方均开启，失败自动回落服务器中转。
+                            <div className="flat-section" style={{ gridColumn: '1 / -1', marginTop: 4 }}>
+                              <div className="flat-toggle-row">
+                                <div className="settings-copy">
+                                  <div className="settings-title">允许 P2P 直连</div>
+                                  <div className="settings-desc">
+                                    尝试与对端设备直接打洞互联；需通信双方均开启，失败自动回落服务器中转
+                                  </div>
                                 </div>
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={lanConfig.enableP2p}
+                                  aria-label="允许 P2P 直连"
+                                  className={`toggle-switch ${lanConfig.enableP2p ? 'on' : ''}`}
+                                  onClick={() =>
+                                    setLanConfig({ ...lanConfig, enableP2p: !lanConfig.enableP2p })
+                                  }
+                                >
+                                  <span className="toggle-knob" />
+                                </button>
                               </div>
-                              <button
-                                type="button"
-                                role="switch"
-                                aria-checked={lanConfig.enableP2p}
-                                aria-label="允许 P2P 直连"
-                                className={`toggle-switch ${lanConfig.enableP2p ? 'on' : ''}`}
-                                onClick={() =>
-                                  setLanConfig({ ...lanConfig, enableP2p: !lanConfig.enableP2p })
-                                }
-                              >
-                                <span className="toggle-knob" />
-                              </button>
                             </div>
                           </>
                         )}
@@ -3065,13 +2983,13 @@ export function App() {
                             placeholder="留空自动固定分配"
                             spellCheck={false}
                           />
-                          <div className="card-hint" style={{ marginTop: 4 }}>
+                          <div className="card-hint">
                             留空会自动分配并固定，重启后保持不变（也可手动填写）
                           </div>
                         </div>
                       </div>
 
-                      <div className="row-gap" style={{ justifyContent: 'space-between', marginTop: 14 }}>
+                      <div className="form-actions-bar">
                         <span style={{ fontSize: 12, color: isLanDirty ? 'var(--amber)' : 'var(--text-muted)' }}>
                           {isLanDirty ? '有未保存修改' : '已保存'}
                         </span>
@@ -3098,7 +3016,7 @@ export function App() {
                           </button>
                         </div>
                       </div>
-                    </>
+                    </div>
                   )}
                 </section>
               )}
@@ -3108,7 +3026,7 @@ export function App() {
           {tab === 'settings' && (
             <div className="settings-page">
               <section className="card settings-card">
-                <div className="card-head">
+                <div className="card-head" style={{ marginBottom: 0 }}>
                   <div className="card-title">常规与更新</div>
                 </div>
 
@@ -3148,7 +3066,7 @@ export function App() {
                     {updateState && (updateState.phase === 'available' || updateState.phase === 'downloaded') ? (
                       <button
                         type="button"
-                        className="btn btn-primary sm update-action-btn"
+                        className="btn btn-primary update-action-btn"
                         onClick={handleOneClickUpdate}
                       >
                         {updateState.phase === 'downloaded'
@@ -3158,7 +3076,7 @@ export function App() {
                             : '前往下载'}
                       </button>
                     ) : updateState && (updateState.phase === 'downloading' || updateState.phase === 'installing') ? (
-                      <button type="button" className="btn btn-secondary sm update-action-btn" disabled>
+                      <button type="button" className="btn btn-secondary update-action-btn" disabled>
                         {updateState.phase === 'installing'
                           ? '安装中'
                           : `${updateState.progressPercent ?? 0}%`}
@@ -3166,7 +3084,7 @@ export function App() {
                     ) : (
                       <button
                         type="button"
-                        className="btn btn-secondary sm update-action-btn"
+                        className="btn btn-secondary update-action-btn"
                         disabled={updateState?.phase === 'checking'}
                         onClick={handleCheckUpdates}
                       >
@@ -3193,10 +3111,10 @@ export function App() {
               </section>
 
               <section className="card">
-                <div className="card-head">
+                <div className="card-head" style={{ marginBottom: 0 }}>
                   <div className="card-title">关于 Kiri</div>
                 </div>
-                <div className="about-grid" style={{ marginBottom: 0 }}>
+                <div className="about-list">
                   <div className="about-row">
                     <span>应用</span>
                     <strong>Kiri（可狸网关）</strong>
@@ -3219,7 +3137,7 @@ export function App() {
       {nodeUndo && (
         <div className="undo-toast" role="status">
           <span>{nodeUndo.message}</span>
-          <button type="button" className="btn btn-secondary sm" onClick={nodeUndo.onUndo}>
+          <button type="button" className="btn btn-inline" onClick={nodeUndo.onUndo}>
             撤销切换
           </button>
         </div>
@@ -3432,7 +3350,7 @@ function RulePane({
 function NavIcon({ tab }: { tab: TabKey }) {
   if (tab === 'proxy') {
     return (
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <circle cx="12" cy="12" r="8.5" stroke="currentColor" strokeWidth="1.8" />
         <path
           d="M3.8 12h16.4M12 3.5c2.6 2.5 2.6 14.5 0 17M12 3.5c-2.6 2.5-2.6 14.5 0 17"
@@ -3444,7 +3362,7 @@ function NavIcon({ tab }: { tab: TabKey }) {
   }
   if (tab === 'vlan') {
     return (
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <rect x="3.5" y="4.5" width="6.5" height="5.5" rx="1.5" stroke="currentColor" strokeWidth="1.8" />
         <rect x="14" y="4.5" width="6.5" height="5.5" rx="1.5" stroke="currentColor" strokeWidth="1.8" />
         <rect x="8.75" y="14" width="6.5" height="5.5" rx="1.5" stroke="currentColor" strokeWidth="1.8" />
@@ -3459,7 +3377,7 @@ function NavIcon({ tab }: { tab: TabKey }) {
     );
   }
   return (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
       <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="1.8" />
       <path
         d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"
